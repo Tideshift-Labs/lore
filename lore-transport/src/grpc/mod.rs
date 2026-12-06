@@ -1012,6 +1012,10 @@ impl GRPCConnection {
     /// `resource` string is passed verbatim to the auth backend, scoping the
     /// resulting authorization token to that resource. The same string keys
     /// the connection-local cache.
+    // FORK: this exchange path does not surface the failure class, so the D-AUTH1
+    // refusal rule (clear the cached authz only on NotAuthorized/NotAuthenticated) is
+    // not applied to its refresher. Nothing in the workspace calls it; anyone wiring
+    // it must route it through `resolve_auth_exchange`.
     pub async fn custom_resource_authz(
         &self,
         auth_endpoint: &AuthEndpoint,

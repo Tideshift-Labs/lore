@@ -641,6 +641,82 @@ async fn refused_refresh_after_credential_rotation_still_reports_not_authorized(
     assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
 }
 
+/// D-AUTH1: only a decisive refusal clears the cached authorization token. A refresh that fails
+/// for any other reason (outage, throttle, cancel) must keep it.
+async fn assert_refresh_failure_keeps_cached_authz(
+    endpoint: &str,
+    repo_byte: u8,
+    failure: fn() -> ProtocolError,
+) {
+    let stub = StubAuthentication::with_exchange(
+        move |authn_token, _| {
+            if authn_token == AUTHN_ONE {
+                Ok(AUTHZ_ONE.to_string())
+            } else {
+                Err(failure())
+            }
+        },
+        None,
+    );
+    let fixture = counting_fixture(
+        AuthEndpoint::new(endpoint.to_string(), stub.clone()),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([repo_byte; 16]);
+
+    let cached = fixture
+        .connection
+        .try_repository_authz(
+            &fixture.auth_endpoint,
+            "alice",
+            repo_id,
+            &fixture.credentials,
+        )
+        .await
+        .expect("initial exchange succeeds");
+    assert_eq!(cached.read().authorization_token, AUTHZ_ONE);
+    assert_eq!(stub.exchanges(), 1);
+
+    fixture.credentials.update(AUTHN_TWO, "");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while stub.exchanges() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("refresher should attempt the refresh exchange");
+    // Give the refresher time to fold the failed result into the cached auth.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    assert_eq!(
+        cached.read().authorization_token,
+        AUTHZ_ONE,
+        "a non-decisive refresh failure must keep the cached authorization token"
+    );
+}
+
+#[tokio::test]
+async fn disconnected_refresh_after_credential_rotation_keeps_cached_authz() {
+    assert_refresh_failure_keeps_cached_authz(
+        "oidc+https://auth.example.com/oidc-refresher-outage-test",
+        0x4a,
+        || ProtocolError::from(Disconnected),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn slow_down_refresh_after_credential_rotation_keeps_cached_authz() {
+    assert_refresh_failure_keeps_cached_authz(
+        "oidc+https://auth.example.com/oidc-refresher-slowdown-test",
+        0x4b,
+        || ProtocolError::from(lore_base::error::SlowDown),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn grpc_auth_path_exchanges_for_scopes_and_keeps_login_token_for_rename() {
     let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthorized));
