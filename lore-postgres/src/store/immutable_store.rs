@@ -2132,6 +2132,7 @@ impl PostgresImmutableStore {
         // `truncated`. Deleting what was listed and listing again exhausts arbitrarily long
         // version histories either way. Deleting an exact version id is idempotent, so repeating
         // the loop after a crash is harmless.
+        let mut plain_delete_sent = false;
         loop {
             let listed = with_backoff(self.io_timeout, || {
                 self.s3.list_versions(&self.bucket, &key)
@@ -2172,7 +2173,24 @@ impl PostgresImmutableStore {
                 } else {
                     "S3 delete object version failed"
                 };
-                let version_id = version.version_id.as_deref();
+                // A version written while versioning was off lists as the literal `null`, so an
+                // entry with no id comes only from a store that omits it. Such a store gets one
+                // plain delete per purge: that removes the object on an unversioned bucket. If an
+                // entry with no id is still listed after it, the bucket is versioned (the delete
+                // only added a marker) and the loop would never end, so refuse.
+                let version_id = match version.version_id.as_deref() {
+                    Some(version_id) => Some(version_id),
+                    None if !plain_delete_sent => {
+                        plain_delete_sent = true;
+                        None
+                    }
+                    None => {
+                        return Err(StoreError::internal(format!(
+                            "S3 still lists a version of {key} with no version id after a plain \
+                             delete"
+                        )));
+                    }
+                };
                 with_backoff(self.io_timeout, || {
                     self.s3.delete_object(&self.bucket, &key, version_id)
                 })
@@ -3580,6 +3598,10 @@ impl ImmutableStore for PostgresImmutableStore {
 #[cfg(test)]
 #[path = "fragment_stage_obliterate_tests.rs"]
 mod stage_obliterate_tests;
+
+#[cfg(test)]
+#[path = "fragment_delete_payload_tests.rs"]
+mod delete_payload_tests;
 
 #[cfg(test)]
 mod tests {
