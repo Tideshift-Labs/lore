@@ -378,6 +378,27 @@ impl FragmentState {
     }
 }
 
+/// A native byte client and its settings for test fixtures that build the store by hand and never
+/// reach S3. Building it sends nothing: no bucket check, no credential fetch. Every user is a
+/// Unix-only staging test.
+#[cfg(all(test, unix))]
+pub(crate) async fn unreached_test_s3(bucket: &str) -> (S3Impl, ObjectStoreSettings) {
+    let object = ObjectStoreSettings {
+        bucket: bucket.to_owned(),
+        endpoint_url: Some("http://127.0.0.1:9".to_owned()),
+        region: Some("us-east-1".to_owned()),
+        force_path_style: true,
+        slow_operation_threshold_millis: 30_000,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
+    };
+    let s3 = crate::s3_native::build_native_s3(&object)
+        .await
+        .expect("an unreached test S3 client builds without I/O")
+        .s3;
+    (s3, object)
+}
+
 /// The SDK client clean init still uses. The store itself uses the native client.
 async fn build_object_client(
     object: &ObjectStoreSettings,
@@ -3721,18 +3742,12 @@ mod tests {
             .unwrap();
         // No provider call is available: this test drives the production
         // private staging helper; public route/association acceptance is separate.
-        let s3_config = aws_sdk_s3::config::Builder::new()
-            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .build();
+        let (s3, object) = super::unreached_test_s3("unused-staging-only").await;
         let store = PostgresImmutableStore {
             pool: crate::pool::build_pool(&url, 4, &TlsConfig::default()).unwrap(),
-            s3: S3Impl::new(
-                aws_sdk_s3::Client::from_conf(s3_config),
-                Duration::from_secs(30),
-                None,
-            ),
-            bucket: "unused-staging-only".to_owned(),
+            s3,
+            bucket: object.bucket.clone(),
+            object,
             instruments: crate::metrics::Instruments::new("staged-test"),
             fragment_route: FragmentLifecycleRoute::Legacy,
             staged_epoch_cleanup: None,
