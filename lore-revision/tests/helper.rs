@@ -605,6 +605,23 @@ pub async fn test_status_events_at(
     paths: Option<Vec<lore_revision::util::path::RelativePath>>,
     scan: bool,
 ) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
+    test_status_events_with(
+        repository,
+        paths,
+        scan,
+        lore_revision::interface::LoreGlobalArgs::default(),
+    )
+    .await
+}
+
+/// [`test_status_events_at`] run with `globals`, such as those of a dry run.
+#[allow(dead_code)]
+pub async fn test_status_events_with(
+    repository: std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    paths: Option<Vec<lore_revision::util::path::RelativePath>>,
+    scan: bool,
+    globals: lore_revision::interface::LoreGlobalArgs,
+) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
     let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = files.clone();
     let callback: lore_revision::interface::LoreEventCallback = Some(Box::new(move |event| {
@@ -618,7 +635,7 @@ pub async fn test_status_events_at(
     }));
     let execution = std::sync::Arc::new(
         lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            lore_revision::interface::LoreGlobalArgs::default(),
+            globals,
             lore_revision::relay::EventDispatcher::new(callback),
             "test-user".to_string(),
         ),
@@ -771,8 +788,36 @@ pub fn test_execution_with(
 /// event it sent. Routes the log of the process to the execution of the logging task, holding
 /// [`LOG_CAPTURE`] until every event has been recorded and the log callback is cleared again.
 #[allow(dead_code)]
-pub async fn recorded<F: std::future::Future>(
+pub fn recorded<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
+    recorded_as(globals, None, body)
+}
+
+/// [`recorded`] with the default global arguments, in a call whose global data directory is
+/// `global`, so the test doesn't touch the real one.
+#[allow(dead_code)]
+pub fn recorded_in<F: std::future::Future>(
+    global: &std::path::Path,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> + use<F>
+{
+    let environment = lore_base::env::CallEnvironment {
+        values: [Some(global.display().to_string()), None, None],
+    };
+    recorded_as(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        Some(environment),
+        body,
+    )
+}
+
+/// [`recorded`], in a call with `environment` where one is given.
+#[allow(dead_code)]
+async fn recorded_as<F: std::future::Future>(
+    globals: lore_revision::interface::LoreGlobalArgs,
+    environment: Option<lore_base::env::CallEnvironment>,
     body: F,
 ) -> (F::Output, Vec<lore_revision::interface::LoreEvent>) {
     fn log_to_context(level: lore_base::log::LoreLogLevel, _: &str, message: &str) {
@@ -788,20 +833,22 @@ pub async fn recorded<F: std::future::Future>(
     lore_base::log::set_log_callback(Some(log_to_context));
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recording = events.clone();
-    let execution = std::sync::Arc::new(
-        lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            globals,
-            lore_revision::relay::EventDispatcher::new(Some(Box::new(
-                move |event: &lore_revision::interface::LoreEvent| {
-                    recording
-                        .lock()
-                        .expect("Failed to record an event")
-                        .push(event.clone());
-                },
-            ))),
-            "test-user".to_string(),
-        ),
+    let execution = lore_revision::interface::ExecutionContext::new_client_with_user_id(
+        globals,
+        lore_revision::relay::EventDispatcher::new(Some(Box::new(
+            move |event: &lore_revision::interface::LoreEvent| {
+                recording
+                    .lock()
+                    .expect("Failed to record an event")
+                    .push(event.clone());
+            },
+        ))),
+        "test-user".to_string(),
     );
+    let execution = std::sync::Arc::new(match environment {
+        Some(environment) => execution.with_environment(environment),
+        None => execution,
+    });
     let output = lore_base::runtime::LORE_CONTEXT
         .scope(execution.clone(), body)
         .await;
@@ -917,6 +964,23 @@ pub fn in_execution<F: std::future::Future<Output = ()> + Send + 'static>(
 /// A repository opened as the command line opens it, so a status run finds its branch and
 /// reads `ignore` as the `.loreignore` it holds, with `files` and one more file committed.
 /// The write token it holds is what lets a scan persist a node it creates.
+/// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
+#[allow(dead_code)]
+pub async fn drop_fragment(
+    repository: &lore_revision::repository::RepositoryContext,
+    hash: lore_base::types::Hash,
+) {
+    repository
+        .immutable_store()
+        .obliterate(
+            repository.id,
+            lore_base::types::Address::zero_context_hash(hash),
+            std::sync::Arc::default(),
+        )
+        .await
+        .expect("dropping the fragment");
+}
+
 #[allow(dead_code)]
 pub async fn committed_repository(
     ignore: &str,

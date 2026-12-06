@@ -110,6 +110,13 @@ impl ClientFactory for ChannelFactory {
     }
 }
 
+/// Hands every slot of a store the same factory.
+fn every_slot(
+    factory: Arc<ChannelFactory>,
+) -> impl Fn(usize) -> Arc<dyn ClientFactory<Output = MockClient>> {
+    move |_| factory.clone()
+}
+
 fn make_client_container_config() -> ClientContainerConfig {
     let retry = RetryPolicy::builder()
         .with_initial_backoff_millis(50)
@@ -129,7 +136,7 @@ async fn make_store() -> Arc<ReplicatedStore<MockClient>> {
     // allow 1 creation for initialization
     tx.send(Ok(make_mock_client())).await.unwrap();
     ReplicatedStore::new(
-        Arc::new(factory),
+        every_slot(Arc::new(factory)),
         make_client_container_config(),
         NonZeroUsize::MIN,
         Duration::from_secs(60),
@@ -154,7 +161,7 @@ async fn make_store_with_slots(
         tx.send(Ok(make_mock_client())).await.unwrap();
     }
     let store = ReplicatedStore::new(
-        Arc::new(ChannelFactory { rx: rx.into() }),
+        every_slot(Arc::new(ChannelFactory { rx: rx.into() })),
         make_client_container_config(),
         num_clients,
         Duration::from_secs(60),
@@ -197,7 +204,7 @@ async fn satisfies_the_immutable_store_contract() {
 
             tx.send(Ok(client)).await.unwrap();
             let store = ReplicatedStore::new(
-                Arc::new(factory),
+                every_slot(Arc::new(factory)),
                 make_client_container_config(),
                 NonZeroUsize::MIN,
                 Duration::from_secs(60),
@@ -238,7 +245,7 @@ mod regenerate_client {
                 let factory = ChannelFactory { rx: rx.into() };
 
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -295,7 +302,7 @@ mod regenerate_client {
                 // allow 1 creation for initialization
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -347,7 +354,7 @@ mod regenerate_client {
                 // allow 1 creation for initialization
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -404,7 +411,7 @@ mod regenerate_client {
                 }
 
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     TWO_CLIENTS,
                     Duration::from_millis(100),
@@ -448,7 +455,7 @@ mod handle_service_response {
                 // allow 1 creation for initialization
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -538,7 +545,7 @@ mod handle_service_response {
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(ChannelFactory { rx: rx.into() }),
+                    every_slot(Arc::new(ChannelFactory { rx: rx.into() })),
                     ClientContainerConfig {
                         regenerate_retry_policy: RetryPolicy::builder()
                             .with_initial_backoff(Duration::ZERO)
@@ -662,7 +669,7 @@ mod handle_service_response {
                 let (tx, rx) = mpsc::channel(3);
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(ChannelFactory { rx: rx.into() }),
+                    every_slot(Arc::new(ChannelFactory { rx: rx.into() })),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_millis(200),
@@ -780,7 +787,7 @@ mod put {
         LORE_CONTEXT
             .scope(execution, async move {
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -824,7 +831,7 @@ mod put {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -919,7 +926,7 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -984,7 +991,7 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1043,7 +1050,7 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1120,7 +1127,7 @@ mod obliterate {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1172,7 +1179,7 @@ mod obliterate {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1246,7 +1253,7 @@ mod get {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1288,7 +1295,7 @@ mod get {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1352,7 +1359,7 @@ mod copy {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1404,7 +1411,7 @@ mod copy {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1453,7 +1460,7 @@ mod copy {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1527,7 +1534,7 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1585,7 +1592,7 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1626,7 +1633,7 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    every_slot(Arc::new(factory)),
                     make_client_container_config(),
                     NonZeroUsize::MIN,
                     Duration::from_secs(60),
@@ -1694,7 +1701,7 @@ mod new {
             .unwrap();
 
         let error = ReplicatedStore::new(
-            Arc::new(ChannelFactory { rx: rx.into() }),
+            every_slot(Arc::new(ChannelFactory { rx: rx.into() })),
             make_client_container_config(),
             TWO_CLIENTS,
             Duration::from_secs(60),
@@ -1711,8 +1718,9 @@ mod new {
     }
 }
 
-mod select_slot {
+mod least_loaded_slot {
     use lore_server::quic::replication_store_service::client_container::RequestKind;
+    use lore_server::quic::replication_store_service::client_container::least_loaded_slot;
 
     use super::*;
 
@@ -1721,7 +1729,7 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
 
         let chosen: Vec<usize> = (0..4)
-            .map(|_| store.select_slot(RequestKind::Get))
+            .map(|turn| least_loaded_slot(&store.client_containers, turn, RequestKind::Get))
             .collect();
 
         assert_eq!(chosen, vec![0, 1, 0, 1]);
@@ -1732,8 +1740,11 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
         let (_, _, _held) = store.client_containers[0].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Get), 1);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                1
+            );
         }
     }
 
@@ -1742,8 +1753,11 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
         let (_, _, _held) = store.client_containers[0].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Put), 1);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Put),
+                1
+            );
         }
     }
 
@@ -1754,8 +1768,11 @@ mod select_slot {
         let (_, _, _put_2) = store.client_containers[0].lease(RequestKind::Put, None);
         let (_, _, _get) = store.client_containers[1].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Get), 0);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                0
+            );
         }
     }
 
@@ -1776,8 +1793,11 @@ mod select_slot {
                 assert!(futures::poll!(&mut regen).is_pending());
                 assert!(!store.client_containers[0].is_healthy());
 
-                for _ in 0..4 {
-                    assert_eq!(store.select_slot(RequestKind::Get), 1);
+                for turn in 0..4 {
+                    assert_eq!(
+                        least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                        1
+                    );
                 }
             })
             .await;
@@ -1800,7 +1820,7 @@ mod select_slot {
                     tx.send(Ok(client)).await.unwrap();
                 }
                 let store = ReplicatedStore::new(
-                    Arc::new(ChannelFactory { rx: rx.into() }),
+                    every_slot(Arc::new(ChannelFactory { rx: rx.into() })),
                     make_client_container_config(),
                     TWO_CLIENTS,
                     Duration::from_secs(60),
@@ -1923,5 +1943,121 @@ mod first_refresh_delay {
             first_refresh_delay(0, 3, period, 1.0),
             Duration::from_secs(30)
         );
+    }
+}
+
+const SLOW_RESPONSE_THRESHOLD: Duration = Duration::from_millis(500);
+
+fn observed_response(
+    opcode: lore_server::quic::replication_store_service::Command,
+    error_status: Option<u32>,
+    queue_to_written: Duration,
+    to_header: Duration,
+    header_to_last_byte: Duration,
+) -> lore_transport::quic::response_observer::ObservedResponse {
+    let queued = std::time::Instant::now();
+    let written = queued + queue_to_written;
+    let header = written + to_header;
+    lore_transport::quic::response_observer::ObservedResponse::new(
+        opcode as u8,
+        error_status,
+        0,
+        0,
+        queued,
+        written,
+        header,
+        header + header_to_last_byte,
+    )
+}
+
+mod response_labels {
+    use lore_server::quic::replication_store_service::Command;
+    use lore_server::quic::replication_store_service::response_timing::OPCODE_LABEL_KEY;
+    use lore_server::quic::replication_store_service::response_timing::RESPONSE_STATUS_LABEL_KEY;
+    use opentelemetry::Value;
+
+    use super::*;
+
+    #[test]
+    fn carries_the_slot_opcode_and_status() {
+        let observer = ReplicatedResponseObserver::new(1, None);
+
+        let labels = observer.response_labels(&observed_response(
+            Command::ImmutableGet,
+            Some(ReplicationServiceErrorCode::AddressNotFound as u32),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+
+        let values: Vec<(&str, Value)> = labels
+            .iter()
+            .map(|label| (label.key.as_str(), label.value.clone()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("client_slot", Value::from(1)),
+                (OPCODE_LABEL_KEY, Value::from("immutable_get")),
+                (RESPONSE_STATUS_LABEL_KEY, Value::from("address_not_found")),
+            ]
+        );
+    }
+}
+
+mod is_slow {
+    use lore_server::quic::replication_store_service::Command;
+
+    use super::*;
+
+    const OVER: Duration = SLOW_RESPONSE_THRESHOLD.saturating_add(Duration::from_millis(1));
+
+    #[test]
+    fn a_late_write_a_late_header_or_a_slow_body_is_slow() {
+        let observer = ReplicatedResponseObserver::new(0, Some(SLOW_RESPONSE_THRESHOLD));
+        let waits = [
+            (OVER, Duration::ZERO, Duration::ZERO),
+            (Duration::ZERO, OVER, Duration::ZERO),
+            (Duration::ZERO, Duration::ZERO, OVER),
+        ];
+
+        for (queue_to_written, to_header, header_to_last_byte) in waits {
+            assert!(
+                observer.is_slow(&observed_response(
+                    Command::ImmutablePut,
+                    None,
+                    queue_to_written,
+                    to_header,
+                    header_to_last_byte,
+                )),
+                "{queue_to_written:?} {to_header:?} {header_to_last_byte:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_at_the_threshold_is_not_slow() {
+        let observer = ReplicatedResponseObserver::new(0, Some(SLOW_RESPONSE_THRESHOLD));
+
+        assert!(!observer.is_slow(&observed_response(
+            Command::ImmutablePut,
+            None,
+            SLOW_RESPONSE_THRESHOLD,
+            SLOW_RESPONSE_THRESHOLD,
+            SLOW_RESPONSE_THRESHOLD,
+        )));
+    }
+
+    #[test]
+    fn without_a_threshold_nothing_is_slow() {
+        let observer = ReplicatedResponseObserver::new(0, None);
+
+        assert!(!observer.is_slow(&observed_response(
+            Command::ImmutablePut,
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )));
     }
 }

@@ -1420,6 +1420,57 @@ async fn a_cherry_pick_changing_a_tracked_file_a_symlink_replaced_refuses() {
         .await;
 }
 
+/// A cherry-pick whose picked revision rewrites or deletes a tracked file holding a local edit
+/// refuses with `LocalModifications` before writing anything, as a merge does: no picked change is
+/// applied, the edit stays, and status is as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cherry_pick_changing_a_locally_edited_file_refuses() {
+    let cases: [(&str, &[u8], &str, &[u8]); 2] = [
+        ("a.txt", b"local", "b.txt", b"bee"),
+        ("b.txt", b"loc", "a.txt", b"alpha"),
+    ];
+    for (edited, edit, other, other_content) in cases {
+        let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
+        LORE_CONTEXT
+            .scope(fuse_fixture::setup_test_execution(), async {
+                let fs = provider(&instance).await;
+                let (_, picked) = feature_branch_and_revision(&instance, &fs).await;
+                let ino = lookup(&fs, ROOT_INO, edited).await.expect("edited file");
+                fs.write(&request(), ino, 0, 0, edit, 0)
+                    .await
+                    .expect("write");
+                let before = status_of(&instance, &fs).await;
+
+                let result = cherry_pick_through(&instance, &fs, picked).await;
+
+                assert!(
+                    matches!(
+                        result,
+                        Err(lore_revision::branch::merge::MergeError::LocalModifications(_))
+                    ),
+                    "{edited}: {result:?}"
+                );
+                assert_eq!(
+                    served_at(&fs, edited).await,
+                    edit,
+                    "{edited}: the edit was lost"
+                );
+                assert_eq!(
+                    served_at(&fs, other).await,
+                    other_content,
+                    "{edited}: the cherry-pick changed {other}"
+                );
+                assert_eq!(
+                    lookup(&fs, ROOT_INO, "new.txt").await,
+                    Err(Errno::ENOENT),
+                    "{edited}: the cherry-pick added new.txt"
+                );
+                assert_eq!(status_of(&instance, &fs).await, before);
+            })
+            .await;
+    }
+}
+
 /// A cherry-pick whose picked revision adds a file where an untracked symlink stands refuses with
 /// `LocalModifications` before writing anything: no picked change is applied, the symlink stays,
 /// and status is as it was.
@@ -14550,12 +14601,17 @@ async fn dirty_copy_through(instance: &Instance, fs: &Arc<FuseFilesystem>, from:
 }
 
 /// A staged copy removed through the mount leaves the staged State as an ordinary instance leaves
-/// it. A copy `lore stage --scan` stages, as modified, stays staged past a status, as `lore file
-/// dirty` leaves it; one the provider's own stage stages as added leaves at the next mark, as a
-/// reverted add does. Either leaves at the next stage, and the commit has nothing to commit.
+/// it. A copy a forced stage stages, by its walk, as modified, stays staged past a status, as `lore
+/// file dirty` leaves it; one a stage stages through the provider's diff, as added, with `--scan`
+/// as without, leaves at the next mark, as a reverted add does. Either leaves at the next stage,
+/// and the commit has nothing to commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_ordinary_instance() {
-    each_variant(AfterRemoval::with_flag(), |(scan, after)| async move {
+    // Each stage of the copy as (`--scan`, forced).
+    let stages = [(false, false), (true, false), (false, true)]
+        .into_iter()
+        .flat_map(|stage| AfterRemoval::ALL.map(|after| (stage, after)));
+    each_variant(stages, |((scan, forced), after)| async move {
         let instance = Instance::new(&[("d.txt", b"d"), ("other.txt", b"o")]).await;
         LORE_CONTEXT
             .scope(fuse_fixture::setup_test_execution(), async {
@@ -14566,7 +14622,10 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                     &instance,
                     &fs,
                     vec![instance.fixture.path.join("c.txt")],
-                    Default::default(),
+                    lore_revision::interface::LoreGlobalArgs {
+                        force: forced.into(),
+                        ..Default::default()
+                    },
                     lore_revision::stage::StageOptions {
                         scan,
                         ..Default::default()
@@ -14574,12 +14633,12 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                 )
                 .await
                 .expect("stage the copy");
-                let case = format!("{after:?}, scan {scan}");
+                let case = format!("{after:?}, scan {scan}, forced {forced}");
                 let staged = staged_node(&instance, "c.txt")
                     .await
                     .expect("the staged copy");
                 assert!(
-                    staged.is_staged() && staged.is_staged_add() != scan,
+                    staged.is_staged() && staged.is_staged_add() != forced,
                     "{case}: {staged:?}"
                 );
                 fs.unlink(&request(), ROOT_INO, b"c.txt")
@@ -14590,7 +14649,7 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                 assert_eq!(lookup(&fs, ROOT_INO, "c.txt").await, Err(Errno::ENOENT));
                 let keeps = match after {
                     AfterRemoval::Nothing | AfterRemoval::Remount => true,
-                    AfterRemoval::Status => scan,
+                    AfterRemoval::Status => forced,
                     AfterRemoval::Stage => false,
                 };
                 assert_eq!(

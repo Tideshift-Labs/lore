@@ -52,7 +52,10 @@ use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
+use crate::commands::file::FileDiffPatchArgs;
+use crate::commands::file::print_file_diff;
 use crate::commands::scope;
+use crate::pager::Pager;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::progress_bar::progress_debug;
@@ -354,6 +357,9 @@ pub struct BranchDiffArgs {
     /// Attempt to auto resolve conflicts if true
     #[clap(long, action)]
     auto_resolve: bool,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Args)]
@@ -784,7 +790,7 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
             );
         }
         if !data.creator.is_empty() {
-            let names = auth::resolve_user_ids(globals, std::slice::from_ref(&data.creator));
+            let names = auth::resolve_user_ids(globals, vec![data.creator.clone()]);
             let creator = if let Some(creator) = names.get(&data.creator.to_string()) {
                 creator.clone()
             } else {
@@ -1766,7 +1772,15 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
         target: LoreString::from(&args.target),
         path: LoreString::default(),
         auto_resolve: args.auto_resolve.into(),
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
+
+    let _pager = args.patch.file_diff.then(Pager::new);
+
+    let display_path = util::cwd_relativizer(&globals);
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1841,6 +1855,12 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
                     }
                 );
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::BranchDiffConflictEnd(_data) => {}
             LoreEvent::BranchDiffEnd(_data) => {}
             LoreEvent::Complete(_) => {}

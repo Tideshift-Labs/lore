@@ -44,6 +44,7 @@ use lore_revision::state;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::state::introduced_names;
 use lore_revision::util::request_tracker::CollectStep;
 use lore_revision::util::request_tracker::CollectSteps;
 use lore_revision::util::request_tracker::StepState;
@@ -1887,8 +1888,9 @@ fn decide_head_move(
     Ok(Some(HeadMove::Merge))
 }
 
-/// Decides how the head moves to `latest`, verifying the fragments of the incoming revision
-/// when it moves at all.
+/// Decides whether and how the branch's latest revision moves to the incoming revision `latest`.
+/// When it moves, verifies its fragments, which refuses an incoming revision whose metadata holds
+/// a key more than once.
 async fn prepare_push(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1930,7 +1932,8 @@ async fn prepare_push(
 }
 
 /// Loads the parent states of `state` and verifies that every fragment it introduces against
-/// them exists.
+/// them exists, then that every node name it introduces against its first parent passes the store
+/// rules ([`refuse_introduced_names`]).
 async fn verify_incoming_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1954,19 +1957,50 @@ async fn verify_incoming_fragments(
         })?;
 
     let verified = verify_fragments(
-        repository,
+        repository.clone(),
         local_tier,
         parent.clone(),
         other.clone(),
-        state,
+        state.clone(),
         report,
     )
     .await;
+    let verified = match verified {
+        Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
+        failed => failed,
+    };
     report.verified_at = Some(Instant::now());
     report.verification_failure = PushFailure::of(&verified);
     verified?;
 
     Ok(VerifiedParents { parent, other })
+}
+
+/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `parent`, its
+/// first parent, a node name the store rules refuse
+/// ([`introduced_names::first_refused_introduced_name`]). Runs once every fragment of `state` is
+/// known to be stored, so a missing fragment is reported as missing.
+async fn refuse_introduced_names(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent: &Arc<State>,
+) -> Result<(), Status> {
+    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
+        .await
+        .filter_cancelled()?
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to check the node names of the incoming revision: {err}"
+            ))
+        })?;
+    match refused {
+        None => Ok(()),
+        Some(refused) => Err(Status::invalid_argument(format!(
+            "Invalid node name at '{}'",
+            refused.path
+        ))),
+    }
 }
 
 /// Stores the verified incoming revision as the latest revision of `branch`, retrying while
@@ -2419,6 +2453,11 @@ async fn collect_new_addresses(
                             "Failed to collect new fragments for verification. Missing address '{converted_error}'"
                         ),
                     );
+                }
+                if err.is_invalid_arguments() {
+                    return Status::invalid_argument(format!(
+                        "Failed to collect new fragments for verification: {err}"
+                    ));
                 }
 
                 Status::internal(format!(

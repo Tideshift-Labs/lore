@@ -7,6 +7,10 @@
 //! A process of its own: each test reads the most allocations one request made since its session
 //! started, warm-up included, and allocation counting is switched process-wide, so another test
 //! switching it on during a warm-up would count that warm-up.
+//!
+//! A request that another process sends to a mount is counted too. The mounts therefore carry a
+//! source that desktop services skip ([`SOURCE_DESKTOP_SERVICES_SKIP`]). Other processes are not
+//! kept off.
 #![cfg(target_os = "linux")]
 
 use std::ffi::CString;
@@ -30,6 +34,7 @@ use lore_fuse::mount::unmount_path;
 use lore_fuse::session::Session;
 use lore_fuse::session::SessionConfig;
 use lore_fuse::skip_without_fuse;
+use lore_fuse::test_support::SOURCE_DESKTOP_SERVICES_SKIP;
 use lore_fuse::transport::Notifier;
 use lore_fuse::transport::device::DeviceTransport;
 use lore_revision::fs::fuse::attr::AttrContext;
@@ -64,7 +69,9 @@ const LOCAL_UNLINK_ALLOCATION_BUDGET: u64 = 6;
 /// kinds at once, so it pays a local file's set-aside and a tracked file's deletion record, 8,
 /// and 1 more where pinning its descriptor grows the descriptor cache.
 const COPIED_UP_UNLINK_ALLOCATION_BUDGET: u64 = 9;
-/// Allocations one RENAME may make, onto a free name or over a tracked file, measured.
+/// Allocations one RENAME may make, measured: the node block's name table growing to take the
+/// new name, and 1 more: onto a free name, the child index's room for it; over a tracked file,
+/// the target's copy-up gate.
 const RENAME_ALLOCATION_BUDGET: u64 = 2;
 
 const FILE_LEN: usize = 4096;
@@ -170,7 +177,7 @@ async fn mount_over(fixture: fuse_fixture::FuseFixture) -> Mounted {
 
     let dir = TempDir::new("lore-fuse-allocations-");
     let options = MountOptions {
-        fsname: "lore:allocations".to_string(),
+        fsname: SOURCE_DESKTOP_SERVICES_SKIP.to_string(),
         max_read: MAX_READ,
         fusermount: None,
     };
@@ -330,7 +337,7 @@ async fn mount_writable_over_revisions(
         .expect("writable provider construction");
     let dir = TempDir::new("lore-fuse-allocations-write-");
     let options = MountOptions {
-        fsname: "lore:allocations-write".to_string(),
+        fsname: SOURCE_DESKTOP_SERVICES_SKIP.to_string(),
         max_read: MAX_READ,
         fusermount: None,
     };

@@ -23,7 +23,6 @@ use crate::change::NodeChangeState;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
-use crate::filter::Scope;
 use crate::filter::query_depth;
 #[cfg(target_os = "linux")]
 use crate::fs::filesystem_provider::FileInfo;
@@ -203,8 +202,9 @@ bitflags! {
         /// read the linked repository.
         const ReportsLinkNodes = 0b10000;
         /// The walk's changes are realized into a working tree under the to side's view, so a
-        /// delete in a directory that view excludes and that holds something it places carries
-        /// [`change::Flags::KeptBeside`] ([`deletes_kept_beside`]).
+        /// delete in a directory the to side holds empty and the view keeps carries
+        /// [`change::Flags::KeptBeside`] ([`deletes_kept_beside`]), and a paired directory one
+        /// side creates for itself and the other doesn't is added or deleted ([`presence_change`]).
         const PlacesDirectories = 0b100000;
         /// The walk descends a link whose pin or source differs and reports what changes below
         /// it, as without this flag, and, where it reports no change of the link node itself,
@@ -879,7 +879,6 @@ fn diff_subtree_node_walk(
             to_parent,
         };
         let mut to_index = 0;
-        let mut keeps_a_file = None;
         let mut from_index = 0u32;
         loop {
             let Some(from_named_node) = from_nodes.children.get(from_index as usize) else {
@@ -955,7 +954,7 @@ fn diff_subtree_node_walk(
                 )
                 .await?;
             } else {
-                let kept_beside = deletes_kept_beside(context, &mut keeps_a_file).await;
+                let kept_beside = deletes_kept_beside(context);
                 add_change_for_solo_from_node(
                     context,
                     kept_beside,
@@ -1103,17 +1102,18 @@ fn moved_since_listed(
 }
 
 /// Whether the deletes a walk reports in its to directory carry [`change::Flags::KeptBeside`]:
-/// where it places directories, the directory holds something its view places
-/// ([`holds_a_placed_entry`]), which `keeps_a_file` caches for the directory. The root, which no
-/// realize removes, and a directory the view keeps, which stays on disk, aren't read.
-async fn deletes_kept_beside(context: DiffContext<'_>, keeps_a_file: &mut Option<bool>) -> bool {
+/// where it places directories, the to side holds the directory empty and its view keeps it, so
+/// the view creates it for itself ([`Filter::creates_directory`]) and it stays on disk with nothing
+/// below it. The root, which no realize removes, is never marked. A directory holding what stays
+/// on disk below it isn't marked: a removal of the directory finds that entry, and reading the
+/// entries here would cost a name read for each. A directory the view names isn't marked either:
+/// the realize keeps it by its name.
+fn deletes_kept_beside(context: DiffContext<'_>) -> bool {
     context.flags.contains(DiffFlags::PlacesDirectories)
         && !context.paths.to.is_empty()
-        && !context.states.to.creates_directory()
-        && *match keeps_a_file {
-            Some(keeps) => keeps,
-            None => keeps_a_file.insert(holds_a_placed_entry(context).await),
-        }
+        && context.to_parent.is_some()
+        && context.to_nodes.children.is_empty()
+        && !context.states.to.excluded(FilterMode::View)
 }
 
 /// Reports the delete of a from child the to side does not hold, unless the to side moved it,
@@ -1204,63 +1204,6 @@ async fn add_change_for_solo_from_node(
         .await?;
     }
     Ok(())
-}
-
-/// Whether the to directory the walk stands in holds something its view places without reading
-/// below it: a file it keeps ([`keeps_file`]), a link it keeps, or a directory it keeps, reading
-/// its listed children until one turns up: one name read and one filter verdict for each child
-/// read. A walk standing at a file holds none, and a child whose name the state cannot read is
-/// passed over.
-async fn holds_a_placed_entry(context: DiffContext<'_>) -> bool {
-    let to_nodes = context.to_nodes;
-    if context.to_parent.is_none() {
-        return false;
-    }
-    let filter = &to_nodes.repository.filter;
-    let mut path: Option<RelativePathBuf> = None;
-    for child in to_nodes.children.iter() {
-        let Ok(name) = to_nodes
-            .state
-            .node_name_ref(to_nodes.repository.clone(), child.node)
-            .await
-        else {
-            continue;
-        };
-        context.stats.queried();
-        let flags = child.flags();
-        let placed = if flags.contains(NodeFlags::File) {
-            keeps_file(
-                filter,
-                context.states.to,
-                &mut path,
-                &context.paths.to,
-                &name,
-            )
-        } else {
-            let spelled = match &mut path {
-                Some(spelled) => spelled.pop().push(&*name),
-                None => path.insert(context.paths.to.push_into_buf(&*name)),
-            };
-            if flags.contains(NodeFlags::Link) {
-                !filter.excludes_tree(&*spelled, true, FilterMode::View)
-            } else {
-                filter
-                    .child_exclude_reason(
-                        context.states.to,
-                        &*spelled,
-                        true,
-                        FilterMode::View,
-                        Scope::Node,
-                    )
-                    .0
-                    .creates_directory()
-            }
-        };
-        if placed {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether `filter`'s view, at the directory `directory` with the verdicts `states`, keeps its
@@ -1564,27 +1507,18 @@ fn views_diverge_below(
     !(covers(from_filter, states.from) && covers(to_filter, states.to))
 }
 
-/// The add or the delete of a paired directory alone, where one view keeps it
-/// ([`FilterStates::creates_directory`]) and the other excludes it.
+/// The add or the delete of a paired directory alone, where one side creates it for itself
+/// ([`Filter::creates_directory`]), its view keeping it and its tree holding it empty or its view
+/// naming it, and the other side does not: `from_creates` and `to_creates` say which do.
 ///
-/// A view keeps a directory it includes on disk whatever it holds. One it excludes stands on disk
-/// only for what is placed below it: the walk below reports that content, its writes create the
-/// directory, and the realize removes one its deletes leave empty. So a paired directory is added
-/// where the target view keeps it and the source view excludes it, and deleted the other way
-/// round, where the view excluding it places nothing below it ([`directory_places_content`]),
-/// which its caller reads. The change carries no hierarchy.
-fn presence_change(
-    from_states: FilterStates,
-    to_states: FilterStates,
-    mode: FilterMode,
-) -> Option<change::FileAction> {
-    if !mode.contains(FilterMode::View) {
-        return None;
-    }
-    match (
-        from_states.creates_directory(),
-        to_states.creates_directory(),
-    ) {
+/// Any other directory stands on disk only for what is placed below it: the walk below reports
+/// that content, its writes create the directory, and the realize removes one its deletes leave
+/// empty. So a paired directory is added where the to side creates it for itself and the from side
+/// does not, and deleted the other way round, where the side that does not create it places
+/// nothing below it ([`directory_places_content`]), which its caller reads. The change carries no
+/// hierarchy.
+fn presence_change(from_creates: bool, to_creates: bool) -> Option<change::FileAction> {
+    match (from_creates, to_creates) {
         (false, true) => Some(change::FileAction::Add),
         (true, false) => Some(change::FileAction::Delete),
         _ => None,
@@ -1593,13 +1527,12 @@ fn presence_change(
 
 /// Whether the directory `node` of `nodes` at `path`, with the view verdicts `states`, holds
 /// something the view places: a file it keeps ([`keeps_file`]), a link it keeps, or a directory it
-/// keeps, at any depth, reading directories one after another until one turns up. A directory the
-/// view excludes stands on disk for what it holds, so the walk reports no add or delete of it where
-/// it holds such an entry.
+/// creates for itself ([`Filter::creates_directory`]), at any depth, reading directories one
+/// after another until one turns up. A directory that is not created for itself stands on disk for
+/// what it holds, so the walk reports no add or delete of it where it holds such an entry.
 ///
-/// Its caller boxes it: only a paired directory one view keeps and the other excludes reaches it,
-/// as on a change of view, and inline it would make the future of every paired node as large as its
-/// own.
+/// Its caller boxes it: only a paired directory one side creates for itself and the other does not
+/// reaches it, and inline it would make the future of every paired node as large as its own.
 async fn directory_places_content(
     nodes: &StateChildrenNodes,
     node: NodeID,
@@ -1639,7 +1572,12 @@ async fn directory_places_content(
             if excluded {
                 continue;
             }
-            if child_states.creates_directory() {
+            if filter.creates_child_directory(
+                states,
+                child_states,
+                &child_path,
+                child.child().is_none(),
+            ) {
                 return Ok(true);
             }
             pending.push((child_id, child_path, child_states));
@@ -1916,8 +1854,26 @@ async fn add_change_for_paired_nodes(
             let child_depth = paths.depth + 1;
 
             if to_type == LoreNodeType::Directory
-                && let Some(action) =
-                    presence_change(from_node_states, to_subtree_states, filter_mode)
+                && flags.intersects(DiffFlags::TwoViews | DiffFlags::PlacesDirectories)
+                && filter_mode.contains(FilterMode::View)
+                // One view names a path on both sides alike, so only emptiness can tell them apart.
+                && (flags.contains(DiffFlags::TwoViews)
+                    || from_node.child().is_none() != to_node.child().is_none()
+                    || from_path.as_str() != subpath.as_str())
+                && let Some(action) = presence_change(
+                    from_nodes.repository.filter.creates_child_directory(
+                        states.from,
+                        from_node_states,
+                        from_path,
+                        from_node.child().is_none(),
+                    ),
+                    to_nodes.repository.filter.creates_child_directory(
+                        states.to,
+                        to_subtree_states,
+                        &subpath,
+                        to_node.child().is_none(),
+                    ),
+                )
                 && !Box::pin(match action {
                     change::FileAction::Add => directory_places_content(
                         from_nodes,
@@ -2399,13 +2355,12 @@ pub async fn get_node_match(
     parent: &RelativePath,
 ) -> Result<Option<NodeMatch>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let node_name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let node_name = match block.node_name_ref(node_id) {
         Ok(node_name) => node_name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);
@@ -2423,13 +2378,12 @@ async fn get_node_and_path(
     path: &RelativePath,
 ) -> Result<Option<NodeSearchResult>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let name = match block.node_name_ref(node_id) {
         Ok(name) => name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);

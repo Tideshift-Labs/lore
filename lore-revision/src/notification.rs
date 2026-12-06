@@ -64,6 +64,20 @@ pub struct LoreNotificationBranchDeletedEventData {
     pub branch: BranchId,
 }
 
+/// Data for a notification that a repository was renamed.
+#[repr(C)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreNotificationRepositoryRenamedEventData {
+    /// Name of the repository after the rename.
+    pub name: LoreString,
+    /// Name of the repository before the rename. Empty when the rename found the new name
+    /// already in place.
+    pub previous_name: LoreString,
+    /// Identifier of the user that renamed the repository.
+    pub user_id: LoreString,
+}
+
 /// Data for a notification that resources were locked.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
@@ -457,4 +471,19 @@ where
         revision_number: u64,
         ip_addr: Option<String>,
     );
+
+    /// Publishes a `RepositoryRenamed` event for `repository`.
+    ///
+    /// `previous_name` is empty when the rename found `name` already in place on the repository.
+    /// Subscribers may receive the same rename more than once when a caller repeats an interrupted
+    /// rename.
+    async fn repository_renamed(
+        &self,
+        _repository: RepositoryId,
+        _name: &str,
+        _previous_name: &str,
+        _user_id: &str,
+    ) {
+        // Default no-op keeps out-of-tree notification plugins building until they adopt it.
+    }
 }

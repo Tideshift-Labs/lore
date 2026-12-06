@@ -130,6 +130,58 @@ pub enum FileMetadataCommands {
 }
 
 #[derive(Args)]
+pub struct FileUnmergeableArgs {
+    #[command(subcommand)]
+    pub command: FileUnmergeableCommands,
+}
+
+#[derive(Subcommand)]
+pub enum FileUnmergeableCommands {
+    /// Make files unmergeable, whatever the repository's extension list says.
+    ///
+    /// Stages each file with the decision, as any staged file is staged: the
+    /// next commit records the decision with what the working tree holds
+    /// then, a deletion included, so edits to the file that aren't staged yet
+    /// go into that commit too. That commit reads every file staged, one
+    /// whose content is unchanged included. Nothing on disk changes. A
+    /// directory stands for every file below it, except the files below a
+    /// link's mount, and a path naming a link, its mount or a path inside it
+    /// is refused. A file that is unmergeable by its own decision already is
+    /// left as it is.
+    ///
+    /// Files the view leaves out are reached only with `--force`, as a forced
+    /// stage reaches them: without it, a directory passes them by and a path
+    /// naming one is refused. A file the view leaves out, with no file in the
+    /// working tree at its path, keeps its committed content where only
+    /// decisions are staged for it, and `lore --force unstage` takes its
+    /// decision back.
+    Set(FilePathsTargetsArgs),
+
+    /// Make files mergeable, whatever the repository's extension list says.
+    ///
+    /// Stages each file with the decision, as `set` does: the next commit
+    /// records it with what the working tree holds then, a deletion included.
+    Clear(FilePathsTargetsArgs),
+
+    /// Remove files' own decisions, so the repository's extension list decides.
+    ///
+    /// Stages each file without a decision of its own, as `set` stages one:
+    /// the next commit records it with what the working tree holds then, a
+    /// deletion included.
+    Auto(FilePathsTargetsArgs),
+
+    /// Show whether files are unmergeable, and what decided it: the file's
+    /// own decision, the repository's extension list, or neither.
+    ///
+    /// Reads the staged revision, so a decision staged and not committed yet
+    /// shows. Every file the paths name is shown, those the view leaves out
+    /// included. The extension list is read from the remote, or from the
+    /// local store with `--local` or `--offline` and where the remote can't
+    /// be reached. Changes nothing.
+    Show(FilePathsTargetsArgs),
+}
+
+#[derive(Args)]
 pub struct FileDependencyArgs {
     #[command(subcommand)]
     pub command: FileDependencyCommands,
@@ -247,6 +299,17 @@ pub struct FileDiffArgs {
     #[clap(long, action, required = false)]
     diff3: bool,
 
+    #[clap(flatten)]
+    display: FileDiffDisplayArgs,
+
+    #[clap(flatten)]
+    paths: FileOptionalPathsTargetsArgs,
+}
+
+/// The flags that set how a diff command computes each file's patch.
+#[derive(Args)]
+#[group(skip)]
+pub struct FileDiffDisplayArgs {
     /// Number of unchanged context lines to show around each hunk
     #[clap(
         long,
@@ -256,18 +319,35 @@ pub struct FileDiffArgs {
         value_parser = parse_context_lines,
         allow_negative_numbers = true
     )]
-    context: u32,
+    pub context: u32,
 
     /// Treat lines that differ only in trailing whitespace as unchanged
     #[clap(long, action, required = false)]
-    ignore_space_at_eol: bool,
+    pub ignore_space_at_eol: bool,
 
     /// Collapse runs of internal whitespace to a single space before comparing
     #[clap(long, action, required = false)]
-    ignore_space_change: bool,
+    pub ignore_space_change: bool,
+}
+
+/// The flags that add each listed file's patch to the output of a diff command. The display flags
+/// require `--file-diff`.
+#[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("file_diff_display")
+        .args(["context", "ignore_space_at_eol", "ignore_space_change"])
+        .multiple(true)
+        .requires("file_diff")
+))]
+pub struct FileDiffPatchArgs {
+    /// If given, also print the patch of each listed file that has one, as `lore file diff` prints
+    /// it: two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol`
+    /// and `--ignore-space-change` need it
+    #[clap(long, action, required = false)]
+    pub file_diff: bool,
 
     #[clap(flatten)]
-    paths: FileOptionalPathsTargetsArgs,
+    pub display: FileDiffDisplayArgs,
 }
 
 #[derive(clap::ValueEnum, Clone, Default)]
@@ -590,6 +670,8 @@ pub enum FileCommands {
     Metadata(FileMetadataArgs),
     /// Manage file dependencies of files outside links
     Dependency(FileDependencyArgs),
+    /// Decide whether files are unmergeable, or show what decides it
+    Unmergeable(FileUnmergeableArgs),
     /// Stage changes for commit.
     ///
     /// Without `--scan` or `--force`, directory paths (including `.`)
@@ -905,9 +987,9 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
         source_revision: LoreString::from(&args.source),
         target_revision: LoreString::from(&args.target),
         diff3: args.diff3 as u8,
-        context_lines: args.context,
-        ignore_whitespace_eol: args.ignore_space_at_eol as u8,
-        ignore_whitespace_inline: args.ignore_space_change as u8,
+        context_lines: args.display.context,
+        ignore_whitespace_eol: args.display.ignore_space_at_eol as u8,
+        ignore_whitespace_inline: args.display.ignore_space_change as u8,
     };
 
     let _pager = Pager::new();
@@ -916,53 +998,12 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::FileDiff(data) => {
-                // Always show unified diff patches for all actions
-                match data.action {
-                    LoreFileAction::Keep
-                    | LoreFileAction::Delete
-                    | LoreFileAction::Add
-                    | LoreFileAction::Move => {
-                        // Show patch content
-                        println!();
-                        println!(
-                            "{}{}{}",
-                            CommonStyles::HEADERS,
-                            display_path(data.path.as_str()),
-                            anstyle::Reset
-                        );
-                        let patch_str = data.patch.as_str();
-                        let patch_lines = patch_str.lines();
-                        for line in patch_lines {
-                            let style = if line.starts_with("<<<<<<<")
-                                || line.starts_with("|||||||")
-                                || line.starts_with("=======")
-                                || line.starts_with(">>>>>>>")
-                            {
-                                BranchStyles::CONFLICT
-                            } else {
-                                match line.chars().next() {
-                                    Some('+') => FileDiffStyles::ADDITIONS,
-                                    Some('-') => FileDiffStyles::DELETIONS,
-                                    None | Some(_) => FileDiffStyles::DEFAULT,
-                                }
-                            };
-                            println!("{}{}{}", style, line, anstyle::Reset);
-                        }
-                        println!();
-                    }
-                    LoreFileAction::Copy => {
-                        // Status format for Copy
-                        println!(
-                            "{}{}{} {}",
-                            FileActionStyle::from_action(data.action),
-                            data.action.as_string_short(),
-                            anstyle::Reset,
-                            display_path(data.path.as_str())
-                        );
-                    }
-                }
-            }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -972,6 +1013,56 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
     ));
 
     return run_command(globals, diff_args.into(), callback) as u8;
+}
+
+/// Prints the patch of a `FileDiff` event for the file at `path`, styled by line, under the path
+/// as `display_path` gives it, and a copied file as its status line.
+pub fn print_file_diff(
+    path: &str,
+    patch: &str,
+    action: LoreFileAction,
+    display_path: &impl Fn(&str) -> String,
+) {
+    match action {
+        LoreFileAction::Keep
+        | LoreFileAction::Delete
+        | LoreFileAction::Add
+        | LoreFileAction::Move => {
+            println!();
+            println!(
+                "{}{}{}",
+                CommonStyles::HEADERS,
+                display_path(path),
+                anstyle::Reset
+            );
+            for line in patch.lines() {
+                let style = if line.starts_with("<<<<<<<")
+                    || line.starts_with("|||||||")
+                    || line.starts_with("=======")
+                    || line.starts_with(">>>>>>>")
+                {
+                    BranchStyles::CONFLICT
+                } else {
+                    match line.chars().next() {
+                        Some('+') => FileDiffStyles::ADDITIONS,
+                        Some('-') => FileDiffStyles::DELETIONS,
+                        None | Some(_) => FileDiffStyles::DEFAULT,
+                    }
+                };
+                println!("{}{}{}", style, line, anstyle::Reset);
+            }
+            println!();
+        }
+        LoreFileAction::Copy => {
+            println!(
+                "{}{}{} {}",
+                FileActionStyle::from_action(action),
+                action.as_string_short(),
+                anstyle::Reset,
+                display_path(path)
+            );
+        }
+    }
 }
 
 pub fn handle_file_hash(globals: LoreGlobalArgs, args: &FileHashArgs) -> u8 {
@@ -1666,7 +1757,7 @@ fn audit_row(
 fn audit_rows(
     ranges: &[LoreFileAuditEventData],
     mut read_attribution: impl FnMut(Hash) -> Option<AuditAttribution>,
-    resolve_names: impl FnOnce(&[LoreString]) -> HashMap<String, String>,
+    resolve_names: impl FnOnce(Vec<LoreString>) -> HashMap<String, String>,
 ) -> Vec<String> {
     let mut attributions: HashMap<(Partition, Hash), Option<AuditAttribution>> = HashMap::new();
     for data in ranges
@@ -1690,7 +1781,7 @@ fn audit_rows(
     let names = if authors.is_empty() {
         HashMap::new()
     } else {
-        resolve_names(&authors)
+        resolve_names(authors)
     };
 
     ranges
@@ -1999,6 +2090,89 @@ pub fn handle_file_metadata_commands(cmd: &FileMetadataCommands, globals: LoreGl
     }
 }
 
+/// Runs `lore file unmergeable set`, `clear` or `auto`, giving each file `args` names `decision`
+/// and printing each file with the unmergeability the call leaves it with and what decided it.
+pub fn handle_file_unmergeable_set(
+    globals: LoreGlobalArgs,
+    args: &FilePathsTargetsArgs,
+    decision: LoreUnmergeableDecision,
+) -> u8 {
+    let set_args = LoreFileUnmergeableSetArgs {
+        paths: convert_paths_and_targets(&args.paths, &args.targets),
+        decision,
+    };
+    let callback = unmergeability_output(&globals);
+    run_command(globals, set_args.into(), callback) as u8
+}
+
+/// Runs `lore file unmergeable show`, printing each file `args` names with its unmergeability and
+/// what decided it.
+pub fn handle_file_unmergeable_show(globals: LoreGlobalArgs, args: &FilePathsTargetsArgs) -> u8 {
+    let show_args = LoreFileUnmergeableShowArgs {
+        paths: convert_paths_and_targets(&args.paths, &args.targets),
+    };
+    let callback = unmergeability_output(&globals);
+    run_command(globals, show_args.into(), callback) as u8
+}
+
+/// The output of `lore file unmergeable`: each file an event names, with its unmergeability and
+/// what decided it, in words.
+fn unmergeability_output(globals: &LoreGlobalArgs) -> LoreEventCallback {
+    let display_path = util::cwd_relativizer(globals);
+    output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::FileUnmergeable(data) => {
+                println!(
+                    "{}: {}",
+                    display_path(data.path.as_str()),
+                    unmergeability_words(data.unmergeable, data.source)
+                );
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ))
+}
+
+/// The words a user reads for a file's unmergeability `unmergeable` and the source that decided
+/// it.
+fn unmergeability_words(unmergeable: u8, source: LoreUnmergeableSource) -> &'static str {
+    match (source, unmergeable != 0) {
+        (LoreUnmergeableSource::File, true) => "unmergeable, by the file's own decision",
+        (LoreUnmergeableSource::File, false) => "mergeable, by the file's own decision",
+        (LoreUnmergeableSource::ExtensionList, true) => "unmergeable, by the extension list",
+        (LoreUnmergeableSource::ExtensionList, false) => "mergeable, by the extension list",
+        (LoreUnmergeableSource::Neither, _) => {
+            "mergeable, by neither the file nor the extension list"
+        }
+        (LoreUnmergeableSource::ListUnavailable, _) => {
+            "unknown, as the extension list can't be read"
+        }
+    }
+}
+
+/// Runs the `lore file unmergeable` subcommand `cmd`.
+pub fn handle_file_unmergeable_commands(
+    cmd: &FileUnmergeableCommands,
+    globals: LoreGlobalArgs,
+) -> u8 {
+    match cmd {
+        FileUnmergeableCommands::Set(args) => {
+            handle_file_unmergeable_set(globals, args, LoreUnmergeableDecision::Unmergeable)
+        }
+        FileUnmergeableCommands::Clear(args) => {
+            handle_file_unmergeable_set(globals, args, LoreUnmergeableDecision::Mergeable)
+        }
+        FileUnmergeableCommands::Auto(args) => {
+            handle_file_unmergeable_set(globals, args, LoreUnmergeableDecision::Auto)
+        }
+        FileUnmergeableCommands::Show(args) => handle_file_unmergeable_show(globals, args),
+    }
+}
+
 pub fn handle_file_dependency_add(globals: LoreGlobalArgs, args: &FileDependencyAddArgs) -> u8 {
     let dep_paths: Vec<LoreString> = args
         .dependencies
@@ -2184,6 +2358,9 @@ pub fn handle_file_commands(cmd: &FileCommands, globals: LoreGlobalArgs) -> u8 {
         }
         FileCommands::Dependency(sub_cmd) => {
             return handle_file_dependency_commands(&sub_cmd.command, globals);
+        }
+        FileCommands::Unmergeable(sub_cmd) => {
+            return handle_file_unmergeable_commands(&sub_cmd.command, globals);
         }
         FileCommands::Stage(args) => {
             return handle_file_stage(globals, args);

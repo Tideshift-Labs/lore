@@ -2134,8 +2134,8 @@ pub fn merge_copy_owner(name: &str) -> Option<&str> {
         .filter(|owner| !owner.is_empty())
 }
 
-/// Refuses another SWFS instance once the service mounts as many as SWFS supports
-/// ([`SwfsMountManager::MOUNT_LIMIT`](crate::fs::swfs::mount_manager::SwfsMountManager::MOUNT_LIMIT)).
+/// Refuses another SWFS instance once the service mounts its limit of them
+/// ([`SwfsSettings::mount_limit`](crate::global::SwfsSettings::mount_limit)).
 ///
 /// An early check, so a create or clone that would be refused fails before any of the instance is
 /// made rather than after the setup work. It claims nothing: two instances can both pass it, and
@@ -5708,9 +5708,10 @@ fn metadata_read_context<T>(read: &Result<T, crate::metadata::MetadataError>) ->
     }
 }
 
-/// The built-in keys of the repository metadata blob `metadata` names. `description` is
-/// optional: absent, or holding bytes that aren't UTF-8, it reads as empty, so a metadata write
-/// that drops it leaves the repository readable. Every other key is required.
+/// The repository's name, description, default branch and creation, read from the repository
+/// metadata blob `metadata` names. `description` is optional: absent, or holding bytes that aren't
+/// UTF-8, it reads as empty, so a metadata write that drops it leaves the repository readable.
+/// Every other key read is required.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,

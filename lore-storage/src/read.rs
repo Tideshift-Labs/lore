@@ -1605,6 +1605,8 @@ pub fn read_stream(
 ///
 /// The range returns before the leaves flow, so a failure part-way through the tree arrives on
 /// the channel as an `Err`: it is the only route by which the caller learns its content is short.
+/// The task streaming a fragmented payload carries the caller's priority on the syscall pool
+/// ([`lore_io::carry_priority`]).
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
@@ -1631,7 +1633,7 @@ pub fn stream_root(
             let pipeline_range = streamed.clone();
             let report = sender.clone();
             let joined = store.try_join_claim();
-            lore_base::lore_spawn!(async move {
+            lore_base::lore_spawn!(lore_io::carry_priority(async move {
                 let claim = claim_for_task(&store, joined).await.map(Arc::new);
                 let result = defragment_pipeline(
                     store,
@@ -1651,7 +1653,7 @@ pub fn stream_root(
                     lore_base::lore_warn!("error while defragmenting during stream_root: {0}", err);
                     let _ = report.send(Err(err)).await;
                 }
-            });
+            }));
 
             Ok(streamed)
         } else {
@@ -2478,7 +2480,8 @@ pub fn read_resolved(
 ///
 /// Returns the resolved hash and the content's total size; the leaves follow on the channel. Peak
 /// memory is bounded by the channel depth rather than by the content, which is what makes this
-/// usable for a key naming something large.
+/// usable for a key naming something large. The task delivering the leaves carries the caller's
+/// priority on the syscall pool ([`lore_io::carry_priority`]).
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
@@ -2515,7 +2518,7 @@ pub fn read_resolved_stream(
             let remote_session = root.session;
             let report = sender.clone();
             let joined = store.try_join_claim();
-            lore_base::lore_spawn!(async move {
+            lore_base::lore_spawn!(lore_io::carry_priority(async move {
                 let claim = claim_for_task(&store, joined).await.map(Arc::new);
                 let result = defragment_pipeline_leaves(
                     store,
@@ -2537,7 +2540,7 @@ pub fn read_resolved_stream(
                     );
                     let _ = report.send(Err(err)).await;
                 }
-            });
+            }));
         } else {
             sender
                 .send(Ok((root.fragment, root.buffer)))

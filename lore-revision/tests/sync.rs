@@ -490,6 +490,53 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// A reset sync over a tracked directory the working tree holds under its own spelling and
+    /// another restores the tracked file under the tree's spelling and leaves the other spelling,
+    /// an untracked directory, as it is: a file there of the tracked file's name, holding content
+    /// of the user's, and an untracked file stay. Only a case-sensitive file system holds the two
+    /// spellings side by side.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_sync_leaves_another_spelling_of_a_tracked_directory_untracked() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let instance = Box::pin(test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                ))
+                .await;
+                if case_insensitive(&instance.path) {
+                    return;
+                }
+                let path = |relative: &str| instance.path.join(relative);
+                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                test_file_write(&path("Docs/a.txt"), b"committed");
+                let first = test_commit_tree(&instance, "First").await.revision();
+                test_file_write(&path("Docs/a.txt"), b"changed");
+                fs::create_dir_all(path("docs")).expect("Failed to create the directory");
+                test_file_write(&path("docs/a.txt"), b"user");
+                test_file_write(&path("docs/u.txt"), b"untracked");
+
+                sync_to(&instance, first, true).await;
+
+                let expected = std::collections::BTreeMap::from([
+                    ("Docs".to_string(), None),
+                    ("Docs/a.txt".to_string(), Some(b"committed".to_vec())),
+                    ("docs".to_string(), None),
+                    ("docs/a.txt".to_string(), Some(b"user".to_vec())),
+                    ("docs/u.txt".to_string(), Some(b"untracked".to_vec())),
+                ]);
+                assert_eq!(working_tree(instance.path.as_path()), expected);
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A provider that holds its state in a `State` refuses a sync restricted to a dependency set,
     /// as it holds whole revisions, before the instance moves.
     #[tokio::test(flavor = "multi_thread")]
@@ -2327,5 +2374,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A revision adding a file, or a directory holding a file, below `dir` under each name the
+    /// read path refuses syncs as one without it: the node is skipped and nothing is written for
+    /// it. The same revision under a valid name writes it.
+    #[test]
+    fn a_sync_skips_a_node_under_any_name_the_read_path_refuses() {
+        runtime().block_on(LORE_CONTEXT.scope(setup_test_execution(), async {
+            let names: [&[u8]; 15] = [
+                b"fine", b"", b"C:", b".", b"..", b"a/b", b"a\\b", b"/", b"a.", b"a ", b"a:",
+                b"a:$DATA", b"a\0b", b".lore", b"\xff",
+            ];
+            for planted_directory in [false, true] {
+                for name in &names {
+                    let (immutable_store, mutable_store, _execution) =
+                        test_store_create().await.expect("stores");
+                    let instance = test_repository_create(
+                        immutable_store,
+                        mutable_store,
+                        RepositoryId::from(uuid::Uuid::now_v7()),
+                    )
+                    .await;
+                    fs::create_dir(instance.path.join("dir")).expect("the fixture");
+                    test_file_write(&instance.path.join("alpha"), b"alpha");
+                    test_file_write(&instance.path.join("dir/keep.txt"), b"keep");
+                    test_file_write(&instance.path.join("dir/planted.txt"), b"planted");
+                    let first = test_commit_tree(&instance, "First").await;
+                    let repository = instance.repository.clone();
+                    let added_path = if planted_directory {
+                        fs::create_dir(instance.path.join("dir/newdir")).expect("the fixture");
+                        test_file_write(&instance.path.join("dir/newdir/inside.txt"), b"inside");
+                        "dir/newdir"
+                    } else {
+                        test_file_write(&instance.path.join("dir/new.txt"), b"new");
+                        "dir/new.txt"
+                    };
+                    let second = test_commit_tree(&instance, "Second").await;
+                    let next = lore_revision::state::State::deserialize(
+                        repository.clone(),
+                        second.revision(),
+                    )
+                    .await
+                    .expect("the fixture");
+                    let added = next
+                        .find_node_link(repository.clone(), added_path)
+                        .await
+                        .expect("the fixture")
+                        .node;
+                    next.plant_node_name_for_tests(repository.clone(), added, name)
+                        .await;
+                    sync::sync_boxed(
+                        repository.clone(),
+                        &instance.write_token,
+                        SyncOptions {
+                            revision: Some(first.revision().to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("back to the first");
+                    let revision = next
+                        .serialize(repository.clone(), &instance.write_token)
+                        .await
+                        .expect("the fixture");
+                    sync::sync_boxed(
+                        repository.clone(),
+                        &instance.write_token,
+                        SyncOptions {
+                            revision: Some(revision.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|err| panic!("{name:?}: {err}"));
+                    let mut expected = vec!["alpha", "dir", "dir/keep.txt", "dir/planted.txt"];
+                    if *name == b"fine" {
+                        expected.push("dir/fine");
+                        if planted_directory {
+                            expected.push("dir/fine/inside.txt");
+                        }
+                        expected.sort_unstable();
+                    }
+                    assert_eq!(
+                        working_tree(&instance.path)
+                            .keys()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "{name:?}"
+                    );
+                }
+            }
+        }));
     }
 }

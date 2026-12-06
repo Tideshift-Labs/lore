@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use clap::Args;
 use clap::Subcommand;
-use lore::auth::LoreAuthUserInfoArgs;
 use lore::call_delegation::run_command;
 use lore::interface::Context;
 use lore::interface::FRAGMENT_SIZE_THRESHOLD;
@@ -50,11 +49,14 @@ use lore::revision::LoreRevisionFindArgs;
 use lore_base::error::LoreErrorCode;
 use parking_lot::Mutex;
 
+use super::file::FileDiffPatchArgs;
+use super::file::print_file_diff;
 use super::file::print_metadata;
 use super::file::user_ids_from_metadata;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::commands::auth;
 use crate::config::config;
 use crate::eprintln;
 use crate::pager::Pager;
@@ -277,6 +279,9 @@ pub struct RevisionDiffArgs {
     /// Path to a targets file
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Subcommand)]
@@ -1699,6 +1704,10 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
         revision_source: LoreString::from(&args.source),
         revision_target: LoreString::from(&args.target),
         paths,
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
 
     let _pager = Pager::new();
@@ -1727,6 +1736,12 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
                     );
                 }
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -2693,39 +2708,7 @@ fn resolve_revision_user_ids(
     }
 
     let user_ids: Vec<LoreString> = user_ids.iter().map(LoreString::from).collect();
-
-    let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids),
-    };
-
-    let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
-
-    let auth_data_clone = auth_data.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::AuthUserInfo(data) => {
-                auth_data_clone
-                    .lock()
-                    .insert(data.id.to_string(), data.name.to_string());
-            }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
-
-    let result = run_command(globals, auth_args.into(), callback) as u8;
-
-    // If there was an error resolving names, don't bother doing anything else
-    if result != 0 {
-        return HashMap::default();
-    }
-
-    match Arc::try_unwrap(auth_data) {
-        Ok(auth_data) => auth_data.into_inner(),
-        Err(_) => HashMap::default(),
-    }
+    auth::resolve_user_ids(globals, user_ids)
 }
 
 /// Resolve a revision hash to the name of the branch the revision was

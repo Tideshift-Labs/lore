@@ -943,7 +943,7 @@ pub struct LocalStoreMonitorSettings {
 impl Default for LocalStoreMonitorSettings {
     fn default() -> Self {
         Self {
-            check_interval_seconds: 30,
+            check_interval_seconds: 10,
             low_space_threshold_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
@@ -1110,6 +1110,10 @@ pub struct CompositeStoreSettings {
     /// milliseconds, at least 1. Absent uses
     /// [`DEFAULT_ROUND_ROBIN_TRY_LIMIT`](lore_revision::store::composite::DEFAULT_ROUND_ROBIN_TRY_LIMIT).
     pub round_robin_try_limit_ms: Option<NonZeroU64>,
+    /// Free space, in bytes, on the local tier's volume below which the composite store stops
+    /// writing to the local tier what it reads, stores and copies. The reading is the one
+    /// `[server.local_store_monitor]` takes. Absent writes whatever the free space.
+    pub local_cache_min_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1234,6 +1238,11 @@ pub struct ReplicatedStoreSettings {
     /// it drained.
     #[serde(default = "default_replicated_store_congestion_algorithm")]
     pub congestion_algorithm: CongestionAlgorithm,
+    /// How long a response from the remote may take to start arriving after its request, which
+    /// includes the remote's handling and the round trip, or to arrive once started, or a request
+    /// may wait to be written, before the response is logged as slow. Unset, no response is
+    /// logged. The log is rate limited; the response metrics record every response either way.
+    pub slow_response_threshold_ms: Option<u64>,
 }
 
 fn default_replicated_store_congestion_algorithm() -> CongestionAlgorithm {

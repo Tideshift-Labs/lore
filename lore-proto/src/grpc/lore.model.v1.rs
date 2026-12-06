@@ -256,7 +256,7 @@ pub struct Branch {
     /// or BranchMetadataSet). A branch with no protect key reports false.
     ///
     /// FORK-LOCAL (Tideshift).
-    /// fork (Tideshift): moved from 10 in the 2026-12 upstream sync; tag pending KV ruling
+    /// fork (Tideshift): moved from 10 in the 2026-12 upstream sync; tag 1000 approved by KV 2026-12-06
     #[prost(bool, tag = "1000")]
     pub protected: bool,
 }

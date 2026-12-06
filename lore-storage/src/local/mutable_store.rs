@@ -618,6 +618,9 @@ impl MutableStoreBucket {
         Ok((GrowVec::new(), GrowVec::new(), latest_version))
     }
 
+    /// Loads the bucket from its file under `path`, once. This is an index load of the store:
+    /// every lookup and store of a key the bucket holds waits on it, so its file operations run at
+    /// the syscall pool's top priority ([`lore_io::top_priority`]).
     pub async fn deserialize(
         &mut self,
         path: &Path,
@@ -639,7 +642,8 @@ impl MutableStoreBucket {
 
         let path = format_bucket_path(path, group_index, bucket_index);
 
-        let (sorted_index, entry, version) = Self::deserialize_files(path, authoritative).await?;
+        let (sorted_index, entry, version) =
+            lore_io::top_priority(Self::deserialize_files(path, authoritative)).await?;
 
         self.sorted_index = sorted_index;
         self.entry = entry;
@@ -1180,7 +1184,7 @@ impl LocalMutableStore {
         for level in survey.levels {
             group.push(Arc::new(MutableStoreGroup {
                 bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: std::array::from_fn(|_| AtomicBool::new(false)),
+                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
                 bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
                 serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
                 fan_out_threshold: settings.fan_out_threshold,

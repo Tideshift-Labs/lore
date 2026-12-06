@@ -42,6 +42,7 @@ use crate::grpc::get_write_token;
 use crate::grpc::handlers::branch_metadata_set::changes_protection;
 use crate::grpc::handlers::branch_metadata_set::validate_binary_blobs;
 use crate::grpc::handlers::branch_metadata_set::validate_read_only_fields;
+use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
 use crate::grpc::require_permission;
@@ -153,16 +154,7 @@ pub async fn handler(
                     })?
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), updated)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize updated metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 
             // Enforce write authorization. Toggling the PROTECT bit
             // requires `admin` (branch protection is an admin act); any

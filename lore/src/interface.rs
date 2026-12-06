@@ -80,8 +80,12 @@ pub type LoreArray<T> = lore_revision::interface::LoreArray<T>;
 pub use lore_revision::auth::AuthMode;
 pub use lore_revision::auth::AuthPath;
 pub use lore_revision::auth::UnknownAuthMode;
+pub use lore_revision::file::unmergeable::LoreUnmergeableDecision;
+pub use lore_revision::file::unmergeable::LoreUnmergeableSource;
 pub use lore_revision::instance::LoreRepositoryInstanceCloneMethod;
 pub use lore_revision::instance::LoreRepositoryInstanceClonePhase;
+pub use lore_revision::instance::LoreRepositoryInstanceMountState;
+pub use lore_revision::instance::LoreRepositoryInstanceVfs;
 pub use lore_revision::repository::LoreSharedStoreMode;
 
 use crate::call_delegation::dispatch_command;
@@ -94,6 +98,7 @@ use crate::log;
 
 pub type LoreLogEventData = lore_revision::event::LoreLogEventData;
 pub type LoreMetadataEventData = lore_revision::event::LoreMetadataEventData;
+pub type LoreAuthUserInfoEventData = lore_revision::auth::userinfo::LoreAuthUserInfoEventData;
 
 pub type LoreFileStageProgressEventData = lore_revision::stage::LoreFileStageProgressEventData;
 pub type LoreFileStageCountData = lore_revision::stage::LoreFileStageCountData;
@@ -153,6 +158,11 @@ pub type LoreAuthUserInfoArgs = crate::auth::LoreAuthUserInfoArgs;
 
 /// Resolve user IDs to display names using the remote authentication service.
 /// Requires an authenticated connection.
+///
+/// The user directory may be asked in several requests. The call fails only
+/// when every request fails; otherwise a user ID whose request failed gets no
+/// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
+/// are valid.
 ///
 /// When no user IDs are provided, returns the current user's identity using
 /// locally cached tokens (equivalent to `lore_auth_local_user_info`).
@@ -679,6 +689,7 @@ pub type LoreBranchDiffArgs = crate::branch::LoreBranchDiffArgs;
 /// | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+/// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 /// | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 #[unsafe(no_mangle)]
@@ -716,6 +727,7 @@ pub extern "C" fn lore_branch_diff(
 /// | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+/// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 /// | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 /// | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 #[unsafe(no_mangle)]
@@ -2535,6 +2547,152 @@ pub extern "C" fn lore_file_metadata_set_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreFileUnmergeableSetArgs = crate::file::LoreFileUnmergeableSetArgs;
+
+/// Give each file `paths` names the decision `decision`, a `lore_unmergeable_decision_t`, and stage
+/// it. A path naming a directory stands for every file below it in the staged revision, except the
+/// files below a link's mount. A file whose decision already is `decision` is left as it is; any
+/// other is staged with the decision as an edit of it is staged: as added or moved where it is
+/// staged so, as moved where it is marked dirty as moved, and as modified otherwise. Nothing on
+/// disk changes. The next commit records the decision with what the working tree holds then, edits
+/// not staged yet and a deletion included. Files the view leaves out are reached only where the
+/// global `force` argument is set: otherwise a directory passes them by. A file the view leaves
+/// out, with no file in the working tree at its path, keeps its committed content where only
+/// decisions are staged for it. A path outside the repository, one the staged revision doesn't
+/// hold, a deleted one, a file the staged revision doesn't track, one naming a link, its mount or
+/// a path inside it, and, without `force`, one the view leaves out fail the call with
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before any `LORE_EVENT_FILE_UNMERGEABLE`, and nothing is
+/// staged. Each file's event holds the unmergeability the call leaves it with and what decided it,
+/// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
+/// repository's extension list, read as `lore_file_unmergeable_show` reads it.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_set(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_unmergeable_set`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_set_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreFileUnmergeableShowArgs = crate::file::LoreFileUnmergeableShowArgs;
+
+/// Report whether each file `paths` names is unmergeable, and what decided it, in the staged
+/// revision: the file's own decision, or the repository's extension list for a file that carries
+/// none. The list is read from the remote, or from the local store for a local or offline call and
+/// where the remote can't be reached; where it can't be read, a file that needs it reports
+/// `LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE`. A path naming a directory stands for every file
+/// below it, the view or not, except the files below a link's mount. A path a forced
+/// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+/// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_show(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableShowArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_unmergeable_show`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_show_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableShowArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreFileResetArgs = crate::file::LoreFileResetArgs;
 
 /// Reset files to the state recorded in the current or target revision.
@@ -3558,8 +3716,11 @@ pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-/// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+/// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+/// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+///
+/// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+/// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_acquire(
     globals: &LoreGlobalArgs,
@@ -3589,8 +3750,11 @@ pub extern "C" fn lore_lock_file_acquire(
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-/// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+/// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+/// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+///
+/// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+/// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_acquire_async(
     globals: &LoreGlobalArgs,
@@ -3754,8 +3918,8 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-/// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+/// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+/// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_release(
     globals: &LoreGlobalArgs,
@@ -3785,8 +3949,8 @@ pub extern "C" fn lore_lock_file_release(
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-/// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+/// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+/// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_lock_file_release_async(
     globals: &LoreGlobalArgs,
@@ -4712,6 +4876,9 @@ pub type LoreRepositoryDeleteArgs = crate::repository::LoreRepositoryDeleteArgs;
 
 /// Delete a Lore repository on the remote server.
 ///
+/// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
+/// does not contact the remote.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4767,6 +4934,9 @@ pub type LoreRepositoryRenameArgs = crate::repository::LoreRepositoryRenameArgs;
 /// `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
 /// empty, the call renames the repository of the instance at `repository_path`.
 ///
+/// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote) for a valid
+/// `name`, and the call does not contact the remote.
+///
 /// On failure, `status` is error code 9 (not supported) when the remote cannot rename
 /// repositories, and error code 54 (rename incomplete) when the remote can have stopped the
 /// rename after its checks passed. Error codes 28 (disconnected) and 31 (slow down) can also
@@ -4789,7 +4959,6 @@ pub type LoreRepositoryRenameArgs = crate::repository::LoreRepositoryRenameArgs;
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-/// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 /// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 #[unsafe(no_mangle)]
@@ -4814,7 +4983,6 @@ pub extern "C" fn lore_repository_rename(
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-/// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 /// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 #[unsafe(no_mangle)]
@@ -5640,6 +5808,7 @@ pub type LoreRevisionDiffArgs = crate::revision::LoreRevisionDiffArgs;
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+/// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 /// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_diff(
@@ -5671,6 +5840,7 @@ pub extern "C" fn lore_revision_diff(
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+/// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 /// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_diff_async(
@@ -8255,6 +8425,7 @@ pub type LoreNotificationSubscribeArgs = crate::notification::LoreNotificationSu
 /// | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 /// | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 /// | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+/// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_notification_subscribe(
     globals: &LoreGlobalArgs,
@@ -8290,6 +8461,7 @@ pub extern "C" fn lore_notification_subscribe(
 /// | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 /// | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 /// | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+/// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_notification_subscribe_async(
     globals: &LoreGlobalArgs,
@@ -8584,9 +8756,24 @@ pub extern "C" fn lore_repository_metadata_clear_async(
 pub type LoreRepositoryInstanceListArgs = crate::repository::LoreRepositoryInstanceListArgs;
 
 /// List the registered instances of the repository, each through a
-/// `LORE_EVENT_REPOSITORY_INSTANCE` event. A registration whose data is missing
-/// from the local store, malformed, or can't be read is left out, and a
-/// `LORE_EVENT_LOG` warning counts those left out of each kind.
+/// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+///
+/// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
+/// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
+/// read reports `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a
+/// `LORE_EVENT_LOG` warning gives the reason. The call sends one warning for
+/// each such instance. When the reason applies to the whole external root, for
+/// example while the root is unavailable, the call sends one warning that
+/// gives the count of those instances.
+///
+/// The event's `mount_state` field says whether the instance is mounted. Only
+/// the Lore service knows which instances are mounted. When another process
+/// runs the call, a virtual instance reports
+/// `LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN`.
+///
+/// A registration whose data is missing from the local store, malformed, or
+/// can't be read is left out, and a `LORE_EVENT_LOG` warning counts those left
+/// out of each kind.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_list(
     globals: &LoreGlobalArgs,
@@ -8612,7 +8799,10 @@ pub type LoreRepositoryInstancePruneArgs = crate::repository::LoreRepositoryInst
 /// exists, those whose path holds no checkout, and those whose path now holds
 /// a repository naming a different current instance. Each removed instance is
 /// reported through a `LORE_EVENT_REPOSITORY_INSTANCE` event whose `stale` field
-/// gives the reason. Also removes each registration whose data is missing from
+/// gives the reason. A removed instance whose VFS can't be read reports
+/// `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a `LORE_EVENT_LOG` warning
+/// says why. `lore_repository_instance_list` describes these warnings. Also
+/// removes each registration whose data is missing from
 /// the local store or malformed, reported with `stale` 4, and, where it finds any,
 /// then registers the current instance again where it has no registration. Under
 /// `globals.dry_run`

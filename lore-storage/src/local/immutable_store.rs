@@ -1452,6 +1452,10 @@ impl ImmutableStoreBucket {
         Ok(())
     }
 
+    /// Loads the bucket from its file under `path`, once. This is an index load of the store: it
+    /// reads the bucket's file and the packfile lengths it checks the entries against. Every read
+    /// and write of an entry the bucket holds waits on it, so it runs at the syscall pool's top
+    /// priority ([`lore_io::top_priority`]).
     async fn deserialize(
         &mut self,
         group: &ImmutableStoreGroup,
@@ -1477,13 +1481,13 @@ impl ImmutableStoreBucket {
             BUCKET_LOAD_LATENCY,
             &ImmutableStoreInstrumentProvider::default()
                 .get_labels_for_operation_context("load_bucket"),
-            async {
+            lore_io::top_priority(async {
                 let mut file = Self::deserialize_files(path).await?;
                 let cleared = group
                     .clear_lost_payloads(&mut file, group_index, bucket_index)
                     .await?;
                 Ok::<_, LocalImmutableStoreError>((file, cleared))
-            }
+            })
             .await
         ))?;
 
@@ -2251,8 +2255,8 @@ impl LocalImmutableStore {
             });
             group.push(Arc::new(ImmutableStoreGroup {
                 bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: std::array::from_fn(|_| AtomicBool::new(false)),
-                soft_dirty: std::array::from_fn(|_| AtomicBool::new(false)),
+                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
+                soft_dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
                 bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
                 serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
                 fan_out_threshold: settings.fan_out_threshold,

@@ -121,6 +121,7 @@ use crate::file::reset::LoreFileResetBeginEventData;
 use crate::file::reset::LoreFileResetEndEventData;
 use crate::file::reset::LoreFileResetFileEventData;
 use crate::file::reset::LoreFileResetProgressEventData;
+use crate::file::unmergeable::LoreFileUnmergeableEventData;
 use crate::file::unstage::LoreFileUnstageBeginEventData;
 use crate::file::unstage::LoreFileUnstageEndEventData;
 use crate::file::unstage::LoreFileUnstageFileEventData;
@@ -173,6 +174,7 @@ use crate::metadata::clear::LoreMetadataClearRevisionEventData;
 use crate::notification::LoreNotificationBranchCreatedEventData;
 use crate::notification::LoreNotificationBranchDeletedEventData;
 use crate::notification::LoreNotificationBranchPushedEventData;
+use crate::notification::LoreNotificationRepositoryRenamedEventData;
 use crate::notification::LoreNotificationResourceLockedEventData;
 use crate::notification::LoreNotificationResourceUnlockedEventData;
 use crate::notification::LoreNotificationSubscribedEventData;
@@ -1462,6 +1464,11 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// A notification that a repository was renamed.
+    NotificationRepositoryRenamed(LoreNotificationRepositoryRenamedEventData),
+    /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+    /// decision, with the state the set leaves.
+    FileUnmergeable(LoreFileUnmergeableEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

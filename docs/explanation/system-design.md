@@ -1289,6 +1289,9 @@ A metadata blob is a serialized typed key-value array. The format is binary: a s
 length, a value type tag, and the key and value bytes. The value type is one of *address*,
 *boolean*, *context*, *hash*, *numeric*, *string*, or arbitrary *binary*. There is no string
 parsing, no escape characters, and no recursive structure - just typed fields concatenated.
+The server refuses repository and branch metadata, and the metadata of a revision a push offers,
+that holds a key more than once. A client refuses to upload a revision whose metadata holds a key
+more than once.
 
 The blob size is capped at 1 MiB. Applications that need to attach larger artifacts - binary
 blobs, large structured documents - should store the artifact as its own immutable fragment
@@ -1984,10 +1987,11 @@ concurrent writers and atomic transitions.
 
 The server's atomicity guarantee depends on validating every push end-to-end before
 advancing the latest pointer: graph integrity (the revision's immediate parents resolve),
-partition membership (every referenced fragment is present in the session's partition), and
-revision-state consistency (all tree fragments resolve). If validation fails, the fragments may
-already be in the immutable store but the latest pointer is not advanced; the new revision is not
-visible to anyone.
+partition membership (every referenced fragment is present in the session's partition),
+revision-state consistency (all tree fragments resolve), and node names (each name the revision
+introduces against its first parent passes the rules a client applies when it stores a name). If
+validation fails, the fragments may already be in the immutable store but the latest pointer is
+not advanced; the new revision is not visible to anyone.
 
 Clients depend on this. Hash validation of fetched fragments is end-to-end and free (the
 content address proves the bytes), but graph-level validation is what the server has

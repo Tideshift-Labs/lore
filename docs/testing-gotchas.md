@@ -500,6 +500,12 @@ control (`RAISE ... USING ERRCODE` on a throwaway connection) proving the SQLSTA
 
 - **Argument arrays**: Build command arguments as an array (`$args = @(...)`) and use splatting (`& cmd @args`) instead of backticks.
 - **Output truncation**: `Format-Table` truncates to console width; use `Out-String -Width 200`.
+- **`run-p12-live` / `run-active-active-shared-backend-live` "NOT RUN=all", "shared test PostgreSQL container ... is not running"**:
+  the compose file has no `test-postgres` service, so `compose up -d test-postgres` fails ("no such service"). Run
+  `docker start lorehub-dataplane-test-postgres-1` (stop it afterwards). Every other `run-*-live` owns its container.
+- **Worktree `../../lorehub` fixtures**: tests reading `../../lorehub/docker/test-fixtures/jwt-private-key.pem` (`jwks.rs`) resolve
+  against the worktree's parent. The key is gitignored, so a sibling `lorehub` worktree lacks it (`NotFound`); this is layout, not a
+  regression. Do not `New-Item -Junction` over an existing sibling directory: check `cmd /c dir /AL` first.
 - **Line continuations**: `+` continues an expression, not a command. Assign to a variable first.
 - **Echo captured cargo output**: Gate 0 receipt producers parse cargo's `test result: ok. N passed; ...` lines from runner stdout. A runner that captures `$output = & cargo ... | Out-String` must `Write-Host $output` right after `$exitCode = $LASTEXITCODE` (inside the `try`, so a throwing `finally` cannot lose it), or the row reads FAIL with a green run. Do not also echo on the pass branch, or the counts double.
 - **List diffs**: Cross-check hardcoded live-test targets against `cargo test --list`.

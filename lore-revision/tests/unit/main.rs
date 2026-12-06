@@ -9,6 +9,10 @@
 mod attempt_store;
 mod auth;
 mod branch;
+/// The operations, model and racers of the branch races, shared with the exhaustive races of
+/// `tests/race_orders`.
+#[path = "../support/branch_races.rs"]
+mod branch_races;
 mod case_folding;
 mod change;
 mod commit;
@@ -50,6 +54,9 @@ mod notification;
 mod paged_remote;
 mod progress;
 mod protocol;
+/// The repositories and ids of the races, shared with the exhaustive races of `tests/race_orders`.
+#[path = "../support/race_fixture.rs"]
+mod race_fixture;
 mod records;
 mod refusal;
 mod relay;
@@ -57,6 +64,10 @@ mod repository;
 mod revision;
 mod runtime;
 mod scope;
+/// The operations, model and racers of the scope races, shared with the exhaustive races of
+/// `tests/race_orders`.
+#[path = "../support/scope_races.rs"]
+mod scope_races;
 mod service_state;
 mod stage;
 mod state;

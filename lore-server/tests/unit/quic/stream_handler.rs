@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::net::SocketAddr;
-// FORK-LOCAL (Tideshift): only the Linux/Android rebind test uses it; Windows warns otherwise.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::net::UdpSocket;
 use std::num::NonZeroUsize;

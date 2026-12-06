@@ -108,13 +108,13 @@ mod replicated_store_tests {
         // self-signed test certificate.
         let remote_url = format!("quic://127.0.0.1:{}", addr.port());
 
-        let factory = QuicClientFactory::new(
+        let factory = Arc::new(QuicClientFactory::new(
             remote_url,
             CertificateSettings {
                 custom_ca: None,
                 client: None,
             },
-        );
+        ));
 
         let container_config = ClientContainerConfig {
             regenerate_retry_policy: RetryPolicy::builder()
@@ -126,7 +126,7 @@ mod replicated_store_tests {
         };
 
         let store = ReplicatedStore::new(
-            Arc::new(factory),
+            move |_| factory.clone(),
             container_config,
             NonZeroUsize::new(2).expect("2 is not zero"),
             Duration::from_secs(60),
@@ -317,12 +317,12 @@ mod replicated_store_tests {
             .scope(execution, async move {
                 let put_calls = Arc::new(AtomicUsize::new(0));
                 let copy_calls = Arc::new(AtomicUsize::new(0));
-                let factory = OutcomeUnknownFactory {
+                let factory = Arc::new(OutcomeUnknownFactory {
                     put_calls: put_calls.clone(),
                     copy_calls: copy_calls.clone(),
-                };
+                });
                 let store = ReplicatedStore::new(
-                    Arc::new(factory),
+                    move |_| factory.clone(),
                     ClientContainerConfig {
                         regenerate_retry_policy: RetryPolicy::builder()
                             .with_initial_backoff_millis(1)

@@ -67,7 +67,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define LORE_INTERFACE_VERSION "0.14.1-nightly"
+#define LORE_INTERFACE_VERSION "0.15.1-nightly"
 
 // The status an operation reports when a mutation was dispatched and its outcome is not known
 // (WP-120).
@@ -106,7 +106,7 @@ typedef enum lore_metadata_type_t {
   LORE_METADATA_TYPE_NUMERIC = 5,
   // Text: UTF-8 bytes, not terminated.
   LORE_METADATA_TYPE_STRING = 6,
-  // Raw bytes, stored exactly as supplied and of any length.
+  // Raw bytes of any length.
   LORE_METADATA_TYPE_BINARY = 255,
 } lore_metadata_type_t;
 
@@ -159,6 +159,42 @@ typedef enum lore_link_staged_state_t {
   // The link's pin was changed and is not committed yet.
   LORE_LINK_STAGED_STATE_MODIFIED = 3,
 } lore_link_staged_state_t;
+
+// The VFS that serves the working tree of a registered instance. Its values aren't those of
+// `lore_vfs_type_t`. Here 0 is unknown and 1 is none. In `lore_vfs_type_t`, 0 is none.
+typedef enum lore_repository_instance_vfs_t {
+  // The VFS isn't known, and no read failed. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The instance's path no longer exists, and nothing names a VFS for the instance. The
+  //   instance may have been an ordinary instance or a virtual instance.
+  LORE_REPOSITORY_INSTANCE_VFS_UNKNOWN = 0,
+  // No VFS: an ordinary instance, whose working tree is a directory on disk
+  LORE_REPOSITORY_INSTANCE_VFS_NONE = 1,
+  // SWFS
+  LORE_REPOSITORY_INSTANCE_VFS_SWFS = 2,
+  // FUSE
+  LORE_REPOSITORY_INSTANCE_VFS_FUSE = 3,
+  // The VFS can't be read. A `LORE_EVENT_LOG` warning gives the reason. One of these holds:
+  // - Lore can't tell whether the instance has an external directory. For example, the
+  //   external root is unavailable, or a move of it is under way or interrupted.
+  // - The config in the instance's external directory can't be read or parsed.
+  LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE = 4,
+} lore_repository_instance_vfs_t;
+
+// Whether a registered instance is mounted.
+typedef enum lore_repository_instance_mount_state_t {
+  // Lore can't tell whether the instance is mounted. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The process that ran the call keeps no record of mounts, and the instance's VFS is
+  //   SWFS, FUSE, unknown or unreadable. Only the Lore service keeps a record of mounts. A
+  //   Lore service whose start failed to set up that record keeps none.
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN = 0,
+  // The Lore service that ran the call records a mount of the instance
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_MOUNTED = 1,
+  // The Lore service that ran the call records no mount of the instance, or the instance is
+  // an ordinary instance, which has no mount
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_NOT_MOUNTED = 2,
+} lore_repository_instance_mount_state_t;
 
 // The kind of a tracked node.
 typedef enum lore_node_type_t {
@@ -396,6 +432,19 @@ typedef enum lore_link_pin_resolution_t {
   LORE_LINK_PIN_RESOLUTION_THEIRS = 1,
 } lore_link_pin_resolution_t;
 
+// What decided a file's unmergeability.
+typedef enum lore_unmergeable_source_t {
+  // Neither the file nor the extension list: the file is mergeable.
+  LORE_UNMERGEABLE_SOURCE_NEITHER = 0,
+  // The file's own decision.
+  LORE_UNMERGEABLE_SOURCE_FILE = 1,
+  // An entry of the repository's extension list, matched by the file's name.
+  LORE_UNMERGEABLE_SOURCE_EXTENSION_LIST = 2,
+  // The file carries no decision of its own and the repository's extension list could not be
+  // read, so the file's unmergeability is unknown.
+  LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE = 3,
+} lore_unmergeable_source_t;
+
 // Which authentication path a client takes if a server advertises both its
 // gRPC auth service and an OIDC issuer. A path the server does not
 // advertise cannot be taken.
@@ -408,6 +457,17 @@ typedef enum lore_auth_mode_t {
   // The OIDC path, through the advertised OIDC issuer.
   LORE_AUTH_MODE_OIDC = 2,
 } lore_auth_mode_t;
+
+// The unmergeability decision to give a file. There is deliberately no zero value: a
+// zero-initialized field has chosen no decision and must not be passed as one.
+typedef enum lore_unmergeable_decision_t {
+  // The file is unmergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_UNMERGEABLE = 1,
+  // The file is mergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_MERGEABLE = 2,
+  // The file carries no decision of its own, and the repository's extension list decides.
+  LORE_UNMERGEABLE_DECISION_AUTO = 3,
+} lore_unmergeable_decision_t;
 
 // Virtual File System type for repository operations.
 //
@@ -874,7 +934,7 @@ typedef struct lore_branch_list_entry_event_data_t {
   struct lore_branch_point_array_t stack;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Set when this branch is the current branch.
   uint8_t is_current;
@@ -922,7 +982,7 @@ typedef struct lore_branch_info_event_data_t {
   struct lore_hash_t branch_point;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Stack of branch points this branch was created from.
   struct lore_branch_point_array_t stack;
@@ -2047,7 +2107,7 @@ typedef struct lore_lock_file_status_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_status_event_data_t;
 
@@ -2065,7 +2125,7 @@ typedef struct lore_lock_file_query_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_query_event_data_t;
 
@@ -2256,6 +2316,10 @@ typedef struct lore_repository_instance_event_data_t {
   // `.lore/instance` at all, 4 when the registration's data is missing from
   // the local store or malformed, which leaves every other field zero or empty
   uint8_t stale;
+  // The VFS that serves the instance's working tree
+  enum lore_repository_instance_vfs_t vfs_type;
+  // Whether the instance is mounted
+  enum lore_repository_instance_mount_state_t mount_state;
 } lore_repository_instance_event_data_t;
 
 // Data for the event emitted when state verification starts.
@@ -4008,6 +4072,29 @@ typedef struct lore_branch_scope_event_data_t {
   uint8_t inherited;
 } lore_branch_scope_event_data_t;
 
+// Data for a notification that a repository was renamed.
+typedef struct lore_notification_repository_renamed_event_data_t {
+  // Name of the repository after the rename.
+  struct lore_string_t name;
+  // Name of the repository before the rename. Empty when the rename found the new name
+  // already in place.
+  struct lore_string_t previous_name;
+  // Identifier of the user that renamed the repository.
+  struct lore_string_t user_id;
+} lore_notification_repository_renamed_event_data_t;
+
+// One file's unmergeability, and what decided it, in the staged revision: for a file given a
+// decision, the state the call leaves.
+typedef struct lore_file_unmergeable_event_data_t {
+  // The file's path, relative to the repository root.
+  struct lore_string_t path;
+  // Set where the file is unmergeable. Clear where it is mergeable, and where `source` says
+  // the extension list the file is left to can't be read.
+  uint8_t unmergeable;
+  // What decided it.
+  enum lore_unmergeable_source_t source;
+} lore_file_unmergeable_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4536,6 +4623,11 @@ enum lore_event_id_t {
   LORE_EVENT_SCOPE_ARCHIVE,
   // The scope of a branch, which a branch create and a branch info report.
   LORE_EVENT_BRANCH_SCOPE,
+  // A notification that a repository was renamed.
+  LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED,
+  // One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+  // decision, with the state the set leaves.
+  LORE_EVENT_FILE_UNMERGEABLE,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4802,6 +4894,8 @@ typedef struct lore_event_t {
     struct lore_scope_event_data_t scope_rename;
     struct lore_scope_event_data_t scope_archive;
     struct lore_branch_scope_event_data_t branch_scope;
+    struct lore_notification_repository_renamed_event_data_t notification_repository_renamed;
+    struct lore_file_unmergeable_event_data_t file_unmergeable;
   };
 } lore_event_t;
 
@@ -5082,6 +5176,14 @@ typedef struct lore_branch_diff_args_t {
   struct lore_string_t path;
   // Attempt to auto resolve conflicts
   uint8_t auto_resolve;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_branch_diff_args_t;
 
 // Arguments for applying write protection to a branch.
@@ -5258,7 +5360,9 @@ typedef struct lore_branch_metadata_set_args_t {
   struct lore_string_t branch;
   // Metadata keys to set (parallel with `values`/`formats`)
   struct lore_string_array_t keys;
-  // Values to set, one per key (decoded per the matching `formats` entry)
+  // Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each key, one per key
   struct lore_metadata_type_array_t formats;
@@ -5385,13 +5489,29 @@ typedef struct lore_file_metadata_set_args_t {
   struct lore_string_array_t paths;
   // An array of keys
   struct lore_string_array_t keys;
-  // An array of values
+  // An array of values. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Pointer to an array of formats
   struct lore_metadata_type_array_t formats;
   // Pointer to an array of entry counts per path
   struct lore_uint32_array_t entries;
 } lore_file_metadata_set_args_t;
+
+// Arguments for giving files an unmergeability decision.
+typedef struct lore_file_unmergeable_set_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+  // The decision to give each file
+  enum lore_unmergeable_decision_t decision;
+} lore_file_unmergeable_set_args_t;
+
+// Arguments for reporting the unmergeability of files.
+typedef struct lore_file_unmergeable_show_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+} lore_file_unmergeable_show_args_t;
 
 // Arguments for resetting files to a revision, optionally deleting what the revision does not
 // hold.
@@ -5930,6 +6050,14 @@ typedef struct lore_revision_diff_args_t {
   struct lore_string_t revision_target;
   // Repository-relative paths to restrict the diff to; empty for all
   struct lore_string_array_t paths;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_revision_diff_args_t;
 
 // Arguments for finding revisions by metadata or revision number.
@@ -5986,7 +6114,9 @@ typedef struct lore_revision_metadata_list_args_t {
 typedef struct lore_revision_metadata_set_args_t {
   // Metadata keys (parallel with `values` and `formats`)
   struct lore_string_array_t keys;
-  // Metadata values, decoded per the matching format
+  // Metadata values, decoded per the matching format. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each entry
   struct lore_metadata_type_array_t formats;
@@ -6932,7 +7062,9 @@ typedef struct lore_repository_metadata_get_args_t {
 typedef struct lore_repository_metadata_set_args_t {
   // Metadata keys to set, positionally aligned with `values` and `formats`
   struct lore_string_array_t keys;
-  // Values to set, one per key, encoded per the matching `formats` entry
+  // Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value format/type for each key-value pair
   struct lore_metadata_type_array_t formats;
@@ -7530,6 +7662,11 @@ uint8_t lore_status_is_outcome_unknown(int32_t status);
 // Resolve user IDs to display names using the remote authentication service.
 // Requires an authenticated connection.
 //
+// The user directory may be asked in several requests. The call fails only
+// when every request fails; otherwise a user ID whose request failed gets no
+// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
+// are valid.
+//
 // When no user IDs are provided, returns the current user's identity using
 // locally cached tokens (equivalent to `lore_auth_local_user_info`).
 //
@@ -7947,6 +8084,7 @@ void lore_branch_info_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 int32_t lore_branch_diff(const struct lore_global_args_t *globals,
@@ -7979,6 +8117,7 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 void lore_branch_diff_async(const struct lore_global_args_t *globals,
@@ -9440,6 +9579,128 @@ void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
                                   const struct lore_file_metadata_set_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
+// Give each file `paths` names the decision `decision`, a `lore_unmergeable_decision_t`, and stage
+// it. A path naming a directory stands for every file below it in the staged revision, except the
+// files below a link's mount. A file whose decision already is `decision` is left as it is; any
+// other is staged with the decision as an edit of it is staged: as added or moved where it is
+// staged so, as moved where it is marked dirty as moved, and as modified otherwise. Nothing on
+// disk changes. The next commit records the decision with what the working tree holds then, edits
+// not staged yet and a deletion included. Files the view leaves out are reached only where the
+// global `force` argument is set: otherwise a directory passes them by. A file the view leaves
+// out, with no file in the working tree at its path, keeps its committed content where only
+// decisions are staged for it. A path outside the repository, one the staged revision doesn't
+// hold, a deleted one, a file the staged revision doesn't track, one naming a link, its mount or
+// a path inside it, and, without `force`, one the view leaves out fail the call with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before any `LORE_EVENT_FILE_UNMERGEABLE`, and nothing is
+// staged. Each file's event holds the unmergeability the call leaves it with and what decided it,
+// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
+// repository's extension list, read as `lore_file_unmergeable_show` reads it.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_set(const struct lore_global_args_t *globals,
+                                  const struct lore_file_unmergeable_set_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_set`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_set_async(const struct lore_global_args_t *globals,
+                                     const struct lore_file_unmergeable_set_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Report whether each file `paths` names is unmergeable, and what decided it, in the staged
+// revision: the file's own decision, or the repository's extension list for a file that carries
+// none. The list is read from the remote, or from the local store for a local or offline call and
+// where the remote can't be reached; where it can't be read, a file that needs it reports
+// `LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE`. A path naming a directory stands for every file
+// below it, the view or not, except the files below a link's mount. A path a forced
+// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_show(const struct lore_global_args_t *globals,
+                                   const struct lore_file_unmergeable_show_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_show`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_show_async(const struct lore_global_args_t *globals,
+                                      const struct lore_file_unmergeable_show_args_t *args,
+                                      struct lore_event_callback_config_t callback);
+
 // Reset files to the state recorded in the current or target revision.
 //
 // # Events
@@ -10281,8 +10542,11 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_acquire_args_t *args,
                                struct lore_event_callback_config_t callback);
@@ -10307,8 +10571,11 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_acquire_args_t *args,
                                   struct lore_event_callback_config_t callback);
@@ -10441,8 +10708,8 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_release_args_t *args,
                                struct lore_event_callback_config_t callback);
@@ -10467,8 +10734,8 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 void lore_lock_file_release_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_release_args_t *args,
                                   struct lore_event_callback_config_t callback);
@@ -11218,6 +11485,9 @@ void lore_repository_create_async(const struct lore_global_args_t *globals,
 
 // Delete a Lore repository on the remote server.
 //
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
+// does not contact the remote.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11261,6 +11531,9 @@ void lore_repository_delete_async(const struct lore_global_args_t *globals,
 // `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
 // empty, the call renames the repository of the instance at `repository_path`.
 //
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote) for a valid
+// `name`, and the call does not contact the remote.
+//
 // On failure, `status` is error code 9 (not supported) when the remote cannot rename
 // repositories, and error code 54 (rename incomplete) when the remote can have stopped the
 // rename after its checks passed. Error codes 28 (disconnected) and 31 (slow down) can also
@@ -11283,7 +11556,6 @@ void lore_repository_delete_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_repository_rename(const struct lore_global_args_t *globals,
@@ -11303,7 +11575,6 @@ int32_t lore_repository_rename(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_repository_rename_async(const struct lore_global_args_t *globals,
@@ -11964,6 +12235,7 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 int32_t lore_revision_diff(const struct lore_global_args_t *globals,
                            const struct lore_revision_diff_args_t *args,
@@ -11990,6 +12262,7 @@ int32_t lore_revision_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 void lore_revision_diff_async(const struct lore_global_args_t *globals,
                               const struct lore_revision_diff_args_t *args,
@@ -13997,6 +14270,7 @@ void lore_service_set_use_automatically_async(const struct lore_global_args_t *g
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
                                     const struct lore_notification_subscribe_args_t *args,
                                     struct lore_event_callback_config_t callback);
@@ -14027,6 +14301,7 @@ int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 void lore_notification_subscribe_async(const struct lore_global_args_t *globals,
                                        const struct lore_notification_subscribe_args_t *args,
                                        struct lore_event_callback_config_t callback);
@@ -14214,9 +14489,24 @@ void lore_repository_metadata_clear_async(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // List the registered instances of the repository, each through a
-// `LORE_EVENT_REPOSITORY_INSTANCE` event. A registration whose data is missing
-// from the local store, malformed, or can't be read is left out, and a
-// `LORE_EVENT_LOG` warning counts those left out of each kind.
+// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+//
+// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
+// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
+// read reports `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a
+// `LORE_EVENT_LOG` warning gives the reason. The call sends one warning for
+// each such instance. When the reason applies to the whole external root, for
+// example while the root is unavailable, the call sends one warning that
+// gives the count of those instances.
+//
+// The event's `mount_state` field says whether the instance is mounted. Only
+// the Lore service knows which instances are mounted. When another process
+// runs the call, a virtual instance reports
+// `LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN`.
+//
+// A registration whose data is missing from the local store, malformed, or
+// can't be read is left out, and a `LORE_EVENT_LOG` warning counts those left
+// out of each kind.
 int32_t lore_repository_instance_list(const struct lore_global_args_t *globals,
                                       const struct lore_repository_instance_list_args_t *args,
                                       struct lore_event_callback_config_t callback);
@@ -14230,7 +14520,10 @@ void lore_repository_instance_list_async(const struct lore_global_args_t *global
 // exists, those whose path holds no checkout, and those whose path now holds
 // a repository naming a different current instance. Each removed instance is
 // reported through a `LORE_EVENT_REPOSITORY_INSTANCE` event whose `stale` field
-// gives the reason. Also removes each registration whose data is missing from
+// gives the reason. A removed instance whose VFS can't be read reports
+// `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a `LORE_EVENT_LOG` warning
+// says why. `lore_repository_instance_list` describes these warnings. Also
+// removes each registration whose data is missing from
 // the local store or malformed, reported with `stale` 4, and, where it finds any,
 // then registers the current instance again where it has no registration. Under
 // `globals.dry_run`

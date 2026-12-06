@@ -201,6 +201,8 @@ pub enum LoreCommand {
     ScopeInfo(crate::scope::LoreScopeInfoArgs),
     ScopeRename(crate::scope::LoreScopeRenameArgs),
     ScopeArchive(crate::scope::LoreScopeArchiveArgs),
+    FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
+    FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
     // FORK-LOCAL: appended after upstream's variants to preserve upstream bitcode discriminants.
     ManagedBranchPush(crate::branch::LoreManagedBranchPushArgs),
 }

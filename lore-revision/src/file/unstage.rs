@@ -1295,9 +1295,11 @@ async fn unstage_node(
             });
         }
 
-        // After clearing Staged, re-check filesystem: clear Dirty if file matches current
-        // revision. If still differs, preserve Dirty.
+        // With Staged cleared, a file that matches the current revision is clean, so its dirty
+        // flags go too. A moved file keeps them whatever its content: clearing them drops the
+        // move action, and the next commit would then take the move the caller unstaged.
         if node.is_dirty()
+            && !node.is_dirty_move()
             && node.is_file()
             && let Ok(info) = operation.file_info(&node_path).await
             && info.is_file()
@@ -1772,7 +1774,7 @@ fn demote_subnodes_to_dirty<'a>(
             let next_child_sibling = child_node.sibling();
 
             let Some(child_name) = child_block
-                .node_name_ref_or_skip(child_node_index, child_node_id)
+                .node_name_ref_or_skip(child_node_id)
                 .forward::<UnstageError>("Failed to read node name")?
             else {
                 child_node_iter = next_child_sibling;

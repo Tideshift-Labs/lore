@@ -23,6 +23,8 @@ use lore::interface::LoreRepositoryGcArgs;
 use lore::interface::LoreRepositoryInfoArgs;
 use lore::interface::LoreRepositoryInstanceCloneMethod;
 use lore::interface::LoreRepositoryInstanceClonePhase;
+use lore::interface::LoreRepositoryInstanceMountState;
+use lore::interface::LoreRepositoryInstanceVfs;
 use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
@@ -34,6 +36,7 @@ use lore::interface::LoreRepositoryVerifyStateArgs;
 use lore::interface::LoreSharedStoreMode;
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryDeleteArgs;
+use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreVfsType;
 use parking_lot::Mutex;
 
@@ -213,7 +216,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "key")]
     layer_metadata: Option<String>,
 
-    /// Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+    /// Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
     #[clap(long, value_name = "file")]
     prefetch: Option<String>,
 
@@ -265,6 +268,18 @@ pub struct RepositoryDeleteArgs {
     /// URL of repository, or a bare name or ID resolved against this repository's remote
     #[clap(value_name = "url")]
     url: String,
+}
+
+#[lore_macro::test_pub]
+#[derive(Args)]
+pub struct RepositoryRenameArgs {
+    /// The new name of the repository
+    #[clap(long, value_name = "new-name")]
+    name: String,
+
+    /// URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the repository of the current instance
+    #[clap(value_name = "url", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    url: Option<String>,
 }
 
 #[derive(Args)]
@@ -400,6 +415,23 @@ pub enum RepositoryCommands {
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
 
+    /// Rename a repository
+    ///
+    /// The repository keeps its ID, so instances, links and layers that refer to it keep working
+    /// without a new clone. The old name is free once the rename completes: a clone or lookup by
+    /// the old name finds no repository, and another repository can take it unless the remote's
+    /// registry keeps it. Renaming takes the permission that deleting the repository takes:
+    /// `owner` or `admin`, or `write` for the repository's creator.
+    ///
+    /// A rename the remote may have stopped after its checks passed fails as incomplete, with
+    /// exit code 54, naming the repository by a URL that carries its ID. Running the same rename
+    /// again on that URL is safe and completes it; if another repository has taken the new name
+    /// meanwhile, rename the repository back to its old name.
+    /// A rename that fails as disconnected can also be incomplete. On this fork, a rename whose
+    /// answer was lost fails as outcome unknown, with exit code 248. A rename to the name the
+    /// repository already holds succeeds.
+    Rename(RepositoryRenameArgs),
+
     /// Verify repository state consistency
     Verify(RepositoryVerifyArgs),
 
@@ -435,7 +467,11 @@ pub struct RepositoryInstanceArgs {
 
 #[derive(Subcommand)]
 pub enum RepositoryInstanceCommands {
-    /// List the registered instances of this repository that the local store can read
+    /// List the registered instances of this repository that the local store can read. A virtual
+    /// instance is listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command,
+    /// the listing also says whether the instance is mounted. Otherwise the mount state is
+    /// unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+    /// warning gives the reason
     List,
     /// Remove stale instance registrations: paths that no longer exist, paths that hold no
     /// revision, paths that now hold a different instance, and registrations whose data is missing
@@ -1075,6 +1111,40 @@ pub fn handle_repository_delete(globals: LoreGlobalArgs, args: &RepositoryDelete
                         anstyle::Reset
                     );
                 }
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, args.into(), callback) as u8;
+}
+
+pub fn handle_repository_rename(globals: LoreGlobalArgs, args: &RepositoryRenameArgs) -> u8 {
+    let name = args.name.clone();
+    let args = LoreRepositoryRenameArgs {
+        repository_url: LoreString::from(&args.url),
+        name: LoreString::from_str(&name),
+    };
+
+    let dry_run = globals.dry_run();
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::Complete(data) if data.status == 0 => {
+                println!(
+                    "{}Repository {} {name}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "would be renamed to"
+                    } else {
+                        "renamed to"
+                    },
+                    anstyle::Reset
+                );
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1799,6 +1869,7 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::List(args) => handle_repository_list(globals, args),
         RepositoryCommands::Create(args) => handle_repository_create(globals, args),
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
+        RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(
@@ -1846,6 +1917,38 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
+/// Suffix for the `vfs_type` value of a `RepositoryInstance` event: the VFS of a virtual
+/// instance, and a mark on an instance whose VFS can't be read. An ordinary instance gets none,
+/// and neither does an instance whose VFS is unknown.
+fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+    match vfs {
+        LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
+        LoreRepositoryInstanceVfs::Swfs => " swfs",
+        LoreRepositoryInstanceVfs::Fuse => " fuse",
+        LoreRepositoryInstanceVfs::Unreadable => " (vfs unreadable)",
+    }
+}
+
+/// Suffix for the `mount_state` value of a `RepositoryInstance` event whose `vfs_type` is `vfs`.
+/// Only a virtual instance gets one: an ordinary instance has no mount, and an instance whose
+/// VFS is unknown or can't be read may be ordinary.
+fn instance_mount_suffix(
+    vfs: LoreRepositoryInstanceVfs,
+    mount_state: LoreRepositoryInstanceMountState,
+) -> &'static str {
+    match (vfs, mount_state) {
+        (
+            LoreRepositoryInstanceVfs::None
+            | LoreRepositoryInstanceVfs::Unknown
+            | LoreRepositoryInstanceVfs::Unreadable,
+            _,
+        ) => "",
+        (_, LoreRepositoryInstanceMountState::Mounted) => " (mounted)",
+        (_, LoreRepositoryInstanceMountState::NotMounted) => " (not mounted)",
+        (_, LoreRepositoryInstanceMountState::Unknown) => " (mount unknown)",
+    }
+}
+
 fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstanceListArgs {};
 
@@ -1854,11 +1957,13 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
             LoreEvent::Complete(_) => {}
             LoreEvent::RepositoryInstance(data) => {
                 println!(
-                    "{} {} {} {}{}",
+                    "{} {} {} {}{}{}{}",
                     data.instance_id,
                     data.path,
                     data.branch_name,
                     data.revision,
+                    instance_vfs_suffix(data.vfs_type),
+                    instance_mount_suffix(data.vfs_type, data.mount_state),
                     instance_stale_suffix(data.stale)
                 );
             }

@@ -11,6 +11,7 @@ use lore_proto::lore::notification;
 use lore_proto::lore::notification::event::Event::BranchCreated;
 use lore_proto::lore::notification::event::Event::BranchDeleted;
 use lore_proto::lore::notification::event::Event::BranchPushed;
+use lore_proto::lore::notification::event::Event::RepositoryRenamed;
 use lore_proto::lore::notification::event::Event::ResourceLocked;
 use lore_proto::lore::notification::event::Event::ResourceUnlocked;
 use lore_proto::lore::notification::notification_service_client;
@@ -25,6 +26,7 @@ use lore_revision::lore_debug;
 use lore_revision::notification::LoreNotificationBranchCreatedEventData;
 use lore_revision::notification::LoreNotificationBranchDeletedEventData;
 use lore_revision::notification::LoreNotificationBranchPushedEventData;
+use lore_revision::notification::LoreNotificationRepositoryRenamedEventData;
 use lore_revision::notification::LoreNotificationResourceLockedEventData;
 use lore_revision::notification::LoreNotificationResourceUnlockedEventData;
 use lore_revision::notification::LoreNotificationSubscribedEventData;
@@ -396,6 +398,14 @@ fn handle_event(event: &notification::Event) -> Result<(), NotificationError> {
                 user_id: LoreString::from(&data.user_id),
                 branch,
                 paths,
+            })
+            .send();
+        }
+        Some(RepositoryRenamed(data)) => {
+            LoreEvent::NotificationRepositoryRenamed(LoreNotificationRepositoryRenamedEventData {
+                name: LoreString::from(&data.name),
+                previous_name: LoreString::from(&data.previous_name),
+                user_id: LoreString::from(&data.user_id),
             })
             .send();
         }

@@ -61,6 +61,7 @@ use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
+use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
@@ -95,65 +96,91 @@ pub struct RevisionMetadata {
     pub merged_by: Option<String>,
     /// Perforce changelist association
     pub p4_changelist: Option<String>,
-    /// Revision this was cherry-picked from
-    pub cherry_picked_from: Hash,
-    /// Revision this was reverted from
-    pub reverted_from: Hash,
+    /// Revision this was cherry-picked from, `None` when the key is absent or is not a hash
+    pub cherry_picked_from: Option<Hash>,
+    /// Revision this was reverted from, `None` when the key is absent or is not a hash
+    pub reverted_from: Option<Hash>,
     /// Change Request ID
     pub change_request: Option<String>,
 }
 
 impl RevisionMetadata {
+    /// Read the reserved keys a revision's metadata holds.
+    ///
+    /// Each key is read for the type its writer stored it under, taken from the
+    /// entry's own tag. Picking a field by the width of the value instead would
+    /// make two keys of one width indistinguishable, so eight bytes of text
+    /// would report as a timestamp and thirty-two as an origin revision. A key
+    /// carrying another type is left at its default, the same as one the
+    /// revision does not hold: the value is not the thing the field names.
     pub fn from_metadata(metadata: Metadata) -> Self {
         let mut revision_metadata = RevisionMetadata::default();
-        metadata.walk(|key, value, _value_type| {
-            let key = std::str::from_utf8(key).unwrap_or("<binary>");
+        metadata.walk(|key, value, value_type| {
+            let Ok(key) = std::str::from_utf8(key) else {
+                return;
+            };
+            let text = || match value_type {
+                metadata::MetadataType::String => Metadata::to_string(value).ok(),
+                _ => None,
+            };
+            // The zero hash names no revision, so an origin holding it is absent.
+            let hash = || match value_type {
+                metadata::MetadataType::Hash => {
+                    Metadata::to_hash(value).ok().filter(|hash| !hash.is_zero())
+                }
+                _ => None,
+            };
+            let number = || match value_type {
+                metadata::MetadataType::Numeric => Metadata::to_u64(value).ok(),
+                _ => None,
+            };
+
             match key {
                 metadata::MESSAGE => {
-                    revision_metadata.message =
-                        std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    // A message is text by contract, so one whose bytes are not
+                    // valid UTF-8 is reported as unreadable rather than dropped:
+                    // a revision with no message and one whose message cannot be
+                    // decoded are different things.
+                    if value_type == metadata::MetadataType::String {
+                        revision_metadata.message =
+                            std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    }
                 }
-                metadata::TIMESTAMP if value.len() == std::mem::size_of::<u64>() => {
-                    revision_metadata.timestamp = u64::from_le_bytes(value.try_into().unwrap());
+                metadata::TIMESTAMP => {
+                    if let Some(value) = number() {
+                        revision_metadata.timestamp = value;
+                    }
                 }
-                metadata::BRANCH if value.len() == std::mem::size_of::<Context>() => {
-                    revision_metadata.branch = value.into();
+                metadata::BRANCH => {
+                    if value_type == metadata::MetadataType::Context
+                        && let Ok(value) = Metadata::to_context(value)
+                    {
+                        revision_metadata.branch = value;
+                    }
                 }
                 metadata::CREATED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.created_by = Some(value.to_string());
-                    }
+                    revision_metadata.created_by = text().map(str::to_string);
                 }
                 metadata::COMMITTED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.committed_by = Some(value.to_string());
-                    }
+                    revision_metadata.committed_by = text().map(str::to_string);
                 }
                 metadata::REVIEWED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.reviewed_by = Some(value.to_string());
-                    }
+                    revision_metadata.reviewed_by = text().map(str::to_string);
                 }
                 metadata::MERGED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.merged_by = Some(value.to_string());
-                    }
+                    revision_metadata.merged_by = text().map(str::to_string);
                 }
                 metadata::P4_CHANGELIST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.p4_changelist = Some(value.to_string());
-                    }
+                    revision_metadata.p4_changelist = text().map(str::to_string);
                 }
-                metadata::CHERRY_PICKED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.cherry_picked_from = value.into();
+                metadata::CHERRY_PICKED_FROM => {
+                    revision_metadata.cherry_picked_from = hash();
                 }
-                metadata::REVERTED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.reverted_from = value.into();
+                metadata::REVERTED_FROM => {
+                    revision_metadata.reverted_from = hash();
                 }
                 metadata::CHANGE_REQUEST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.change_request = Some(value.to_string());
-                    }
+                    revision_metadata.change_request = text().map(str::to_string);
                 }
                 _ => {}
             }
@@ -177,8 +204,12 @@ pub struct DiffResult {
 }
 
 /// One item emitted on the sender by a streaming 3-way diff: a single per-path
-/// `Change`, or a `Conflict` pair (source-side change, target-side change).
-/// Mirrors the `oneof payload` shape of `lore.thin_client.v1.RevisionDiffResponse`.
+/// `Change`, a `Conflict` pair (source-side change, target-side change), or
+/// `Resolved`: a conflict the branch diff's auto-resolve resolved, as the
+/// source-side change and the change it resolves to, in the conflict's box.
+/// `Change` and `Conflict` mirror the `oneof payload` shape of
+/// `lore.thin_client.v1.RevisionDiffResponse`, which sends `Resolved` as the
+/// `change` it resolves to.
 ///
 /// `Conflict` boxes its pair so that `Change` (the hot path) does not pay
 /// the inline-pair padding cost on every send. `Change` itself stays
@@ -189,6 +220,7 @@ pub struct DiffResult {
 pub enum DiffItem {
     Change(NodeChange),
     Conflict(Box<(NodeChange, NodeChange)>),
+    Resolved(Box<(NodeChange, NodeChange)>),
 }
 
 /// Per-conflict history-walk result, returned by tasks spawned in the
@@ -563,6 +595,7 @@ pub async fn diff3_with_source_cap(
             target_moves,
             renamed_alike,
             &mut joined_conflicts,
+            (&repository, &state_target),
             include_same,
         )
         .await?;
@@ -645,6 +678,7 @@ pub async fn diff3_with_source_cap(
             // actually from the target state to the source current
             // latest state.
             change.from = target_conflict.to.clone();
+            change.flags |= change::Flags::FromTarget;
             joined_changes.push(change);
         } else {
             lore_debug!(
@@ -995,10 +1029,9 @@ async fn replacement_conflict(
     let base = mount_node_change_state(repository, state_base, path).await;
     let source = mount_node_change_state(repository, state_source, path).await;
     let target = mount_node_change_state(repository, state_target, path).await;
-    (
-        mount_conflict_change(base.clone(), source),
-        mount_conflict_change(base, target),
-    )
+    let mut target = mount_conflict_change(base.clone(), target);
+    target.flags |= change::Flags::ToTarget;
+    (mount_conflict_change(base, source), target)
 }
 
 /// The node `state` holds at `path`, which is the link node itself where the path ends at a mount
@@ -1132,7 +1165,8 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 }
                 // The walk lists the moved path too where the source changed it, and joins it
                 // there.
-                (FileAction::Delete, Some(moved)) => {
+                (FileAction::Delete, Some(mut moved)) => {
+                    moved.flags |= change::Flags::ToTarget;
                     joined.target_moves.push(moved);
                     continue;
                 }
@@ -1347,21 +1381,35 @@ fn holds_node(target: &NodeChange, source: &NodeChange) -> bool {
         && target.to.address.context == source.from.address.context
 }
 
-/// The target node `target` names, standing at `path` and read through `side`'s repository.
+/// One of the two sides of a change.
+#[derive(Clone, Copy)]
+enum ChangeSide {
+    From,
+    To,
+}
+
+/// Puts the `side` side of `change` onto the target node `target` names, standing at `path` and
+/// read through that side's repository, and marks the side as one in the target revision.
 fn on_target(
-    side: &change::NodeChangeState,
+    change: &mut NodeChange,
+    side: ChangeSide,
     target: &change::NodeChangeState,
     path: &RelativePath,
-) -> change::NodeChangeState {
-    change::NodeChangeState {
+) {
+    let (state, in_target) = match side {
+        ChangeSide::From => (&mut change.from, change::Flags::FromTarget),
+        ChangeSide::To => (&mut change.to, change::Flags::ToTarget),
+    };
+    *state = change::NodeChangeState {
         mapping: state::NodeMapping {
-            repository: side.mapping.repository.clone(),
+            repository: state.mapping.repository.clone(),
             state: target.mapping.state.clone(),
             path: path.clone(),
             node: target.mapping.node,
         },
         ..target.clone()
-    }
+    };
+    change.flags |= in_target;
 }
 
 /// Puts `change`, the source's change of a node the target changed too, onto the target's node:
@@ -1375,9 +1423,9 @@ fn onto_target_node(
     takes_content: bool,
     mode: Option<u16>,
 ) {
-    change.from = on_target(&change.from, &target.to, target.path());
+    on_target(change, ChangeSide::From, &target.to, target.path());
     if takes_content {
-        change.to = on_target(&change.to, &target.to, at);
+        on_target(change, ChangeSide::To, &target.to, at);
     } else {
         change.to.mapping.path = at.clone();
     }
@@ -1396,14 +1444,16 @@ enum Settled {
     Conflict,
 }
 
-/// Records `source` and `target` as a pair of changes that conflict.
+/// Records `source` and `target` as a pair of changes that conflict, each keeping which revision
+/// each of its sides is in.
 fn push_conflict(
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
     mut source: NodeChange,
     mut target: NodeChange,
 ) {
-    source.flags = change::Flags::Conflict;
-    target.flags = change::Flags::Conflict;
+    let sides = change::Flags::FromTarget | change::Flags::ToTarget;
+    source.flags = (source.flags & sides) | change::Flags::Conflict;
+    target.flags = (target.flags & sides) | change::Flags::Conflict;
     conflicts.push((source, target));
 }
 
@@ -1916,15 +1966,17 @@ impl Joined {
     /// by path. The same move on both sides conflicts only where both edit the file, and is kept
     /// in [`Self::renamed_alike`] where it renames a directory only in case. Where the links' rows
     /// settle them, two links to one repository put where no link stood give way to the
-    /// target's. Any other pair settles as [`settle_at_path`] settles it.
+    /// target's. Any other pair settles as [`settle_at_path`] settles it. Marks `target_change`
+    /// as a change on the target's revision.
     #[lore_macro::test_pub]
     async fn join(
         &mut self,
         source_changes: &[NodeChange],
-        target_change: NodeChange,
+        mut target_change: NodeChange,
         at: Result<usize, usize>,
         include_same: bool,
     ) -> Result<(), StateError> {
+        target_change.flags |= change::Flags::ToTarget;
         let Ok(index) = at else {
             if target_change.relocated_from().is_some() {
                 self.target_moves.push(target_change);
@@ -2024,12 +2076,17 @@ async fn settle_moved(
 ///   it names it ([`DirectoryRenames`]).
 /// - A change put at another path is checked against the other side's change at that path,
 ///   spelled as that side's tree spells it, as the join checks the two sides' changes at one path.
+///
+/// `target` is the target revision's tree and its repository, in which
+/// [`MovePairing::take_directory_deletes_from_target`] looks up the node of each directory delete
+/// it takes from the target.
 async fn pair_moved_nodes(
     sources: &mut Vec<NodeChange>,
     targets: &mut Vec<NodeChange>,
     target_moves: Vec<NodeChange>,
     renamed_alike: Vec<NodeChange>,
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
+    target: (&Arc<RepositoryContext>, &Arc<State>),
     include_same: bool,
 ) -> Result<(), StateError> {
     if target_moves.is_empty()
@@ -2051,7 +2108,7 @@ async fn pair_moved_nodes(
     pairing.pair_source_moves();
     pairing.carry_target_changes().await?;
     let mut retargeted = pairing.pair_target_moves();
-    pairing.take_directory_deletes_from_target();
+    pairing.take_directory_deletes_from_target(target).await?;
     pairing.follow_target_directory_moves(&mut retargeted);
     pairing.check_retargeted(retargeted).await?;
     pairing.finish();
@@ -2344,7 +2401,7 @@ impl<'a> MovePairing<'a> {
                 followed.push((other, index, target.path().clone()));
             } else if source.action == FileAction::Delete {
                 let mut source = source.clone();
-                source.from = on_target(&source.from, &target.to, target.path());
+                on_target(&mut source, ChangeSide::From, &target.to, target.path());
                 source.to.mapping.path = target.path().clone();
                 push_conflict(self.conflicts, source, target.clone());
                 let below = indices_below(self.sources, self.sources[other].path().as_str());
@@ -2406,25 +2463,59 @@ impl<'a> MovePairing<'a> {
         )
     }
 
-    /// Takes the `from` side of each directory the source deletes from the target's tree, which
-    /// the working tree holds, where a pairing used up a target change below it, such as an edit
-    /// of a file the source moves out of it.
-    fn take_directory_deletes_from_target(&mut self) {
-        for index in 0..self.sources.len() {
-            let source = &self.sources[index];
-            if source.action != FileAction::Delete
-                || !source.from.flags.is_directory()
-                || self.source_gone[index]
-            {
-                continue;
+    /// Takes the `from` side of each directory the source deletes from `target`, the target's
+    /// tree, which the working tree holds, where a pairing used up a target change below it, such
+    /// as an edit of a file the source moves out of it. The side names the node `target` holds at
+    /// the directory's path, in the revision that numbers it, as a directory the target deletes and
+    /// adds again is another node. A directory `target` does not hold keeps its side. The pass of
+    /// lookups is boxed once it finds such a delete, a cold path: few diffs hold one, and the rest
+    /// allocate nothing.
+    async fn take_directory_deletes_from_target(
+        &mut self,
+        (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    ) -> Result<(), StateError> {
+        let Some(first) =
+            (0..self.sources.len()).find(|&index| self.takes_delete_from_target(index))
+        else {
+            return Ok(());
+        };
+        Box::pin(async move {
+            for index in first..self.sources.len() {
+                if !self.takes_delete_from_target(index) {
+                    continue;
+                }
+                let Some(held) = state
+                    .locate_held_node_below_if_present(
+                        repository.clone(),
+                        ROOT_NODE,
+                        self.sources[index].path().as_str(),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                let source = &mut self.sources[index];
+                let (node, (held_repository, held_state)) = held.into_parts();
+                source.from.mapping.repository = held_repository;
+                source.from.mapping.state = held_state;
+                source.from.mapping.node = node;
+                source.flags |= change::Flags::FromTarget;
             }
-            if let Some(other) = indices_below(self.targets, source.path().as_str())
-                .find(|&other| self.target_gone[other])
-            {
-                self.sources[index].from.mapping.state =
-                    self.targets[other].to.mapping.state.clone();
-            }
-        }
+            Ok::<(), StateError>(())
+        })
+        .await
+    }
+
+    /// Whether the source change at `index` is a directory delete whose `from` side
+    /// [`Self::take_directory_deletes_from_target`] takes from the target: one a pairing has not
+    /// used up, with a target change below it a pairing has.
+    fn takes_delete_from_target(&self, index: usize) -> bool {
+        let source = &self.sources[index];
+        source.action == FileAction::Delete
+            && source.from.flags.is_directory()
+            && !self.source_gone[index]
+            && indices_below(self.targets, source.path().as_str())
+                .any(|other| self.target_gone[other])
     }
 
     /// Spells both sides of each source change through both sides' renames of directories, where
@@ -2540,15 +2631,30 @@ pub async fn diff3_collect(
         diff3(repository, base, source, target, path, include_same, tx)
     })
     .await?;
-    Ok(diff_result_from_summary_and_items(summary, items))
+    Ok(diff_result_from_summary_and_items(
+        summary,
+        items,
+        &mut Dropped,
+    ))
 }
 
-/// Re-assemble a `DiffResult` from a drained streaming `diff3` output.
-/// Used by both `revision::diff3_collect` and `branch::diff3_collect`
-/// after `collect_stream_with_summary` returns.
+/// Keeps none of the changes it is extended with: what a collected 3-way diff keeps of the source
+/// side of each conflict its auto-resolve resolved, for a caller that reads none of them.
+pub(crate) struct Dropped;
+
+impl Extend<NodeChange> for Dropped {
+    fn extend<T: IntoIterator<Item = NodeChange>>(&mut self, _changes: T) {}
+}
+
+/// Re-assemble a `DiffResult` from a drained streaming `diff3` output, each
+/// auto-resolved conflict as the change it resolves to, its source-side change
+/// added to `resolved_sources` in the order of the changes. Used by both
+/// `revision::diff3_collect` and `branch::diff3_collect` after
+/// `collect_stream_with_summary` returns.
 pub(crate) fn diff_result_from_summary_and_items(
     summary: Diff3Summary,
     items: Vec<DiffItem>,
+    resolved_sources: &mut impl Extend<NodeChange>,
 ) -> DiffResult {
     let mut diff = DiffResult {
         base: summary.base,
@@ -2561,6 +2667,11 @@ pub(crate) fn diff_result_from_summary_and_items(
         match item {
             DiffItem::Change(c) => diff.changes.push(c),
             DiffItem::Conflict(pair) => diff.conflicts.push(*pair),
+            DiffItem::Resolved(pair) => {
+                let (source, resolved) = *pair;
+                resolved_sources.extend(Some(source));
+                diff.changes.push(resolved);
+            }
         }
     }
     diff

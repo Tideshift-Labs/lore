@@ -64,6 +64,37 @@ fn apply_refreshed_tokens_empty_over_empty_stays_empty() {
     assert_eq!(auth.authorization_token, "");
 }
 
+// D-AUTH1 with upstream 86f22ea7: a decisive refusal (NotAuthorized /
+// NotAuthenticated) clears the stale authorization token so the next call
+// exchanges again and reports the refusal; a non-decisive failure keeps it.
+
+#[test]
+fn apply_refresh_result_refused_clears_authz_and_keeps_authn() {
+    let auth = seeded_auth("prev-authn", "prev-authz");
+    apply_refresh_result(&auth, String::new(), String::new(), true);
+    let auth = auth.read();
+    assert_eq!(auth.authentication_token, "prev-authn");
+    assert_eq!(auth.authorization_token, "");
+}
+
+#[test]
+fn apply_refresh_result_refused_takes_refreshed_authn() {
+    let auth = seeded_auth("prev-authn", "prev-authz");
+    apply_refresh_result(&auth, "new-authn".to_string(), String::new(), true);
+    let auth = auth.read();
+    assert_eq!(auth.authentication_token, "new-authn");
+    assert_eq!(auth.authorization_token, "");
+}
+
+#[test]
+fn apply_refresh_result_not_refused_keeps_previous_on_empty() {
+    let auth = seeded_auth("prev-authn", "prev-authz");
+    apply_refresh_result(&auth, String::new(), String::new(), false);
+    let auth = auth.read();
+    assert_eq!(auth.authentication_token, "prev-authn");
+    assert_eq!(auth.authorization_token, "prev-authz");
+}
+
 // CR-017(a): dropping the gRPC connection cache must sever the
 // resurrection path -- a fresh `lock_connection` for the same URL after
 // `drop_grpc_connections()` must be a distinct map entry, not the same

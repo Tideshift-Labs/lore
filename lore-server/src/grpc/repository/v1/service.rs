@@ -29,6 +29,7 @@ use lore_proto::lore::repository::v1::ScopeGetResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
+use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -41,6 +42,7 @@ use super::repository_get;
 use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
+use super::repository_rename;
 use super::repository_storage_stats;
 use super::scope_archive;
 use super::scope_create;
@@ -77,6 +79,7 @@ pub struct LoreRepositoryV1Service {
     registry: RepositoryRegistry,
     authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    notification_sender: Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -94,6 +97,7 @@ impl LoreRepositoryV1Service {
         registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        notification_sender: Arc<dyn NotificationSender>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         hook_dispatcher: Arc<HookDispatcher>,
@@ -105,6 +109,7 @@ impl LoreRepositoryV1Service {
             registry,
             authorizer,
             repository_catalog,
+            notification_sender,
             immutable_store,
             mutable_store,
             hook_dispatcher,
@@ -131,6 +136,23 @@ impl LoreRepositoryV1Service {
             );
             return Err(Status::unimplemented(format!(
                 "{method} is not yet available on a cell whose domain enforcement is armed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// FORK-LOCAL (Tideshift, CR-029, 2026-12 sync step 2): refuses an upstream write the domain
+    /// coordinator does not govern on any cell that has a coordinator, armed or not, where the
+    /// write would leave the domain tables stale (upstream-main `RepositoryRename`, 83835958).
+    /// Cells without a coordinator keep upstream's behavior.
+    fn refuse_ungoverned_write_with_coordinator(&self, method: &str) -> Result<(), Status> {
+        if self.domain_context.is_some() {
+            tracing::warn!(
+                method,
+                "Refused an ungoverned write on a cell with a domain coordinator"
+            );
+            return Err(Status::unimplemented(format!(
+                "{method} is not yet available on a cell with a domain coordinator"
             )));
         }
         Ok(())
@@ -180,11 +202,26 @@ impl RepositoryService for LoreRepositoryV1Service {
 
     async fn repository_rename(
         &self,
-        _request: Request<RepositoryRenameRequest>,
+        request: Request<RepositoryRenameRequest>,
     ) -> Result<Response<RepositoryRenameResponse>, Status> {
-        Err(Status::unimplemented(
-            "lore.repository.v1.RepositoryService.RepositoryRename not yet implemented",
-        ))
+        // FORK-LOCAL (Tideshift, CR-029, 2026-12 sync step 2): upstream 83835958 rename binds
+        // the new name, CASes the metadata and unbinds the old name outside governed admission.
+        // Refused on any cell with a domain coordinator, armed or not, so the domain tables never
+        // keep an old name. Governing rename is a follow-up before Lorehub exposes it.
+        self.refuse_ungoverned_write_with_coordinator("RepositoryRename")?;
+        timeout_grpc(
+            self.rpc_timeout,
+            repository_rename::handler(
+                request,
+                &self.registry,
+                &self.authorizer,
+                &self.notification_sender,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
     }
 
     async fn repository_get(

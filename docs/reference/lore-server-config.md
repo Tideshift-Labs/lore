@@ -144,10 +144,10 @@ max_lock_batch = 50
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `check_interval_seconds` | `30` | Seconds between checks. `0` turns the check off. |
+| `check_interval_seconds` | `10` | Seconds between checks. `0` turns the check off. |
 | `low_space_threshold_bytes` | `10737418240` | Warn while free space on a volume holding a local store is below this (10 GiB). |
 
-The reading is taken per volume, not per store: stores sharing a filesystem are checked once and named together in a single warning. The first check runs at startup, so a server starting on a full volume says so immediately. A store path that matches no mounted filesystem is warned about once and goes unmonitored until a mount covers it again.
+The reading is taken per volume, not per store: stores sharing a filesystem are checked once and named together in a single warning. A composite store's `local_cache_min_free_bytes` acts on the reading of its local tier's volume (see [Store settings](#store-settings)). The first check runs at startup, so a server starting on a full volume says so immediately. A store path that matches no mounted filesystem is warned about once and goes unmonitored until a mount covers it again.
 
 At startup the server also reports where each local store lands, warning when the configuration names no path, when the path is inside a system temporary directory (see [Zero-config defaults](#zero-config-defaults)), and when a composite tier names a path nothing is written at.
 
@@ -636,7 +636,7 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 | `compaction_parallel_groups` | `8` | immutable | Number of compaction groups processed in parallel. |
 
 > [!NOTE]
-> The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). Composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
+> The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). `[immutable_store.composite] local_cache_min_free_bytes` sets the free space, in bytes, on the local tier's volume below which the composite store stops writing to the local tier what it reads, stores and copies; those are still answered and stored durably. Writes start again once free space reaches the threshold plus a tenth. Absent, the local tier is written whatever its free space. Writes that peers send to the local store, such as replicated puts, are not stopped by it. The reading is the one `[server.local_store_monitor]` takes, so with the monitor off the threshold has no effect. Other composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
 
 The lock store's `local` mode takes no sub-table — it uses an in-process, in-memory lock store (a single in-memory map) with no fields to configure. Because it lives entirely within one server process, it coordinates locks only on that node; distributed locking across a multi-node cluster requires a plugin backend such as `aws` (DynamoDB).
 
@@ -661,11 +661,12 @@ remote_url = "lores://lore.example.com:41337"
 
 ### Replicated store mode
 
-The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` field is covered here.
+The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` and `slow_response_threshold_ms` fields are covered here.
 
 | Field | Default | Description |
 | --- | --- | --- |
 | `congestion_algorithm` | `cubic` | Congestion controller of each connection the store establishes to the peer's internal QUIC endpoint, which paces what the server sends there, such as the content it stores at the peer: `bbr` or `cubic`. It applies to every connection the store establishes, including those that replace a connection at a periodic refresh or after a failure. A connection already established is reused as it is, with the controller it was established with. What the peer sends back follows the `congestion_algorithm` of the peer's `[server.quic_internal]`. Any other value fails startup. `LORE_QUIC_CONGESTION_ALGORITHM` doesn't apply to it. |
+| `slow_response_threshold_ms` | unset | How long, in milliseconds, a request to the peer may wait to be written, its response may take to start arriving after it, or the response may take to arrive once started, before the response is logged as slow. The time to start arriving includes the peer's handling and the round trip. The log names the client slot, opcode and status, and the connection's congestion window, round-trip time and lost packets, and is rate limited across the process. Unset, no response is logged. The `urc.store.replicated.request.queue_to_written`, `urc.store.replicated.response.time_to_header` and `urc.store.replicated.response.header_to_last_byte` metrics record every response either way. |
 
 ```toml
 [immutable_store]
@@ -674,6 +675,7 @@ mode = "replicated"
 [immutable_store.replicated]
 # remote_url and the store's other settings, not covered here
 congestion_algorithm = "bbr"
+slow_response_threshold_ms = 1000
 ```
 
 ## Topology settings

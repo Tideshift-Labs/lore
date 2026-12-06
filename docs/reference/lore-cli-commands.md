@@ -33,6 +33,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
 * [`lore repository delete`↴](#lore-repository-delete)
+* [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
 * [`lore repository verify state`↴](#lore-repository-verify-state)
 * [`lore repository verify fragment`↴](#lore-repository-verify-fragment)
@@ -122,6 +123,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore file dependency add`↴](#lore-file-dependency-add)
 * [`lore file dependency remove`↴](#lore-file-dependency-remove)
 * [`lore file dependency list`↴](#lore-file-dependency-list)
+* [`lore file unmergeable`↴](#lore-file-unmergeable)
+* [`lore file unmergeable set`↴](#lore-file-unmergeable-set)
+* [`lore file unmergeable clear`↴](#lore-file-unmergeable-clear)
+* [`lore file unmergeable auto`↴](#lore-file-unmergeable-auto)
+* [`lore file unmergeable show`↴](#lore-file-unmergeable-show)
 * [`lore file stage`↴](#lore-file-stage)
 * [`lore file stage move`↴](#lore-file-stage-move)
 * [`lore file stage merge`↴](#lore-file-stage-merge)
@@ -312,6 +318,7 @@ Repository commands
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
 * `delete` — Delete a repository
+* `rename` — Rename a repository
 * `verify` — Verify repository state consistency
 * `dump` — Dump repository state information
 * `gc` — Run a full garbage collection pass on the local repository store
@@ -456,7 +463,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
@@ -468,12 +475,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
-* `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
-
-
-
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+* `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
 
 ## `lore repository delete`
 
@@ -485,7 +489,31 @@ Delete a repository
 
 * `<url>` — URL of repository, or a bare name or ID resolved against this repository's remote
 
+## `lore repository rename`
 
+Rename a repository
+
+The repository keeps its ID, so instances, links and layers that refer to it keep working without a new clone. The old
+name is free once the rename completes: a clone or lookup by the old name finds no repository, and another repository
+can take it unless the remote's registry keeps it. Renaming takes the permission that deleting the repository takes:
+`owner` or `admin`, or `write` for the repository's creator.
+
+A rename the remote may have stopped after its checks passed fails as incomplete, with exit code 54, naming the
+repository by a URL that carries its ID. Running the same rename again on that URL is safe and completes it; if another
+repository has taken the new name meanwhile, rename the repository back to its old name. A rename that fails as
+disconnected can also be incomplete. On this fork, a rename whose answer was lost fails as outcome unknown, with exit
+code 248. A rename to the name the repository already holds succeeds.
+
+**Usage:** `lore repository rename --name <new-name> [url]`
+
+###### **Arguments:**
+
+* `<url>` — URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the
+  repository of the current instance
+
+###### **Options:**
+
+* `--name <new-name>` — The new name of the repository
 
 ## `lore repository verify`
 
@@ -660,7 +688,10 @@ Instance management
 
 ###### **Subcommands:**
 
-* `list` — List the registered instances of this repository that the local store can read
+* `list` — List the registered instances of this repository that the local store can read. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with
+  `(vfs unreadable)`, and a warning gives the reason
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
@@ -680,7 +711,10 @@ Instance management
 
 ## `lore repository instance list`
 
-List the registered instances of this repository that the local store can read
+List the registered instances of this repository that the local store can read. A virtual instance is listed with its
+VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the instance is mounted.
+Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+warning gives the reason
 
 **Usage:** `lore repository instance list`
 
@@ -1083,6 +1117,14 @@ Diff two branches using the common ancestor base revision Will calculate the set
 
 * `--source <source>` — Name of the source branch
 * `--auto-resolve` — Attempt to auto resolve conflicts if true
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 
 
@@ -1386,6 +1428,14 @@ Diff two revisions
 * `--target <revision_target>` — Target revision to compare, by default the current revision
 * `--path <PATH>` — Optional path in repository
 * `--targets <file>` — Path to a targets file
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 
 
@@ -1743,6 +1793,7 @@ File commands
 * `info` — Get info about the given file or directory
 * `metadata` — Manage metadata of a given file or directory
 * `dependency` — Manage file dependencies of files outside links
+* `unmergeable` — Decide whether files are unmergeable, or show what decides it
 * `stage` — Stage changes for commit
 * `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no content is read or staged)
 * `unstage` — Unstage changes to a file or directory
@@ -1903,6 +1954,106 @@ List dependencies or dependents for files
 
   Default value: `0`
 * `--revision <revision>` — Revision to query (defaults to staged/current)
+
+## `lore file unmergeable`
+
+Decide whether files are unmergeable, or show what decides it
+
+**Usage:** `lore file unmergeable <COMMAND>`
+
+###### **Subcommands:**
+
+* `set` — Make files unmergeable, whatever the repository's extension list says
+* `clear` — Make files mergeable, whatever the repository's extension list says
+* `auto` — Remove files' own decisions, so the repository's extension list decides
+* `show` — Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension
+  list, or neither
+
+
+
+## `lore file unmergeable set`
+
+Make files unmergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as any staged file is staged: the next commit records the decision with what the
+working tree holds then, a deletion included, so edits to the file that aren't staged yet go into that commit too. That
+commit reads every file staged, one whose content is unchanged included. Nothing on disk changes. A directory stands for
+every file below it, except the files below a link's mount, and a path naming a link, its mount or a path inside it is
+refused. A file that is unmergeable by its own decision already is left as it is.
+
+Files the view leaves out are reached only with `--force`, as a forced stage reaches them: without it, a directory
+passes them by and a path naming one is refused. A file the view leaves out, with no file in the working tree at its
+path, keeps its committed content where only decisions are staged for it, and `lore --force unstage` takes its decision
+back.
+
+**Usage:** `lore file unmergeable set <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable clear`
+
+Make files mergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as `set` does: the next commit records it with what the working tree holds then, a
+deletion included.
+
+**Usage:** `lore file unmergeable clear <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable auto`
+
+Remove files' own decisions, so the repository's extension list decides.
+
+Stages each file without a decision of its own, as `set` stages one: the next commit records it with what the working
+tree holds then, a deletion included.
+
+**Usage:** `lore file unmergeable auto <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable show`
+
+Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension list, or
+neither.
+
+Reads the staged revision, so a decision staged and not committed yet shows. Every file the paths name is shown, those
+the view leaves out included. The extension list is read from the remote, or from the local store with `--local` or
+`--offline` and where the remote can't be reached. Changes nothing.
+
+**Usage:** `lore file unmergeable show <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
 
 
 
@@ -2542,7 +2693,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
@@ -2554,12 +2705,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
-* `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
-
-
-
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+* `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
 
 ## `lore stage`
 

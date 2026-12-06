@@ -150,7 +150,7 @@ pub struct LoreBranchListEntryEventData {
     pub stack: LoreArray<LoreBranchPoint>,
     /// Identifier of the user who created the branch.
     pub creator: LoreString,
-    /// Creation time of the branch as a timestamp.
+    /// Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
     pub created: u64,
     /// Set when this branch is the current branch.
     #[serde(with = "u8_as_bool")]
@@ -3553,20 +3553,19 @@ impl CascadeRepository {
         &self.reached.reaches[self.start]
     }
 
-    /// The paths the repository's outcome is reported under: those of the links the next commit
-    /// keeps, or of every link where none does.
-    fn report_paths(&self) -> impl Iterator<Item = &str> {
+    /// The links the repository's outcome is reported under: those the next commit keeps, or every
+    /// link where none does.
+    fn report_reaches(&self) -> impl Iterator<Item = &link::LinkReach> {
         let leads = self.reached.reaches.iter().any(|reach| reach.leads);
         self.reached
             .reaches
             .iter()
             .filter(move |reach| reach.leads || !leads)
-            .map(|reach| reach.mount_path.as_str())
     }
 
     fn mounts(&self) -> String {
-        self.report_paths()
-            .map(link::display_path)
+        self.report_reaches()
+            .map(|reach| reach.place.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -3602,9 +3601,12 @@ impl LinkedBranches {
     /// Reports how each linked repository's branch was resolved, once the whole create succeeded.
     fn report(&self, branch: BranchId) {
         for (linked, outcome) in &self.outcomes {
-            for path in linked.report_paths() {
+            for path in linked
+                .report_reaches()
+                .filter_map(|reach| reach.place.mount_path())
+            {
                 link::report_branch_outcome(
-                    path,
+                    path.as_str(),
                     linked.reached.repository,
                     branch,
                     outcome.revision,
@@ -3651,10 +3653,12 @@ async fn create_linked_branches(
             rows.push((mount_state, mount.link, mount.staged == staged));
         }
     }
-    let first_level = link::reach_links(repository, rows, current_branch, "", 0).await;
-    let reached = link::collect_with_context(repository, first_level)
-        .await
-        .forward::<BranchError>("walking the nested links")?;
+    let reached = async {
+        let first_level = link::reach_links(repository, rows, current_branch).await?;
+        link::collect_with_context(repository, first_level).await
+    }
+    .await
+    .forward::<BranchError>("walking the nested links")?;
     let repositories =
         link::try_join_links(reached.into_iter().map(cascade_start).collect()).await?;
     let refusing = groups.iter().any(|(link_id, _)| link::denied(*link_id));
@@ -3666,7 +3670,7 @@ async fn create_linked_branches(
         .iter()
         .map(|linked| {
             link::skip_denied(
-                (linked.reached.repository, &linked.start().mount_path),
+                (linked.reached.repository, &linked.start().place),
                 create_cascade_branch(cascade, linked),
             )
         })
@@ -3827,9 +3831,7 @@ async fn cascade_start(reached: link::ReachedRepository) -> Result<CascadeReposi
                     "the links at {} and {} pin revisions of repository {} on lines that diverged. \
                      Pin them on one line with `lore link update <path> --pin <revision>`, \
                      commit, and create the branch again",
-                    link::display_path(&current.mount_path),
-                    link::display_path(&reach.mount_path),
-                    reached.repository
+                    current.place, reach.place, reached.repository
                 ),
             }));
         }
@@ -3980,7 +3982,7 @@ async fn repin_holders(
                         .forward_with::<BranchError, _>(|| {
                             format!(
                                 "deserializing the revision linked at {}",
-                                link::display_path(&holder.start().mount_path)
+                                holder.start().place
                             )
                         })?;
                     let holder_groups = cascade_mounts(context, &holder_state, None).await?;
@@ -5208,7 +5210,7 @@ pub async fn list_revisions(
 
 /// Streaming 3-way branch diff over `revision::diff3`. When
 /// `auto_resolve` is set, each `DiffItem::Conflict` is re-emitted as
-/// `DiffItem::Change` if the per-conflict text-merge succeeds —
+/// `DiffItem::Resolved` if the per-conflict text-merge succeeds —
 /// processed inline rather than buffered, so memory stays bounded at
 /// one conflict's worth of file realisation regardless of total
 /// conflict count. `link_settlement` says what settles two links both
@@ -5398,7 +5400,9 @@ async fn relay_revision_diff3(
 }
 
 /// Per-`DiffItem` step of `branch::diff3`'s auto-resolve drain. Kept
-/// sequential, so that the stream holds one conflict's sides at a time.
+/// sequential, so that the stream holds one conflict's sides at a time. A
+/// conflict it resolves is sent as `DiffItem::Resolved`, holding the source
+/// side's change and the change it resolves to.
 ///
 /// The text merge is boxed. Only a conflict with auto-resolve on reaches it,
 /// and inline it would make the step as large as the merge for every item.
@@ -5414,10 +5418,13 @@ fn emit_diff_item_with_auto_resolve(
 ) -> impl Future<Output = Result<(), BranchError>> + '_ {
     async move {
         if auto_resolve
-            && let DiffItem::Conflict(pair) = &item
+            && let DiffItem::Conflict(pair) = &mut item
             && let Some(resolved) = Box::pin(try_auto_resolve_conflict(&pair.0, &pair.1)).await?
         {
-            item = DiffItem::Change(resolved);
+            pair.1 = resolved;
+            if let DiffItem::Conflict(pair) = item {
+                item = DiffItem::Resolved(pair);
+            }
         }
         let permit = tx
             .reserve()
@@ -5666,7 +5673,7 @@ pub async fn diff3_collect(
 /// adoption and gives the unmodified walk. `link_settlement` says what
 /// settles two links both sides put at one path.
 #[allow(clippy::too_many_arguments)]
-pub async fn diff3_collect_with_graft(
+pub fn diff3_collect_with_graft(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
     source_revision: Hash,
@@ -5677,7 +5684,41 @@ pub async fn diff3_collect_with_graft(
     auto_resolve: bool,
     graft_view: Option<Arc<crate::filter::Filter>>,
     link_settlement: revision::LinkSettlement,
-) -> Result<DiffResult, BranchError> {
+) -> impl Future<Output = Result<DiffResult, BranchError>> {
+    futures::FutureExt::map(
+        diff3_collect_into(
+            repository,
+            source_branch,
+            source_revision,
+            target_branch,
+            target_revision,
+            path,
+            include_same,
+            auto_resolve,
+            graft_view,
+            link_settlement,
+            revision::Dropped,
+        ),
+        |collected| collected.map(|(diff, _)| diff),
+    )
+}
+
+/// `diff3_collect_with_graft`, also answering `resolved_sources`, extended with the source side's
+/// change of each conflict the auto-resolve resolves, in the order of the changes they resolve to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn diff3_collect_into<S: Extend<NodeChange>>(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+    auto_resolve: bool,
+    graft_view: Option<Arc<crate::filter::Filter>>,
+    link_settlement: revision::LinkSettlement,
+    mut resolved_sources: S,
+) -> Result<(DiffResult, S), BranchError> {
     let (summary, items) = crate::util::collect_stream::collect_stream_with_summary(|tx| {
         diff3(
             repository,
@@ -5694,7 +5735,8 @@ pub async fn diff3_collect_with_graft(
         )
     })
     .await?;
-    Ok(revision::diff_result_from_summary_and_items(summary, items))
+    let diff = revision::diff_result_from_summary_and_items(summary, items, &mut resolved_sources);
+    Ok((diff, resolved_sources))
 }
 
 /// Where two branches meet according to their branch stacks.
@@ -6480,16 +6522,16 @@ async fn search_common_ancestor_from_merges(
     })
 }
 
-/// Send the event that begins a branch diff, reporting the resolved branches
-/// and revisions being compared. Sent before the diff runs, so it precedes
-/// the diff's own diagnostics in the event stream.
-pub fn dispatch_diff_events(
+/// Send the events of a branch diff: the resolved branches and revisions being compared, then
+/// each change and each conflict, each followed by what `follow` sends for it.
+pub(crate) async fn dispatch_diff_events(
     diff: &DiffResult,
     source_branch: BranchId,
     source_branch_name: &str,
     target_branch: BranchId,
     target_branch_name: &str,
-) {
+    follow: &impl diff::FollowDiffItem,
+) -> Result<(), BranchError> {
     event::LoreEvent::BranchDiffBegin(LoreBranchDiffBeginEventData {
         source_branch,
         source_branch_name: source_branch_name.into(),
@@ -6511,6 +6553,7 @@ pub fn dispatch_diff_events(
             change: LoreBranchDiffNodeData::new(change),
         })
         .send();
+        follow.follow_change(change).await?;
     }
 
     event::LoreEvent::BranchDiffChangeEnd(LoreBranchDiffChangeEndEventData::default()).send();
@@ -6526,9 +6569,11 @@ pub fn dispatch_diff_events(
             target_change: LoreBranchDiffNodeData::new(&conflict.1),
         })
         .send();
+        follow.follow_conflict(conflict).await?;
     }
 
     event::LoreEvent::BranchDiffConflictEnd(LoreBranchDiffConflictEndEventData::default()).send();
 
     event::LoreEvent::BranchDiffEnd(LoreBranchDiffEndEventData::default()).send();
+    Ok(())
 }

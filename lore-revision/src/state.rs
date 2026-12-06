@@ -9,6 +9,11 @@ mod diff;
 pub mod diff;
 pub mod dump;
 mod found;
+pub mod introduced_names;
+#[cfg(not(feature = "test-util"))]
+mod lookup_index;
+#[cfg(feature = "test-util")]
+pub mod lookup_index;
 pub mod node;
 #[cfg(not(feature = "test-util"))]
 pub(crate) mod os_diff;
@@ -1035,7 +1040,7 @@ impl StateNodeChildrenWithNameIterator {
             }
 
             let block = self.current_block.as_ref().unwrap();
-            let (node, name) = block.node_and_name_ref(Node::index(node_id));
+            let (node, name) = block.node_and_name_ref(node_id);
             steps.step();
             match self.walk.step(node_id, &node)? {
                 ChainStep::Restart => {
@@ -1395,9 +1400,9 @@ pub struct State {
     /// How many of those found the directory detached, read by tests.
     clears_found_gone: AtomicU64,
     /// How many times a sweep's scan or a pending drain freed a slot
-    /// ([`Self::node_sweep_detached`], [`Self::node_free_pending`]): a chain mark or an absence
-    /// proof records it when taken, and answers stale once it moved, as a freed slot may have
-    /// been taken again since (C15).
+    /// ([`Self::node_sweep_detached`], [`Self::node_free_pending`]): a chain mark, lookup index
+    /// entry or absence proof records it when taken, and answers stale once it moved, as a freed
+    /// slot may have been taken again since (C15).
     reclaims: AtomicU32,
     /// How many children a hierarchy walk left out as moved since it collected them
     /// ([`Self::walk_moves`])
@@ -1421,6 +1426,9 @@ pub struct State {
     /// The revision a staged merge revision was built on where that is its second parent
     /// ([`State::note_staged_on`]).
     staged_on: std::sync::OnceLock<Hash>,
+    /// Lazily allocated bounded per-directory child index for unserved [`State::find_subnode`]
+    /// lookups, populated after a directory sees two unindexed scans crossing the step threshold.
+    lookup_index: std::sync::OnceLock<Box<lookup_index::LookupIndex>>,
 }
 
 impl std::fmt::Debug for State {
@@ -2030,8 +2038,9 @@ pub enum AddedSince {
 /// (`State::find_subnode_since`). The mark holds the directory's block, which keeps it in
 /// memory: a count restarts only where its block is loaded again (H9). Its head is compared by id,
 /// so no published slot may be freed while a mark lives, as C3 has it for a served State and
-/// under a shared claim, and as the stage holds by deferring its discards to its end; a sweep
-/// that frees one moves the State's reclaim count, which makes every older mark stale (C15).
+/// under a shared claim, and as the stage holds by deferring its discards to its end; a sweep or
+/// pending drain freeing slots moves the State's reclaim count, which makes every older mark stale
+/// (C15).
 #[derive(Clone)]
 pub struct ChainMark {
     parent: NodeID,
@@ -2206,6 +2215,7 @@ impl State {
     /// Marks this State as served by a VFS provider, for good.
     pub fn mark_served(&self) {
         self.served.store(true, Ordering::Relaxed);
+        self.clear_lookup_index();
         #[cfg(feature = "state-hooks")]
         crate::state::node::hooks::log::record(
             &self.hooks,
@@ -2358,6 +2368,7 @@ impl State {
                     hooks: _,
                 base: _,
                 staged_on: _,
+                lookup_index: _,
             } = state;
         };
         let state = Arc::<Self>::new_uninit();
@@ -2394,6 +2405,7 @@ impl State {
             (&raw mut (*fields).hooks).write(crate::state::node::hooks::StateHooks::new());
             (&raw mut (*fields).base).write(parking_lot::Mutex::new(None));
             (&raw mut (*fields).staged_on).write(std::sync::OnceLock::new());
+            (&raw mut (*fields).lookup_index).write(std::sync::OnceLock::new());
             state.assume_init()
         }
     }
@@ -4227,20 +4239,44 @@ impl State {
         base: Hash,
         id: NodeID,
     ) -> Result<Option<NodeID>, StateError> {
+        let held = self.base_boxed_on_miss(repository, base).await?;
+        Ok(held
+            .node_in_use(repository, id)
+            .await?
+            .and_then(|(node, _)| (!node.is_discarded()).then_some(node.parent)))
+    }
+
+    /// [`Self::base`], boxing only the read of a revision this tree doesn't hold yet, as only it
+    /// loads the revision.
+    async fn base_boxed_on_miss(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        base: Hash,
+    ) -> Result<Arc<State>, StateError> {
         let cached = self
             .base
             .lock()
             .as_ref()
             .filter(|(signature, _)| *signature == base)
             .map(|(_, held)| held.clone());
-        let held = match cached {
-            Some(held) => held,
-            None => Box::pin(self.base(repository, base)).await?,
-        };
-        Ok(held
-            .node_in_use(repository, id)
-            .await?
-            .and_then(|(node, _)| (!node.is_discarded()).then_some(node.parent)))
+        match cached {
+            Some(held) => Ok(held),
+            None => Box::pin(self.base(repository, base)).await,
+        }
+    }
+
+    /// The record the revision this tree is built on ([`Self::built_on`]), which it shares its node
+    /// IDs with, holds for the file at `id`; `None` where it holds no file there. A caller compares
+    /// the record's address context with its own to tell the same file from another at the ID.
+    pub(crate) async fn base_file(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        id: NodeID,
+    ) -> Result<Option<Node>, StateError> {
+        let base = self.built_on();
+        let held = self.base_boxed_on_miss(repository, base).await?;
+        held.held_node(repository, id, crate::interface::LoreNodeType::File)
+            .await
     }
 
     /// Whether this tree tracks the node it holds at `id`, carrying `flags`, as a directory where
@@ -4706,7 +4742,7 @@ impl State {
         };
         block.deserialize_nametable(repository.clone()).await?;
         block
-            .read_node_and_name(Node::index(id), |_, stored| {
+            .read_node_and_name(id, |_, stored| {
                 name.clear();
                 stored.map(|stored| name.push_str(stored))
             })
@@ -4946,14 +4982,15 @@ impl State {
         }
     }
 
-    /// Counts a sweep's scan or a pending drain that freed a slot, which every chain mark and
-    /// absence proof taken before answers stale after ([`Self::reclaims`]).
+    /// Counts a sweep's scan or pending drain once it frees slots, which every chain mark, lookup
+    /// index entry, and absence proof taken before answers stale after ([`Self::reclaims`]).
     pub(in crate::state) fn note_reclaim(&self) {
         self.reclaims.fetch_add(1, Ordering::Release);
+        self.clear_lookup_index();
     }
 
-    /// How many times a sweep's scan or a pending drain freed a slot over this State's life,
-    /// which a chain mark or an absence proof records when taken.
+    /// How many times a sweep's scan or pending drain reclaimed slots over this State's life,
+    /// which a chain mark, lookup index entry, or absence proof records when taken.
     #[lore_macro::test_pub]
     pub(in crate::state) fn reclaims(&self) -> u32 {
         self.reclaims.load(Ordering::Acquire)
@@ -5430,7 +5467,7 @@ impl State {
             .block_with_nametable(repository.clone(), NodeBlock::index(node))
             .await?;
         block
-            .read_node_and_name(Node::index(node), |_, stored| {
+            .read_node_and_name(node, |_, stored| {
                 #[cfg(feature = "state-hooks")]
                 if let Ok(stored) = stored {
                     block.hook_named(node, stored);
@@ -5452,7 +5489,7 @@ impl State {
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
         block
-            .read_node_and_name(Node::index(node), |_, stored| {
+            .read_node_and_name(node, |_, stored| {
                 #[cfg(feature = "state-hooks")]
                 if let Ok(stored) = stored {
                     block.hook_named(node, stored);
@@ -5477,7 +5514,7 @@ impl State {
             .block_with_nametable(repository.clone(), NodeBlock::index(node))
             .await?;
         let name = block
-            .node_name_ref(Node::index(node))
+            .node_name_ref(node)
             .forward::<StateError>("Node name")?;
         #[cfg(feature = "state-hooks")]
         block.hook_named(node, &name);
@@ -5501,7 +5538,7 @@ impl State {
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
         let name = block
-            .node_name_ref_or_skip(Node::index(node), node)
+            .node_name_ref_or_skip(node)
             .forward::<StateError>("Node name")?;
         #[cfg(feature = "state-hooks")]
         if let Some(name) = &name {
@@ -5525,10 +5562,9 @@ impl State {
         let block = self
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
-        let index = Node::index(node);
-        let read = block.node(index);
+        let read = block.node(Node::index(node));
         Ok(block
-            .node_name_ref_or_skip(index, node)
+            .node_name_ref_or_skip(node)
             .forward::<StateError>("Node name")?
             .map(|name| (read, name)))
     }
@@ -5891,51 +5927,104 @@ impl State {
         self.find_subnode_in::<true, Option<(NodeID, bool)>>(repository, parent_node, name_hash)
     }
 
-    /// The find of [`Self::find_subnode`]: the parent's block loaded, its head read with its
-    /// chain change count, and its chain walked; past a deleted node where `LIVE`, a parameter so
-    /// the plain find carries no test of it. Answers `T`, so a caller that takes the node alone
-    /// holds no wrapper of the future.
-    async fn find_subnode_in<const LIVE: bool, T: FoundSubnode>(
+    /// The find of [`Self::find_subnode`]: on an unserved state, consults the lazy per-directory
+    /// lookup index when populated; otherwise loads the parent's block, reads its head with its
+    /// chain change count, and walks its chain, indexing the directory on its second slow scan
+    /// past the step threshold. Walks past a deleted node where `LIVE`, a parameter so the plain
+    /// find carries no test of it. Answers `T`, so a caller that takes the node alone holds no
+    /// wrapper of the future.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn find_subnode_in<const LIVE: bool, T: FoundSubnode>(
         &self,
         repository: Arc<RepositoryContext>,
         parent_node: NodeID,
         name_hash: u64,
-    ) -> Result<T, StateError> {
-        let mut block = self
-            .block(repository.clone(), NodeBlock::index(parent_node))
-            .await?;
-        let mut search = {
-            let (parent, changes) = block.node_with_chain_changes(Node::index(parent_node));
-            if !parent.is_directory() {
-                return T::absent();
+    ) -> impl Future<Output = Result<T, StateError>> + Send + '_ {
+        async move {
+            if self.uses_lookup_index()
+                && let Some(index) = self.lookup_index.get()
+            {
+                #[cfg(feature = "state-hooks")]
+                if index.may_have_dir(parent_node) {
+                    crate::state::node::hooks::reached(
+                        crate::state::node::hooks::Point::LookupIndex,
+                    )
+                    .await;
+                }
+                match index.probe_fast::<LIVE>(self, parent_node, name_hash) {
+                    lookup_index::FastProbe::Resolved(Some((id, staged_delete))) => {
+                        return Ok(T::found(id, staged_delete));
+                    }
+                    lookup_index::FastProbe::Resolved(None) => return T::absent(),
+                    lookup_index::FastProbe::NeedsSlow => {
+                        if let Some(resolved) = Box::pin(self.resolve_lookup_index_slow::<LIVE>(
+                            repository.clone(),
+                            parent_node,
+                            name_hash,
+                        ))
+                        .await?
+                        {
+                            return match resolved {
+                                Some((id, staged_delete)) => Ok(T::found(id, staged_delete)),
+                                None => T::absent(),
+                            };
+                        }
+                    }
+                    lookup_index::FastProbe::Miss => {}
+                }
             }
-            NameSearch::new(parent_node, &parent, block.clone(), changes, name_hash)
-        };
-        let mut iblock = NodeBlock::index(parent_node);
-        let (mut deleted, mut staged_delete) = (INVALID_NODE, false);
-        loop {
-            let Some(node_id) = search.next(self)? else {
-                return if deleted == INVALID_NODE {
-                    T::absent()
-                } else {
-                    Ok(T::found(deleted, staged_delete))
+            let mut block = self
+                .block(repository.clone(), NodeBlock::index(parent_node))
+                .await?;
+            let (found, should_index) = {
+                let mut search = {
+                    let (parent, changes) = block.node_with_chain_changes(Node::index(parent_node));
+                    if !parent.is_directory() {
+                        return T::absent();
+                    }
+                    NameSearch::new(parent_node, &parent, block.clone(), changes, name_hash)
                 };
+                let mut iblock = NodeBlock::index(parent_node);
+                let (mut deleted, mut staged_delete) = (INVALID_NODE, false);
+                let mut steps = 0u32;
+                let found = loop {
+                    let Some(node_id) = search.next(self)? else {
+                        break if deleted == INVALID_NODE {
+                            None
+                        } else {
+                            Some((deleted, staged_delete))
+                        };
+                    };
+                    steps = steps.saturating_add(1);
+                    #[cfg(feature = "state-hooks")]
+                    crate::state::node::hooks::reached(crate::state::node::hooks::Point::FindStep)
+                        .await;
+                    if iblock != NodeBlock::index(node_id) {
+                        iblock = NodeBlock::index(node_id);
+                        block = self.block(repository.clone(), iblock).await?;
+                    }
+                    let node = *block.read().node(Node::index(node_id));
+                    if search.found(node_id, &node)? {
+                        if !LIVE || !node.is_deleted() {
+                            break Some((node_id, false));
+                        }
+                        if deleted == INVALID_NODE || (staged_delete && !node.is_staged_delete()) {
+                            (deleted, staged_delete) = (node_id, node.is_staged_delete());
+                        }
+                        search.pass(&node);
+                    }
+                };
+                (found, self.should_build_lookup_index(parent_node, steps))
             };
-            #[cfg(feature = "state-hooks")]
-            crate::state::node::hooks::reached(crate::state::node::hooks::Point::FindStep).await;
-            if iblock != NodeBlock::index(node_id) {
-                iblock = NodeBlock::index(node_id);
-                block = self.block(repository.clone(), iblock).await?;
+            drop(block);
+            if should_index {
+                Box::pin(self.build_lookup_index(repository, parent_node)).await;
             }
-            let node = *block.read().node(Node::index(node_id));
-            if search.found(node_id, &node)? {
-                if !LIVE || !node.is_deleted() {
-                    return Ok(T::found(node_id, false));
-                }
-                if deleted == INVALID_NODE || (staged_delete && !node.is_staged_delete()) {
-                    (deleted, staged_delete) = (node_id, node.is_staged_delete());
-                }
-                search.pass(&node);
+            match found {
+                Some((id, staged_delete)) => Ok(T::found(id, staged_delete)),
+                None => T::absent(),
             }
         }
     }
@@ -7867,36 +7956,31 @@ impl BlockCursor {
     }
 }
 
-/// Appends the name of `child_id` to `path`, reporting whether anything was added, or
-/// `None` for a node whose name the read path refuses, which appends nothing and is
-/// the caller's to pass over: a dirty flag can predate the rule that refuses the name.
+/// Appends the name of `child_id` to `path`, reporting whether it did: not for a node whose
+/// name the read path refuses, which is the caller's to pass over, as a dirty flag can predate
+/// the rule that refuses the name.
 ///
 /// The name is a read lock on the block holding it, released as this returns and
 /// so before the caller descends. A walk that took a second shared lock on that
 /// block would deadlock behind a queued writer.
-///
-/// An empty name appends nothing, which [`RelativePathBuf::push`] already does and
-/// which the caller must not undo: a pop would take the parent's own last
-/// component off instead.
 async fn push_dirty_child_name(
     state: &State,
     repository: Arc<RepositoryContext>,
     path: &mut RelativePathBuf,
     child_id: NodeID,
-) -> Result<Option<bool>, StateError> {
+) -> Result<bool, StateError> {
     let Some(child_name) = state.node_name_ref_or_skip(repository, child_id).await? else {
-        return Ok(None);
+        return Ok(false);
     };
-    let named = !child_name.is_empty();
     path.push(child_name);
-    Ok(Some(named))
+    Ok(true)
 }
 
 /// One directory on the way down, and where the walk left off in its children.
 ///
 /// `appended` says whether this level's own name is on the path buffer, so the
-/// buffer is restored to its parent's path when the level is done. A level opened
-/// for a node with an empty name appended nothing and must take nothing off.
+/// buffer is restored to its parent's path when the level is done. The level the
+/// walk starts at appended nothing and must take nothing off.
 ///
 /// Each level carries its own [`BlockCursor`], because a level resumes its chain
 /// after its children are walked and the levels below will have moved their own
@@ -8030,11 +8114,9 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
             continue;
         }
 
-        let Some(appended) =
-            push_dirty_child_name(&state, repository.clone(), parent_path, child_id).await?
-        else {
+        if !push_dirty_child_name(&state, repository.clone(), parent_path, child_id).await? {
             continue;
-        };
+        }
 
         // Don't carry forward dirty paths that the view/ignore filter
         // excludes — they cannot be re-applied against a checkout that
@@ -8074,7 +8156,7 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
 
             if descends {
                 let opened =
-                    dirty_walk_level(&state, &repository, child_id, appended, child_states).await?;
+                    dirty_walk_level(&state, &repository, child_id, true, child_states).await?;
                 descended = opened.is_some();
                 levels.extend(opened);
             } else if crosses {
@@ -8094,7 +8176,7 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
             }
         }
 
-        if appended && !descended {
+        if !descended {
             parent_path.pop();
         }
     }
@@ -8542,7 +8624,7 @@ async fn gather_tree_paths_node(
 
     let node_path = {
         let Some(node_name) = block
-            .node_name_ref_or_skip(node_index, node_id)
+            .node_name_ref_or_skip(node_id)
             .forward::<StateError>("Node name")?
         else {
             return Ok(node.sibling());
@@ -10045,6 +10127,15 @@ impl NodeMapping {
         }
     }
 
+    /// `below`, a path below `node`, as a path from the top-level repository instance root.
+    pub fn path_below(&self, below: &RelativePath) -> RelativePath {
+        if self.path.is_empty() {
+            below.clone()
+        } else {
+            self.path.join(below.as_str())
+        }
+    }
+
     /// The node this mapping holds at `path`, or an invalid node where it holds none.
     ///
     /// `path` is spelled from the top-level repository instance root, as every change is, and the
@@ -10882,10 +10973,9 @@ pub(crate) fn diff_paths(
     paths: Vec<RelativePath>,
 ) -> ChangeStream<FilesystemDiffStats> {
     ChangeStream::spawn(move |changes| async move {
-        // A marking walk holds what it finds stale until every walk over the tree has drained,
-        // which is all of these.
-        let owned = (diff.discards.is_none() && diff.intent.marks_dirty())
-            .then(|| Arc::new(WalkDiscards::default()));
+        // A walk holds what it finds stale until every walk over the tree has drained, which is
+        // all of these.
+        let owned = os_diff::holds_discards(&diff).then(|| Arc::new(WalkDiscards::default()));
         let discards = diff.discards.clone().or_else(|| owned.clone());
 
         let mut stats = FilesystemDiffStats::default();
@@ -10906,7 +10996,7 @@ pub(crate) fn diff_paths(
             stats.append(walked);
         }
         if let Some(owned) = owned.filter(|discards| !discards.is_empty()) {
-            Box::pin(owned.apply()).await?;
+            Box::pin(os_diff::settle_held(&owned, &changes)).await?;
         }
         Ok(stats)
     })
@@ -11037,6 +11127,26 @@ async fn mapping_at(side: &NodeMapping, path: &RelativePath) -> NodeMapping {
         .unwrap_or_default()
         .held((side.repository.clone(), side.state.clone()))
         .into_mapping(path.clone())
+}
+
+/// Whether both trees `diff` compares hold a directory at `path`, through any link on the way.
+pub(crate) async fn both_hold_directory(
+    diff: &FilesystemDiffContext,
+    path: &RelativePath,
+) -> Result<bool, StateError> {
+    for side in [&diff.from, &diff.current] {
+        let held = mapping_at(side, path).await;
+        if !held.node.is_valid_or_root_node_id()
+            || !held
+                .state
+                .node(held.repository.clone(), held.node)
+                .await?
+                .is_directory()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Hands one diff to `operation`, which answers with the walk behind a stream.
@@ -13477,7 +13587,9 @@ async fn collect_new_node_metadata_fragments(
 /// The fragments a revision's own metadata names.
 ///
 /// The blob holding the metadata travels with the rest of the state. This is
-/// what that blob points at, which the state does not cover.
+/// what that blob points at, which the state does not cover. Metadata that
+/// [`Metadata::check_unique_keys`] refuses is refused with its error, so a
+/// revision whose metadata holds a key more than once is never collected.
 async fn collect_new_revision_metadata_fragments(
     repository: Arc<RepositoryContext>,
     metadata_hash: Hash,
@@ -13491,6 +13603,9 @@ async fn collect_new_revision_metadata_fragments(
     let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
         .await
         .forward::<StateError>("Failed to deserialize revision metadata")?;
+    metadata
+        .check_unique_keys()
+        .forward::<StateError>("Checking the keys of revision metadata")?;
 
     let mut metadata_refs = vec![];
     collect_metadata_address_refs(&metadata, &mut metadata_refs)?;
@@ -13883,8 +13998,7 @@ async fn load_node_for_change(
 /// is on the walk's path buffer, and the filter's verdict for the directory, which each child
 /// steps from.
 ///
-/// `appended` is false for the walk's top directory, whose path the buffer starts as, and for a
-/// directory with an empty name, which appends nothing and so must take nothing off.
+/// `appended` is false for the walk's top directory, whose path the buffer starts as.
 struct HierarchyLevel {
     children: LevelChildren,
     appended: bool,
@@ -13998,11 +14112,7 @@ impl CollectedChildren {
                         .await?
                 }
             };
-            let (node, name) = self
-                .block
-                .insert((index, block))
-                .1
-                .node_and_name_ref(Node::index(child));
+            let (node, name) = self.block.insert((index, block)).1.node_and_name_ref(child);
             if node.is_discarded() || node.parent != self.node || node.name_hash != name_hash {
                 side.mapping
                     .state
@@ -14182,7 +14292,6 @@ async fn walk_hierarchy(
         if versioned_only && !diff::versioned_on_a_working_tree(&child_node) {
             continue;
         }
-        let appended = !child_name.is_empty();
         path.push(child_name);
         let filter = &side.mapping.repository.filter;
         let (child_states, reason) = filter
@@ -14260,17 +14369,15 @@ async fn walk_hierarchy(
                         permit
                     ))
                 );
-                if appended {
-                    path.pop();
-                }
+                path.pop();
             } else {
                 levels.push(
-                    HierarchyLevel::open(side, child_id, appended, child_states, versioned_only)
+                    HierarchyLevel::open(side, child_id, true, child_states, versioned_only)
                         .await?,
                 );
                 path.reserve(1 + RelativePath::COMPONENT_ROOM);
             }
-        } else if appended {
+        } else {
             path.pop();
         }
         while let Some(joined) = tasks.try_join_next() {
@@ -14347,9 +14454,49 @@ pub mod test_util {
             drop(held);
         }
 
+        /// Clears this state's directory lookup index, for tests.
+        pub fn clear_lookup_index_for_tests(&self) {
+            self.clear_lookup_index();
+        }
+
+        /// The stored hash of node block `index` once loaded into the address table. For tests.
+        pub fn block_hash_for_tests(&self, index: usize) -> Option<Hash> {
+            let runtime = self.runtime_read();
+            let hashes = runtime.block_address.as_type_slice::<Hash>();
+            hashes.get(index).copied().filter(|h| !h.is_zero())
+        }
+
         /// [`Self::block_modified`], for tests that write a block's records or names directly, or
         /// register a block no write changed.
         pub fn block_modified_for_tests(&self, block: Arc<NodeBlock>, index: usize) {
+            self.block_modified(block, index);
+        }
+
+        /// Names `node` by the bytes `name` in place, past the store rules, as a name table
+        /// written before a rule existed, or by a client that skips them, holds it. The node's
+        /// name hash is left as it is. For tests.
+        pub async fn plant_node_name_for_tests(
+            &self,
+            repository: Arc<RepositoryContext>,
+            node: NodeID,
+            name: &[u8],
+        ) {
+            let index = NodeBlock::index(node);
+            let block = self
+                .block_with_nametable(repository, index)
+                .await
+                .expect("the node's block");
+            {
+                let mut writer = block.write_for_tests();
+                let record = *writer.node(Node::index(node));
+                let (offset, length) = writer
+                    .node_name_store_unchecked(name, record.name_offset, record.name_length)
+                    .expect("the unchecked store takes the name");
+                let record = writer.node(Node::index(node));
+                record.name_offset = offset;
+                record.name_length = length;
+                writer.mark_dirty();
+            }
             self.block_modified(block, index);
         }
 
