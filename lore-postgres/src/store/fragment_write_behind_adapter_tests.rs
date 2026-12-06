@@ -441,7 +441,7 @@ fn payload() -> Bytes {
 fn remote(fragment: Fragment, bytes: &[u8]) -> FragmentGetResponse {
     FragmentGetResponse::Found {
         bytes: bytes.to_vec(),
-        metadata: to_object_metadata(&fragment).into_iter().collect(),
+        metadata: to_pairs(&to_object_metadata(&fragment)),
     }
 }
 

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: MIT
 //! Fragment object metadata on `lore-aws`'s own `ObjectMetadata` type.
 //!
-//! The encoding stays in `lore-aws` (`lore_aws::store::object_metadata`), the same one
-//! [`crate::s3_sdk::object_metadata`] delegates to. So objects either client wrote read the same.
-//! This module adds only the two conversions the governed transport needs: the fragment-provider
-//! seam carries metadata as `(String, String)` pairs.
+//! The encoding stays in `lore-aws` (`lore_aws::store::object_metadata`), the same one the removed
+//! SDK client used. So objects either client wrote read the same. This module adds only the
+//! conversions to and from the `(String, String)` pairs the fragment-provider seam carries.
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::s3::ObjectMetadata;
 pub use lore_aws::store::object_metadata::ObjectMetadataError;
@@ -36,8 +35,8 @@ pub fn to_pairs(metadata: &ObjectMetadata) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Metadata from the fragment-provider seam's pairs. A repeated name keeps its last value, which is
-/// what S3 stores for a repeated header.
+/// Metadata from the fragment-provider seam's pairs. A repeated name keeps its last value, as the
+/// removed SDK path's `HashMap` collect did. The dispatch seam refuses repeated names anyway.
 pub fn from_pairs(pairs: &[(String, String)]) -> ObjectMetadata {
     let mut metadata = ObjectMetadata::new();
     for (name, value) in pairs {

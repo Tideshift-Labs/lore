@@ -22,7 +22,7 @@
 //!   dependency graph contains no `aws-sdk-s3`, `aws-config`, `aws-smithy-*` or
 //!   `lore-aws`. A private provider client there is a **compile error**.
 //! - `coordinator.rs`, `masks.rs`, `schema.rs` and `states.rs` stay here, in a
-//!   crate that legitimately depends on `aws-sdk-s3` for the legacy CR-007
+//!   crate that legitimately depends on `lore-aws`'s S3 client for the CR-007
 //!   store. For those four files the rule is still a **source pin**
 //!   (`tests/fragment_provider_source_pins.rs`) — over four files that build no
 //!   provider client at all, rather than over a whole package.

@@ -40,7 +40,6 @@ async fn normal_construction_attests_clean_namespace_before_dispatch_setup() {
     assert_ne!(alternative_bucket, fixture.bucket);
     fixture
         .s3
-        .sdk_client()
         .create_bucket()
         .bucket(&alternative_bucket)
         .send()

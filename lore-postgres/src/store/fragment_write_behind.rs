@@ -3169,7 +3169,7 @@ impl FragmentWriteBehindHandle {
                 .map_err(PromotionFailure::store(Stage::AttemptDrain))?,
             budget_pin,
             object_key: intent.object_key.clone(),
-            metadata: to_object_metadata(&body.fragment).into_iter().collect(),
+            metadata: to_pairs(&to_object_metadata(&body.fragment)),
             claim_body_blake3: *claim.body_blake3(),
             claim_body_size: claim.body_size(),
         };
@@ -3231,7 +3231,7 @@ impl FragmentWriteBehindHandle {
             (remote.outcome, remote.response)
         {
             let adopt = || -> Result<_, StoreError> {
-                let metadata = metadata.into_iter().collect();
+                let metadata = from_pairs(&metadata);
                 let fragment = from_object_metadata(Some(&metadata))
                     .map_err(|_error| StoreError::internal("remote metadata invalid"))?;
                 let bytes = Bytes::from(bytes);

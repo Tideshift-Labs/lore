@@ -5,7 +5,7 @@
 //! Three questions, each answered from `AwsCallError<S3ErrorCode>`:
 //!
 //! - [`is_retryable`]: back off and try again, or report a failure. This keeps the allow-list the
-//!   SDK path used ([`crate::s3_sdk::aws_error::is_retryable_sdk_error`]), not upstream's
+//!   SDK path used (`is_retryable_sdk_error`, removed with the SDK), not upstream's
 //!   `is_overloaded`, which calls every 5xx a shed request. A `501 Not Implemented` never succeeds
 //!   on a retry, so it stays a failure here.
 //! - [`is_get_not_found`] and [`is_head_not_found`]: the object is absent. A missing bucket is
@@ -25,14 +25,14 @@ pub type S3CallError = AwsCallError<S3ErrorCode>;
 
 /// HTTP statuses that mean a transient server-side condition.
 ///
-/// The same explicit list the SDK path keeps (`s3_sdk/aws_error.rs`), and the list the AWS SDK's
+/// The same explicit list the removed SDK path kept, and the list the AWS SDK's
 /// own status classifier retries. Not "any 5xx": `501 Not Implemented` and
 /// `505 HTTP Version Not Supported` are permanent.
 pub const RETRYABLE_STATUS_CODES: &[u16] = &[429, 500, 502, 503, 504];
 
 /// Service error codes that mean "shedding load, back off".
 ///
-/// The SDK path's list, unchanged. `lore-aws` folds `TooManyRequests`, `RequestThrottled` and
+/// The removed SDK path's list, unchanged. `lore-aws` folds `TooManyRequests`, `RequestThrottled` and
 /// `ThrottlingException` into [`S3ErrorCode::SlowDown`] when it parses a response, so the code
 /// that reaches this list is then `SlowDown`.
 const THROTTLE_ERROR_CODES: &[&str] = &[

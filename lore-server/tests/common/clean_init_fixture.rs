@@ -1,14 +1,8 @@
 // Copyright 2026 Tideshift Labs
 // SPDX-License-Identifier: MIT
 //! Shared owned PostgreSQL/MinIO operator fixture for integration and private construction tests.
-use std::time::Duration;
-
 use lore_postgres::domain::PostgresDomainStore;
 use lore_postgres::pool::TlsConfig;
-use lore_postgres::s3_sdk::clients::AwsClientBuilder;
-use lore_postgres::s3_sdk::clients::HttpClientSettings;
-use lore_postgres::s3_sdk::clients::TimeoutConfig;
-use lore_postgres::s3_sdk::s3::S3Impl;
 
 use super::AuthSettings;
 use super::DomainCommand;
@@ -21,7 +15,8 @@ pub(super) struct Fixture {
     pub(super) settings: Settings,
     pub(super) url: String,
     pub(super) bucket: String,
-    pub(super) s3: S3Impl,
+    /// The SDK client: the native client has no bucket calls.
+    pub(super) s3: aws_sdk_s3::Client,
 }
 
 impl Fixture {
@@ -29,25 +24,23 @@ impl Fixture {
         let url = std::env::var("LORE_TEST_PG_URL").expect("isolated empty PostgreSQL required");
         let endpoint = std::env::var("LORE_TEST_S3_ENDPOINT").expect("owned MinIO required");
         let bucket = format!("clean-init-{}", uuid::Uuid::new_v4().simple());
-        let builder = AwsClientBuilder::builder()
-            .with_http_settings(&HttpClientSettings::default())
-            .maybe_endpoint(Some(endpoint.clone()))
-            .maybe_region(Some("us-east-1".into()))
-            .with_timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(10))
-                    .build(),
-            )
-            .build_config()
-            .await
-            .s3_with_path_style(true);
-        let s3 = builder.build().await.unwrap();
-        s3.sdk_client()
-            .create_bucket()
-            .bucket(&bucket)
-            .send()
-            .await
-            .unwrap();
+        let http_client = aws_smithy_http_client::Builder::new()
+            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+            ))
+            .build_https();
+        let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .endpoint_url(&endpoint)
+            .http_client(http_client)
+            .load()
+            .await;
+        let s3 = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::from(&shared)
+                .force_path_style(true)
+                .build(),
+        );
+        s3.create_bucket().bucket(&bucket).send().await.unwrap();
         let mut settings: Settings =
             toml::from_str(include_str!("../../config/default.toml")).unwrap();
         settings.immutable_store.mode = "postgres".into();

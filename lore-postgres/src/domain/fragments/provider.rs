@@ -15,7 +15,7 @@
 //!   `aws-sdk-s3`, `aws-config`, `aws-smithy-*` or `lore-aws`, so building one
 //!   there is a compile error. It is **not** a dependency-graph fact for
 //!   `coordinator.rs`, `masks.rs`, `schema.rs` and `states.rs`, which stay here
-//!   beside the legacy CR-007 store's legitimate `aws-sdk-s3` dependency; for
+//!   beside the CR-007 store's legitimate `lore-aws` S3 dependency; for
 //!   those four files it is still a source pin, over a much smaller surface.
 //! - **The seam is the only route to the provider.** `lore-postgres` does not
 //!   depend on `lore-object-dispatch`, and the seam crate does not re-export

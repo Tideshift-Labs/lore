@@ -24,7 +24,6 @@
 //! `lore-aws` features that are out of scope for this crate (CR-007 §"Out of
 //! scope": the byte target is just "an S3-compatible store").
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,10 +111,12 @@ use crate::s3_native::classify::is_get_not_found;
 use crate::s3_native::classify::is_head_not_found;
 use crate::s3_native::ladder::is_slow_down;
 use crate::s3_native::ladder::with_backoff;
-use crate::s3_sdk::object_metadata::ObjectMetadataError;
-use crate::s3_sdk::object_metadata::PAYLOAD_FLAGS;
-use crate::s3_sdk::object_metadata::from_object_metadata;
-use crate::s3_sdk::object_metadata::to_object_metadata;
+use crate::s3_native::metadata::ObjectMetadataError;
+use crate::s3_native::metadata::PAYLOAD_FLAGS;
+use crate::s3_native::metadata::from_object_metadata;
+use crate::s3_native::metadata::from_pairs;
+use crate::s3_native::metadata::to_object_metadata;
+use crate::s3_native::metadata::to_pairs;
 use crate::store::write_behind::AdmissionSnapshot;
 use crate::store::write_behind::StageAttempt;
 use crate::store::write_behind::StagedRead;
@@ -798,16 +799,14 @@ impl PostgresImmutableStore {
         hash: Hash,
         metadata: &lore_aws::aws::s3::ObjectMetadata,
     ) -> Result<Fragment, StoreError> {
-        crate::s3_native::metadata::from_object_metadata(Some(metadata)).map_err(
-            |error| match error {
-                ObjectMetadataError::Absent => {
-                    StoreError::internal(format!("S3 object {hash} carries no fragment metadata"))
-                }
-                ObjectMetadataError::Malformed(_) => {
-                    StoreError::internal_with_context(error, "S3 object fragment metadata unusable")
-                }
-            },
-        )
+        from_object_metadata(Some(metadata)).map_err(|error| match error {
+            ObjectMetadataError::Absent => {
+                StoreError::internal(format!("S3 object {hash} carries no fragment metadata"))
+            }
+            ObjectMetadataError::Malformed(_) => {
+                StoreError::internal_with_context(error, "S3 object fragment metadata unusable")
+            }
+        })
     }
 
     async fn head_fragment(&self, hash: Hash) -> Result<Fragment, StoreError> {
@@ -1135,7 +1134,7 @@ impl PostgresImmutableStore {
                         ProviderAttemptOutcome::Decisive,
                         FragmentGetResponse::Found { bytes, metadata },
                     ) => {
-                        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                        let metadata = from_pairs(&metadata);
                         let fragment = from_object_metadata(Some(&metadata))
                             .map_err(|_err| MissingDiagnostic::InvalidStructure);
                         match fragment.and_then(|fragment| {
@@ -1297,7 +1296,7 @@ impl PostgresImmutableStore {
         metadata: Vec<(String, String)>,
         content_length: u64,
     ) -> Result<Fragment, MissingDiagnostic> {
-        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+        let metadata = from_pairs(&metadata);
         let fragment = from_object_metadata(Some(&metadata))
             .map_err(|_err| MissingDiagnostic::InvalidStructure)?;
         lore_storage::validate_fragment_metadata(&fragment)
@@ -1503,7 +1502,7 @@ impl PostgresImmutableStore {
             .map_err(provider_store_err)?;
         match (execution.outcome, execution.response) {
             (ProviderAttemptOutcome::Decisive, FragmentGetResponse::Found { bytes, metadata }) => {
-                let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                let metadata = from_pairs(&metadata);
                 let fragment = match from_object_metadata(Some(&metadata)) {
                     Ok(fragment) => fragment,
                     Err(_) => {
@@ -1613,7 +1612,7 @@ impl PostgresImmutableStore {
                 },
                 FragmentDirectPutOperation {
                     object_key: request.intent.object_key.clone(),
-                    metadata: to_object_metadata(&request.fragment).into_iter().collect(),
+                    metadata: to_pairs(&to_object_metadata(&request.fragment)),
                     declared_size: request.payload.len() as u64,
                     declared_blake3: body_blake3,
                 },
@@ -2261,7 +2260,7 @@ impl PostgresImmutableStore {
                         ProviderAttemptOutcome::Decisive,
                         FragmentGetResponse::Found { bytes, metadata },
                     ) => {
-                        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                        let metadata = from_pairs(&metadata);
                         let fragment = from_object_metadata(Some(&metadata)).map_err(|error| {
                             StoreError::internal_with_context(
                                 error,
@@ -3119,7 +3118,7 @@ impl ImmutableStore for PostgresImmutableStore {
         };
         let key = Self::hash_key(address.hash);
         // The key is the content hash, so a resend after a shed answer writes the same bytes.
-        let metadata = crate::s3_native::metadata::to_object_metadata(&fragment);
+        let metadata = to_object_metadata(&fragment);
         with_backoff(self.io_timeout, || {
             self.s3
                 .put_object(&self.bucket, &key, payload.clone(), Some(metadata.clone()))

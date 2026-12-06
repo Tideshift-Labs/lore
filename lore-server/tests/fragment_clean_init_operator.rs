@@ -185,7 +185,7 @@ async fn actual_operator_initializes_empty_cell_and_reruns_after_later_upload() 
             .await
             .unwrap()
     );
-    let s3 = fixture.s3.sdk_client();
+    let s3 = fixture.s3.clone();
     s3.put_object()
         .bucket(&fixture.bucket)
         .key("later-upload")
@@ -212,7 +212,7 @@ async fn actual_operator_initializes_empty_cell_and_reruns_after_later_upload() 
 async fn object_outside_fragment_keyspace_refuses_and_is_not_deleted() {
     // boxed: future is ~22 KB on the stack
     let fixture = Box::pin(Fixture::new()).await;
-    let s3 = fixture.s3.sdk_client();
+    let s3 = fixture.s3.clone();
     s3.put_object()
         .bucket(&fixture.bucket)
         .key("unrelated/hidden-prefix/object")
@@ -248,7 +248,7 @@ async fn object_outside_fragment_keyspace_refuses_and_is_not_deleted() {
 async fn incomplete_multipart_upload_refuses_without_aborting_it() {
     // boxed: future is ~22 KB on the stack
     let fixture = Box::pin(Fixture::new()).await;
-    let s3 = fixture.s3.sdk_client();
+    let s3 = fixture.s3.clone();
     let upload = s3
         .create_multipart_upload()
         .bucket(&fixture.bucket)
@@ -286,7 +286,7 @@ async fn incomplete_multipart_upload_refuses_without_aborting_it() {
 async fn enabled_and_suspended_versioning_refuse_even_without_current_objects() {
     // boxed: future is ~22 KB on the stack
     let fixture = Box::pin(Fixture::new()).await;
-    let s3 = fixture.s3.sdk_client();
+    let s3 = fixture.s3.clone();
     for status in [
         BucketVersioningStatus::Enabled,
         BucketVersioningStatus::Suspended,
@@ -320,7 +320,7 @@ async fn enabled_and_suspended_versioning_refuse_even_without_current_objects() 
 async fn hidden_version_and_delete_marker_are_preserved_when_initialization_refuses() {
     // boxed: future is ~22 KB on the stack
     let fixture = Box::pin(Fixture::new()).await;
-    let s3 = fixture.s3.sdk_client();
+    let s3 = fixture.s3.clone();
     s3.put_bucket_versioning()
         .bucket(&fixture.bucket)
         .versioning_configuration(
@@ -510,7 +510,6 @@ async fn namespace_provider_failure_preserves_source_distinct_from_refusal() {
     fixture.assert_dark().await;
     fixture
         .s3
-        .sdk_client()
         .put_object()
         .bucket(&fixture.bucket)
         .key("present")
