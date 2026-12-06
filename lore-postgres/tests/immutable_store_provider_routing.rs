@@ -654,40 +654,20 @@ fn the_readable_mismatch_refusal_reads_the_witness_and_applies_the_representatio
     );
 }
 
-/// `build_object_client` is the SDK client builder kept for the clean-namespace tool. The store's
-/// own routes must not reach it.
+/// The clean-namespace inspector sends through the single-attempt native sender. It must not name
+/// an SDK client, its smithy layer, or the copied SDK module, and `build_object_client` is gone.
 #[test]
-fn build_object_client_is_called_only_from_clean_namespace() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut pending = vec![src.clone()];
-    let mut callers = Vec::new();
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let text = std::fs::read_to_string(&path).expect("read source");
-                // A use of the name outside its own definition.
-                let uses = text
-                    .lines()
-                    .filter(|line| line.contains("build_object_client"))
-                    .filter(|line| !line.contains("async fn build_object_client("))
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .count();
-                if uses > 0 {
-                    callers.push(path.strip_prefix(&src).expect("under src").to_path_buf());
-                }
-            }
-        }
+fn clean_namespace_uses_no_sdk_client() {
+    let clean = source("src/store/immutable_store/clean_namespace.rs");
+    for forbidden in ["aws_sdk_s3", "aws_smithy", "s3_sdk", "build_object_client"] {
+        assert!(
+            !clean.contains(forbidden),
+            "clean_namespace.rs names {forbidden}"
+        );
     }
-    assert_eq!(
-        callers,
-        vec![
-            PathBuf::from("store")
-                .join("immutable_store")
-                .join("clean_namespace.rs")
-        ],
-        "only clean_namespace.rs may use build_object_client"
+    assert!(clean.contains("crate::s3_native::build_one_shot(&object, None)"));
+    assert!(
+        !source("src/store/immutable_store.rs").contains("fn build_object_client"),
+        "the SDK client builder is deleted"
     );
 }

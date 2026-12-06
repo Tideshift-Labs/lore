@@ -6,8 +6,8 @@
 //! Spaces or `MinIO`). Postgres holds associations, mutable lifecycle state, and a rebuildable
 //! metering projection.
 //!
-//! The byte path is the AWS SDK S3 client in [`crate::s3_sdk`] (copied from `lore-aws` when
-//! upstream v0.15.0 dropped the SDK there), and the object-metadata encoding is `lore-aws`'s.
+//! The byte path is `lore-aws`'s native S3 client through [`crate::s3_native`], under that
+//! module's retry ladder, and the object-metadata encoding is `lore-aws`'s.
 //! Postgres replaces only the coordination records that the AWS backend keeps in `DynamoDB`:
 //!
 //! - `lore_fragments` — one row per `(hash, repository, context)` *association*.
@@ -112,9 +112,6 @@ use crate::s3_native::classify::is_get_not_found;
 use crate::s3_native::classify::is_head_not_found;
 use crate::s3_native::ladder::is_slow_down;
 use crate::s3_native::ladder::with_backoff;
-use crate::s3_sdk::clients::AwsClientBuilder;
-use crate::s3_sdk::clients::HttpClientSettings;
-use crate::s3_sdk::clients::TimeoutConfig;
 use crate::s3_sdk::object_metadata::ObjectMetadataError;
 use crate::s3_sdk::object_metadata::PAYLOAD_FLAGS;
 use crate::s3_sdk::object_metadata::from_object_metadata;
@@ -397,36 +394,6 @@ pub(crate) async fn unreached_test_s3(bucket: &str) -> (S3Impl, ObjectStoreSetti
         .expect("an unreached test S3 client builds without I/O")
         .s3;
     (s3, object)
-}
-
-/// The SDK client clean init still uses. The store itself uses the native client.
-async fn build_object_client(
-    object: &ObjectStoreSettings,
-) -> Result<crate::s3_sdk::s3::S3Impl, Box<dyn std::error::Error + Send + Sync>> {
-    let http_settings = HttpClientSettings::default();
-    let builder = Box::pin(
-        AwsClientBuilder::builder()
-            .with_http_settings(&http_settings)
-            .maybe_endpoint(object.endpoint_url.clone())
-            .maybe_region(object.region.clone())
-            .with_timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_millis(object.timeout_millis))
-                    .build(),
-            )
-            .build_config(),
-    )
-    .await
-    .with_slow_operation_threshold(object.slow_operation_threshold_millis)
-    .s3_with_path_style(object.force_path_style);
-    let builder = if object.validate_bucket_on_startup {
-        builder.ensure_bucket(&object.bucket)
-    } else {
-        builder
-    };
-    Box::pin(builder.build())
-        .await
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
 }
 
 impl PostgresImmutableStore {

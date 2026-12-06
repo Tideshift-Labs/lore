@@ -4,9 +4,8 @@
 //!
 //! Upstream v0.15.0 replaced the AWS SDK in `lore-aws` with a client of its own. This crate kept a
 //! private copy of the SDK client in [`crate::s3_sdk`] so the 2026-12 sync changed no behavior.
-//! This module is the replacement. The governed fragment transport and the byte client of
-//! `PostgresImmutableStore` use it. Clean init still uses [`crate::s3_sdk`], which goes when clean
-//! init has moved.
+//! This module is the replacement. The governed fragment transport, the byte client of
+//! `PostgresImmutableStore` and the clean-init namespace inspector use it.
 //!
 //! Upstream's client lacks a few things this crate relies on. Each gap is filled here with public
 //! `lore-aws` primitives, so `lore-aws` itself stays identical to upstream:
