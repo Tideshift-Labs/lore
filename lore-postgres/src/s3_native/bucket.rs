@@ -144,9 +144,9 @@ pub fn parse_bucket_versioning(body: &[u8]) -> Result<BucketVersioning, BucketXm
     loop {
         match reader.next_event()? {
             Some(XmlEvent::Open(name)) => match local_name(name) {
-                "Status" => status = Some(reader.text(name)?.trim().to_owned()),
+                "Status" => status = Some(read_text(&mut reader, name)?.trim().to_owned()),
                 // `MfaDelete`, or anything a later API version adds.
-                _ => reader.skip_element(name)?,
+                _ => skip_element(&mut reader, name)?,
             },
             Some(XmlEvent::Close(closed)) => {
                 close_root(&mut reader, closed, "VersioningConfiguration")?;
@@ -180,7 +180,7 @@ pub fn parse_versions_page(body: &[u8]) -> Result<VersionsPage, BucketXmlError> 
                     page.versions.push(read_version(&mut reader, marker)?);
                 }
                 "IsTruncated" => page.truncated = read_bool(&mut reader, name)?,
-                _ => reader.skip_element(name)?,
+                _ => skip_element(&mut reader, name)?,
             },
             Some(XmlEvent::Close(closed)) => {
                 close_root(&mut reader, closed, "ListVersionsResult")?;
@@ -204,11 +204,11 @@ pub fn parse_objects_page(body: &[u8]) -> Result<ObjectsPage, BucketXmlError> {
                 "Contents" => {
                     check_room(page.contents, "Contents")?;
                     page.contents += 1;
-                    reader.skip_element(name)?;
+                    skip_element(&mut reader, name)?;
                 }
                 "KeyCount" => page.key_count = Some(read_count(&mut reader, name)?),
                 "IsTruncated" => page.truncated = read_bool(&mut reader, name)?,
-                _ => reader.skip_element(name)?,
+                _ => skip_element(&mut reader, name)?,
             },
             Some(XmlEvent::Close(closed)) => {
                 close_root(&mut reader, closed, "ListBucketResult")?;
@@ -232,10 +232,10 @@ pub fn parse_uploads_page(body: &[u8]) -> Result<UploadsPage, BucketXmlError> {
                 "Upload" => {
                     check_room(page.uploads, "Upload")?;
                     page.uploads += 1;
-                    reader.skip_element(name)?;
+                    skip_element(&mut reader, name)?;
                 }
                 "IsTruncated" => page.truncated = read_bool(&mut reader, name)?,
-                _ => reader.skip_element(name)?,
+                _ => skip_element(&mut reader, name)?,
             },
             Some(XmlEvent::Close(closed)) => {
                 close_root(&mut reader, closed, "ListMultipartUploadsResult")?;
@@ -298,6 +298,56 @@ fn close_root(reader: &mut XmlReader<'_>, closed: &str, root: &str) -> Result<()
     }
 }
 
+/// Discard the element `name` just opened, up to and including its own close.
+///
+/// Not `XmlReader::skip_element`: that one counts depth and ignores close names. So a stray close
+/// inside a skipped element can end it early, or end the root, and what follows is read at the
+/// wrong level. Here every close must name the element it closes.
+fn skip_element(reader: &mut XmlReader<'_>, name: &str) -> Result<(), XmlError> {
+    let mut open: Vec<&str> = vec![local_name(name)];
+    while let Some(expected) = open.last().copied() {
+        match reader.next_event()? {
+            Some(XmlEvent::Open(child)) => open.push(local_name(child)),
+            Some(XmlEvent::Close(closed)) => {
+                if local_name(closed) != expected {
+                    return Err(unexpected_close(expected, closed));
+                }
+                open.pop();
+            }
+            Some(XmlEvent::Text(_)) => {}
+            None => return Err(XmlError::ExpectedText(name.to_owned())),
+        }
+    }
+    Ok(())
+}
+
+/// The text of the leaf element `name` just opened, up to and including its own close.
+///
+/// Not `XmlReader::text`: that one accepts any close tag and skips nested elements. A leaf here
+/// must hold text only, and its close must name it.
+fn read_text<'a>(reader: &mut XmlReader<'a>, name: &str) -> Result<Cow<'a, str>, XmlError> {
+    let mut text = Cow::Borrowed("");
+    loop {
+        match reader.next_event()? {
+            Some(XmlEvent::Text(piece)) if text.is_empty() => text = piece,
+            Some(XmlEvent::Text(piece)) => text.to_mut().push_str(&piece),
+            Some(XmlEvent::Close(closed)) => {
+                if local_name(closed) != local_name(name) {
+                    return Err(unexpected_close(local_name(name), closed));
+                }
+                return Ok(text);
+            }
+            Some(XmlEvent::Open(child)) => {
+                return Err(XmlError::UnexpectedElement {
+                    expected: format!("text inside <{name}>"),
+                    found: child.to_owned(),
+                });
+            }
+            None => return Err(XmlError::ExpectedText(name.to_owned())),
+        }
+    }
+}
+
 /// A close tag that does not close the element open at this level.
 fn unexpected_close(expected: &str, closed: &str) -> XmlError {
     XmlError::UnexpectedElement {
@@ -331,13 +381,13 @@ fn read_version(
     loop {
         match reader.next_event()? {
             Some(XmlEvent::Open(field)) => match local_name(field) {
-                "Key" => version.key = reader.text(field)?.into_owned(),
+                "Key" => version.key = read_text(reader, field)?.into_owned(),
                 "VersionId" => {
-                    let id = reader.text(field)?;
+                    let id = read_text(reader, field)?;
                     version.version_id = (!id.is_empty()).then(|| id.into_owned());
                 }
                 "IsLatest" => version.is_latest = read_bool(reader, field)?,
-                _ => reader.skip_element(field)?,
+                _ => skip_element(reader, field)?,
             },
             Some(XmlEvent::Close(closed)) => {
                 let expected = if is_delete_marker {
@@ -358,7 +408,7 @@ fn read_version(
 
 /// The text of the element just opened, as a strict `true` or `false`.
 fn read_bool(reader: &mut XmlReader<'_>, element: &str) -> Result<bool, BucketXmlError> {
-    let text: Cow<'_, str> = reader.text(element)?;
+    let text: Cow<'_, str> = read_text(reader, element)?;
     match text.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -371,7 +421,7 @@ fn read_bool(reader: &mut XmlReader<'_>, element: &str) -> Result<bool, BucketXm
 
 /// The text of the element just opened, as a count.
 fn read_count(reader: &mut XmlReader<'_>, element: &str) -> Result<u64, BucketXmlError> {
-    let text = reader.text(element)?;
+    let text = read_text(reader, element)?;
     text.trim()
         .parse()
         .map_err(|_not_a_count| BucketXmlError::NotCount {
@@ -634,6 +684,53 @@ mod tests {
         let body = "<ListVersionsResult><Version><Key>a</Key></DeleteMarker>\
                     </ListVersionsResult>";
         assert!(parse_versions_page(body.as_bytes()).is_err());
+    }
+    #[test]
+    fn a_mismatched_close_inside_a_skipped_element_is_refused() {
+        let bodies = [
+            // The reviewer's probe: a close that does not name the open child.
+            "<VersioningConfiguration><MfaDelete><X><Status>Enabled</Status></MfaDelete>\
+             </VersioningConfiguration></VersioningConfiguration>",
+            // A leaf whose close names another element.
+            "<VersioningConfiguration><Status>Enabled</X></VersioningConfiguration>",
+            // A child element inside a leaf.
+            "<VersioningConfiguration><Status><X/>Enabled</Status></VersioningConfiguration>",
+        ];
+        for body in bodies {
+            assert!(
+                parse_bucket_versioning(body.as_bytes()).is_err(),
+                "must fail closed: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stray_close_inside_a_skipped_contents_is_refused() {
+        let body = "<ListBucketResult><Contents><Key>a</ListBucketResult></Contents>\
+                    <KeyCount>1</KeyCount></ListBucketResult>";
+        assert!(parse_objects_page(body.as_bytes()).is_err());
+        let early = "<ListBucketResult><Contents></ListBucketResult><KeyCount>0</KeyCount>";
+        assert!(parse_objects_page(early.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn well_formed_nested_skipped_elements_still_parse() {
+        let body = "<ListBucketResult><Contents><Key>a</Key><Owner><ID>x</ID></Owner></Contents>\
+                    <KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>";
+        assert_eq!(
+            parse_objects_page(body.as_bytes()),
+            Ok(ObjectsPage {
+                contents: 1,
+                key_count: Some(1),
+                truncated: false,
+            })
+        );
+        let versioning = "<VersioningConfiguration><MfaDelete><A><B>x</B></A></MfaDelete>\
+                          <Status>Enabled</Status></VersioningConfiguration>";
+        assert_eq!(
+            parse_bucket_versioning(versioning.as_bytes()),
+            Ok(BucketVersioning::Enabled)
+        );
     }
     #[test]
     fn builds_the_listing_queries() {

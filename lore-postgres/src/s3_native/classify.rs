@@ -119,10 +119,11 @@ pub fn is_precondition_failed(error: &S3CallError) -> bool {
         .is_some_and(|service| service.code == S3ErrorCode::PreconditionFailed)
 }
 
-/// Whether a request the transport handed back was certainly never sent.
+/// Whether a failure that `HttpClient::send_by` returned means the request was not sent.
 ///
-/// Only for what `HttpClient::send_by` returns. Anything that fails before `send_by` is called is
-/// counted as not sent by the caller itself.
+/// This reads only the error kind. `Build` and `ConnectionLimit` are the two kinds `send_by`
+/// returns before it hands the request to the connection. Call it only on a `send_by` result. A
+/// failure before `send_by` is called is counted as not sent by the caller itself.
 pub(crate) fn never_sent(error: &S3CallError) -> bool {
     matches!(
         error,
