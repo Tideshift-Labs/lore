@@ -28,6 +28,10 @@
 //! under `lore-aws/test-util` that alias is a mock, and workspace feature unification can switch it
 //! on in a test build.
 //!
+//! The conditional `PutObject` sends `If-None-Match` unsigned, because `lore-aws`'s signer covers
+//! only `host`, `content-type`, `range` and `x-amz-*`. This is accepted because production is
+//! TLS-only (KV, 2026-12-06): over TLS nothing on the way can remove the header.
+//!
 //! Postgres mode's write path is unchanged by any of this. Writes land on the shared NFS spool
 //! first, and the drain worker moves them to the object store. This module changes only which S3
 //! client a drain or a put uses.

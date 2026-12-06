@@ -493,6 +493,9 @@ control (`RAISE ... USING ERRCODE` on a throwaway connection) proving the SQLSTA
 
 ## AWS SDK specifics
 
+- Scope: test fixtures only. `lore-aws` and `lore-postgres` use the native S3 client in product
+  code. `lore-postgres` and `lore-server` keep the SDK as a dev-dependency for bucket setup and
+  teardown only, and `lore-postgres/tests/dependency_gate.rs` refuses it in `[dependencies]`.
 - Include explicit `ErrorMetadata.code(...)` for exceptions.
 - Adaptive retry's rate limiter is shared. Keep `Standard` mode unless overridden. `Disabled` mode applies one attempt only.
 

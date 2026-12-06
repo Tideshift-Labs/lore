@@ -57,8 +57,22 @@ pool_max = 3
 
 # S3-compatible object storage for fragment objects. Keys mirror lore-aws's
 # endpoint/region/bucket/path-style so the same backend points at DO Spaces.
-# Credentials come from the standard AWS env chain (AWS_ACCESS_KEY_ID /
-# AWS_SECRET_ACCESS_KEY) or instance role.
+# The store uses lore-aws's native S3 client, not the AWS SDK. Credentials come
+# from lore-aws's default chain: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY,
+# container credentials, web identity, instance metadata, then a static
+# profile in ~/.aws/credentials.
+#
+# REQUIRED SETTINGS. Postgres mode needs a region: `region` below, or
+# AWS_REGION / AWS_DEFAULT_REGION. The region never comes from ~/.aws/config or
+# the EC2 metadata service. The governed fragment route also needs an
+# endpoint: `endpoint_url` below, or AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL.
+# It derives no AWS default from the region. Without one of these, startup
+# fails with an error that names the setting.
+#
+# Production is TLS-only. The native client sends the `If-None-Match: *`
+# header of a conditional PutObject without a signature. Over TLS nothing on
+# the way can remove it. Do not point a production cell at a plain-http
+# endpoint.
 [plugins.postgres.immutable_store.object_store]
 bucket = "lore-fragments"
 # endpoint_url = "https://nyc3.digitaloceanspaces.com"   # MinIO: http://localhost:9000
