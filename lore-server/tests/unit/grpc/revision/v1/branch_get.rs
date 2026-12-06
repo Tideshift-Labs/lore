@@ -62,7 +62,11 @@ async fn create_test_branch(repository_context: Arc<RepositoryContext>, branch: 
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push latest revision")
@@ -1156,12 +1160,20 @@ mod store_read_failures {
                 .await
         }
 
+        fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+            self.inner.stored_typed_key(key, key_type)
+        }
+
         async fn list(
             self: Arc<Self>,
             partition: Partition,
             key_type: KeyType,
+            consistency: lore_storage::ReadConsistency,
         ) -> Result<KeyValueStream, StoreError> {
-            self.inner.clone().list(partition, key_type).await
+            self.inner
+                .clone()
+                .list(partition, key_type, consistency)
+                .await
         }
 
         async fn flush(

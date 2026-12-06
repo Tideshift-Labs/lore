@@ -229,18 +229,29 @@ impl MutableStore for CountWritesMutableStore {
         value: Hash,
         key_type: KeyType,
     ) -> Result<Hash, StoreError> {
+        // Upstream v0.15.0 (`becce85e`) writes and removes the repository name index with
+        // compare-and-swap, so the repair writes this test counts arrive here, not in `store`.
+        self.writes.fetch_add(1, Ordering::SeqCst);
         self.inner
             .clone()
             .compare_and_swap(partition, key, expected, value, key_type)
             .await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn list(
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        self.inner.clone().list(partition, key_type).await
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(

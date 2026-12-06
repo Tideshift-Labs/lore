@@ -487,7 +487,6 @@ mod storage_remote_tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Captured {
         Opened { handle_id: u64 },
-        Error,
         Complete(i32),
         Other,
     }
@@ -500,7 +499,6 @@ mod storage_remote_tests {
                 LoreEvent::StorageOpened(data) => Captured::Opened {
                     handle_id: data.handle_id,
                 },
-                LoreEvent::Error(_) => Captured::Error,
                 LoreEvent::Complete(data) => Captured::Complete(data.status),
                 _ => Captured::Other,
             };
@@ -9264,10 +9262,12 @@ mod storage_remote_tests {
             let complete_for_callback = complete_error.clone();
             let callback: LoreEventCallback =
                 Some(Box::new(move |event: &LoreEvent| match event {
-                    LoreEvent::Error(data) => errors_for_callback
-                        .lock()
-                        .unwrap()
-                        .push(data.error_inner.to_string()),
+                    LoreEvent::Log(data) if data.level == lore_base::log::LoreLogLevel::Error => {
+                        errors_for_callback
+                            .lock()
+                            .unwrap()
+                            .push(data.message.to_string());
+                    }
                     LoreEvent::Complete(data) => {
                         errors_for_callback
                             .lock()
@@ -9604,10 +9604,12 @@ mod storage_remote_tests {
             globals,
             args,
             Some(Box::new(move |event: &LoreEvent| match event {
-                LoreEvent::Error(data) => errors_for_callback
-                    .lock()
-                    .unwrap()
-                    .push(data.error_inner.to_string()),
+                LoreEvent::Log(data) if data.level == lore_base::log::LoreLogLevel::Error => {
+                    errors_for_callback
+                        .lock()
+                        .unwrap()
+                        .push(data.message.to_string());
+                }
                 LoreEvent::Complete(data) => errors_for_callback
                     .lock()
                     .unwrap()

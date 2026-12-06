@@ -22,19 +22,17 @@ use crate::branch;
 use crate::dispatch::under_named_attempt;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lock;
 use crate::lock::file::release::ReleaseOptions;
 use crate::lock::file::release::release;
 use crate::lock::util::BatchSetError;
 use crate::lock::util::BatchSetLabels;
-use crate::lock::util::LOCK_BATCH_SIZE;
 use crate::lock::util::SetSuccess;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::classify_batch_set;
+use crate::lock::util::lock_batch_size;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
 use crate::lore::BranchId;
@@ -55,6 +53,7 @@ pub struct AcquireOptions {
 
 #[error_set]
 pub enum AcquireError {
+    Cancelled,
     LinkPinsDiverge,
     Disconnected,
     InvalidArguments,
@@ -115,39 +114,19 @@ pub enum AcquireError {
     UnnameableResource,
 }
 
-impl EventError for AcquireError {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            //
-            // A resource this call cannot name shares that coarse translation
-            // while keeping its own discrete `ffi_code`, which is what the
-            // terminal status carries. `LoreError` is a curated subset, and at
-            // its granularity the two say the same actionable thing: the
-            // outcome is unresolved, do not retry, read authoritative state.
-            AcquireError::OutcomeUnknown(_) | AcquireError::UnnameableResource(_) => {
-                LoreError::OutcomeUnknown
-            }
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Whether a `Lock` failure settles what happened to the request.
 ///
 /// See [`BatchSetError`] for the rule and why it is one `matches!` per verb.
 impl BatchSetError for AcquireError {
     fn is_decisive(&self) -> bool {
+        // `Cancelled` (upstream v0.15.0) is non-decisive too. Today only a server request's
+        // cancellation produces it (`runtime::check_cancelled`), so no client lock path reaches it;
+        // if one ever does after dispatch, an outcome-unknown verdict is the safe reading.
         !matches!(
             self,
-            AcquireError::OutcomeUnknown(_) | AcquireError::UnnameableResource(_)
+            AcquireError::OutcomeUnknown(_)
+                | AcquireError::UnnameableResource(_)
+                | AcquireError::Cancelled(_)
         )
     }
 
@@ -165,7 +144,9 @@ const ACQUIRE_SET_LABELS: BatchSetLabels = BatchSetLabels {
 
 /// Data for an event that marks the start of a lock acquire report.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileAcquireBeginEventData {
     /// Number of acquire entries that follow.
@@ -176,7 +157,7 @@ pub struct LoreLockFileAcquireBeginEventData {
 
 /// Data for an event reporting a path whose lock is being acquired.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileAcquireEventData {
     /// The path whose lock is being acquired.
@@ -332,7 +313,7 @@ pub async fn acquire(
         .map(|(resource, token)| FencedLockResource::with_token(resource, token))
         .collect::<Vec<_>>();
 
-    let batch_iterator = resources_values.chunks(LOCK_BATCH_SIZE);
+    let batch_iterator = resources_values.chunks(lock_batch_size(&remote.environment));
     let num_batches = batch_iterator.len();
 
     let mut batches: JoinSet<Result<Vec<AcquiredLock>, AcquireError>> = JoinSet::new();
@@ -571,7 +552,7 @@ struct RollbackSet {
 ///
 /// Extracted from `acquire` rather than left inline because it is the whole of a destructive
 /// decision, and inline it was reachable only against a live server with more than
-/// [`LOCK_BATCH_SIZE`] paths and a server that refuses exactly one batch.
+/// one lock batch ([`lock_batch_size`]) of paths and a server that refuses exactly one batch.
 ///
 /// Two exclusions, and both are the difference between undoing this call and damaging the caller:
 ///
@@ -613,9 +594,8 @@ fn rollback_set(
 /// A `JoinError` means the task panicked or was cancelled. Neither says whether the batch's
 /// request reached the server, so this is an outstanding attempt rather than a failure. Reported
 /// as `Internal`, which is what this used to be, it read to a caller as an operation that provably
-/// did not happen: `EventError::translated` above maps everything but `OutcomeUnknown` to
-/// `LoreError::Internal`, and a desktop that adjudicates on `OutcomeUnknown` would have retried an
-/// acquire that may already have taken the locks.
+/// did not happen: its status code is `Internal` (-1), and a desktop that adjudicates on
+/// `OutcomeUnknown` would have retried an acquire that may already have taken the locks.
 ///
 /// **What the id does and does not promise.** It is the one the parent minted for that batch, so
 /// it is the id the batch dispatched under — `lore-attempt-id` on the request, and the key of the

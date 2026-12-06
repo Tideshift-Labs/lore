@@ -123,6 +123,7 @@ fn granted(token: &str) -> Result<AuthorizationToken, ProtocolError> {
     Ok(AuthorizationToken {
         token: token.to_string(),
         expires_ms: u64::MAX,
+        lifetime_ms: None,
         acceptable_root_domains: Vec::new(),
     })
 }
@@ -315,6 +316,41 @@ impl RepositoryServiceV1 for Repository {
         &self,
         _request: Request<repository_v1::RepositoryStorageStatsRequest>,
     ) -> Result<Response<repository_v1::RepositoryStorageStatsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn repository_rename(
+        &self,
+        _request: Request<repository_v1::RepositoryRenameRequest>,
+    ) -> Result<Response<repository_v1::RepositoryRenameResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scope_create(
+        &self,
+        _request: Request<repository_v1::ScopeCreateRequest>,
+    ) -> Result<Response<repository_v1::ScopeCreateResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scope_get(
+        &self,
+        _request: Request<repository_v1::ScopeGetRequest>,
+    ) -> Result<Response<repository_v1::ScopeGetResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scope_rename(
+        &self,
+        _request: Request<repository_v1::ScopeRenameRequest>,
+    ) -> Result<Response<repository_v1::ScopeRenameResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scope_archive(
+        &self,
+        _request: Request<repository_v1::ScopeArchiveRequest>,
+    ) -> Result<Response<repository_v1::ScopeArchiveResponse>, Status> {
         Err(Status::unimplemented("not used by this test"))
     }
 }

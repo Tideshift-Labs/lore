@@ -9,6 +9,7 @@ use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
 use lore_transport::error::branch_push_error;
+use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Status;
 use tonic::service::Routes;
@@ -25,6 +26,7 @@ mod goaway_wire_tests;
 mod lock_client;
 mod managed_not_prepared_proof_tests;
 mod not_prepared_proof_wire_tests;
+mod repository_client;
 mod repository_scoped_get;
 mod revision_client;
 mod session_start_declared_wire_tests;
@@ -461,6 +463,52 @@ fn the_lock_refusal_marker_on_another_code_is_ignored() {
     }
 }
 
+fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {
+    repository_rename_error(status, lore_base::types::RepositoryId::default())
+}
+
+/// A remote without the rename RPC, or whose registry has no rename, answers `UNIMPLEMENTED`,
+/// which is `NotSupported`.
+#[test]
+fn an_unimplemented_rename_is_not_supported() {
+    let error = rename_error(Status::unimplemented("no rename"));
+
+    assert!(error.is_not_supported(), "{error:?}");
+}
+
+/// A name the remote refuses is `InvalidArguments`.
+#[test]
+fn a_refused_name_is_invalid_arguments() {
+    let error = rename_error(Status::invalid_argument("the name is reserved"));
+
+    assert!(error.is_invalid_arguments(), "{error:?}");
+}
+
+/// A rename the remote can have stopped after its checks passed, `ABORTED` for a concurrent
+/// change, `INTERNAL` for a failed store write, and `CANCELLED` or `DEADLINE_EXCEEDED` for a
+/// stopped handler, is `RepositoryRenameIncomplete`, naming the repository by its ID.
+#[test]
+fn a_rename_stopped_after_its_checks_is_incomplete() {
+    let id = lore_base::types::RepositoryId::from([7; 16]);
+    for status in [
+        Status::aborted("the name changed"),
+        Status::internal("store write failed"),
+        Status::cancelled("handler timeout"),
+        Status::deadline_exceeded("deadline"),
+    ] {
+        let error = repository_rename_error(status, id);
+
+        assert!(
+            matches!(
+                &error,
+                lore_transport::error::RepositoryRenameError::RepositoryRenameIncomplete(incomplete)
+                    if incomplete.repository == id.to_string()
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 /// FORK-LOCAL (Tideshift, CR-019): another marker value is not the lock refusal.
 #[test]
 fn another_push_refusal_marker_value_is_not_a_lock_refusal() {
@@ -515,6 +563,48 @@ fn a_lost_response_or_an_admission_refusal_outranks_the_branch_advanced_details(
     let refused = branch_push_error(refused);
     assert!(!refused.is_branch_advanced(), "{refused:?}");
     assert!(refused.is_internal(), "{refused:?}");
+}
+
+/// A rename refused before any change maps as any call's refusal does.
+#[test]
+fn a_refused_rename_maps_as_any_call() {
+    let missing = rename_error(Status::not_found("no such repository"));
+    let denied = rename_error(Status::permission_denied("not an administrator"));
+    let unavailable = rename_error(Status::unavailable("restarting"));
+
+    assert!(
+        missing.is_not_found() && denied.is_not_authorized() && unavailable.is_disconnected(),
+        "{missing:?}; {denied:?}; {unavailable:?}"
+    );
+}
+
+/// FORK-LOCAL (Tideshift, WP-120): the fork's unknown-outcome marker outranks the code in the
+/// rename and scope mappings, as it does for a branch push. A marked `ABORTED` is never read as an
+/// incomplete rename, and a marked `ALREADY_EXISTS` is never read as a scope that exists.
+#[test]
+fn an_unknown_outcome_marker_outranks_the_rename_and_scope_codes() {
+    let marked = |mut status: Status| {
+        status.metadata_mut().insert(
+            lore_transport::outcome::OUTCOME_UNKNOWN_METADATA_KEY,
+            lore_transport::outcome::OUTCOME_UNKNOWN_METADATA_VALUE
+                .parse()
+                .unwrap(),
+        );
+        status
+    };
+
+    let rename = rename_error(marked(Status::aborted("the name changed")));
+    assert!(rename.is_outcome_unknown(), "{rename:?}");
+
+    let scope = lore_transport::error::scope_request_error(
+        marked(Status::already_exists("scope exists")),
+        "scope create",
+    );
+    assert!(scope.is_outcome_unknown(), "{scope:?}");
+
+    // Without the marker, the codes keep upstream's meaning.
+    let unmarked = rename_error(Status::aborted("the name changed"));
+    assert!(!unmarked.is_outcome_unknown(), "{unmarked:?}");
 }
 
 /// Details of any other length are not guessed at.

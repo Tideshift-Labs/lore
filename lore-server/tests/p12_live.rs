@@ -708,6 +708,7 @@ async fn branch_delete_governed_and_real_legacy_delete_agree_on_the_lore_mutable
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await

@@ -2,33 +2,19 @@
 // SPDX-License-Identifier: MIT
 use lore_error_set::prelude::*;
 
-use crate::event::EventError;
-use crate::interface::LoreError;
-
 #[error_set]
 pub enum UnhandledError {
     InvalidArguments,
 }
 
-impl EventError for UnhandledError {
-    fn translated(&self) -> LoreError {
-        match self {
-            UnhandledError::InvalidArguments(_) => LoreError::InvalidArguments,
-            UnhandledError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 // Re-export all FFI error types from lore-error (the single source of truth)
 pub(crate) use lore_base::error::AddressNotFound;
+pub(crate) use lore_base::error::AlreadyExists;
 pub(crate) use lore_base::error::AlreadyLinked;
 pub(crate) use lore_base::error::BranchAdvanced;
 pub(crate) use lore_base::error::BranchAlreadyExists;
 pub(crate) use lore_base::error::BranchNotFound;
+pub(crate) use lore_base::error::Cancelled;
 pub(crate) use lore_base::error::Conflict;
 pub(crate) use lore_base::error::DeleteCurrent;
 pub(crate) use lore_base::error::DeleteDefault;
@@ -67,6 +53,7 @@ pub(crate) use lore_base::error::Oversized;
 pub(crate) use lore_base::error::PayloadNotFound;
 pub(crate) use lore_base::error::RepositoryAlreadyExists;
 pub(crate) use lore_base::error::RepositoryNotFound;
+pub(crate) use lore_base::error::RepositoryRenameIncomplete;
 pub(crate) use lore_base::error::RevisionNotFound;
 pub(crate) use lore_base::error::SharedStoreNotFound;
 pub(crate) use lore_base::error::SlowDown;
@@ -78,6 +65,7 @@ pub(crate) use lore_base::error::is_refusal;
 
 #[error_set]
 pub enum StateErrors {
+    Cancelled,
     NodeNotFound,
     LinkNotFound,
     LinkPinsDiverge,
@@ -128,23 +116,6 @@ pub enum StateErrors {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for StateErrors {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            StateErrors::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 /// Reduces a fallible result to an optional value, holding back the failures

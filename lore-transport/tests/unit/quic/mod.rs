@@ -4,6 +4,7 @@
 mod black_path_put;
 mod chunking;
 mod client;
+mod frame_queue;
 mod managed_reconnect_bound;
 mod managed_send_bound;
 mod managed_wait_scope;

@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use lore_base::lore_spawn_net;
 use lore_proto::RebacApiClient as RebacApiGrpcClient;
 use lore_proto::rebac::AuthorizeDirectRepositoryOperationRequest;
 use lore_proto::rebac::AuthorizeDirectRepositoryOperationResponse;
@@ -17,17 +16,14 @@ use lore_telemetry::LabelArray;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
 use lore_telemetry::timed;
 use lore_telemetry::timer::TimedResult;
-use lore_transport::auth::ucs_auth::grpc_endpoint;
 use lore_transport::grpc::CorrelationInterceptor;
-use lore_transport::tls::grpc_client_tls_config;
 use opentelemetry::KeyValue;
 use smallvec::SmallVec;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::codegen::InterceptedService;
-
-use crate::grpc::ServerResultExt;
+use tonic::transport::Channel;
 
 pub type RebacApiResult<T> = Result<Response<T>, Status>;
 
@@ -128,8 +124,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<VerifyRepositoryOperationAuthorizationRequest>,
     ) -> Result<VerifyRepositoryOperationAuthorizationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         timed!(
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
@@ -147,8 +142,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<DomainOperationMaintenanceVerificationRequest>,
     ) -> Result<DomainOperationMaintenanceVerificationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         client
             .client
@@ -161,8 +155,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<DomainOperationMaintenanceVerificationRequest>,
     ) -> Result<DomainOperationMaintenanceVerificationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         client
             .client
@@ -175,8 +168,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<DomainOperationMaintenanceVerificationRequest>,
     ) -> Result<DomainOperationMaintenanceVerificationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         client
             .client
@@ -189,8 +181,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<DomainOperationMaintenanceVerificationRequest>,
     ) -> Result<DomainOperationMaintenanceVerificationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         client
             .client
@@ -203,8 +194,7 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
         &self,
         request: Request<AuthorizeDirectRepositoryOperationRequest>,
     ) -> Result<AuthorizeDirectRepositoryOperationResponse, Status> {
-        let mut client = grpc_get_rebac_client(self.auth_url.clone())
-            .await
+        let mut client = grpc_get_rebac_client(&self.auth_url)
             .map_err(|_err| Status::unavailable("Repository operation verifier unavailable"))?;
         timed!(
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
@@ -220,36 +210,13 @@ impl RepositoryOperationAuthorizationVerifier for GrpcRepositoryOperationAuthori
 }
 
 pub struct RebacClientHelper {
-    client:
-        RebacApiGrpcClient<InterceptedService<tonic::transport::Channel, CorrelationInterceptor>>,
-}
-
-/// Builds the endpoint to dial for `auth_url`, whose scheme is the configured
-/// one (`ucs-auth://`, `oidc://`) rather than one tonic can dial.
-#[lore_macro::test_pub]
-fn rebac_endpoint(auth_url: &str) -> Result<tonic::transport::Endpoint, Status> {
-    let auth_url = grpc_endpoint(auth_url);
-    let mut endpoint = tonic::transport::Endpoint::from_shared(auth_url.clone())
-        .warn_map_err(|_| Status::internal("Failed to create rebac endpoint"))?;
-    if auth_url.starts_with("https://") {
-        endpoint = endpoint
-            .tls_config(grpc_client_tls_config())
-            .warn_map_err(|_| Status::internal("Failed to configure TLS for rebac"))?;
-    }
-    Ok(endpoint)
+    client: RebacApiGrpcClient<InterceptedService<Channel, CorrelationInterceptor>>,
 }
 
 impl RebacClientHelper {
-    async fn new(auth_url: String) -> Result<RebacClientHelper, Status> {
-        let endpoint = rebac_endpoint(&auth_url)?;
-        // Connect from net so the hyper/h2 driver tasks this spawns bind there
-        // rather than to the core runtime the caller runs on.
-        let channel = lore_spawn_net!(async move { endpoint.connect().await })
-            .await
-            .warn_map_err(|_| Status::internal("rebac connection task failed"))?
-            .warn_map_err(|_| Status::internal("Failed to connect to rebac service"))?;
+    pub fn new(channel: Channel) -> Self {
         let client = RebacApiGrpcClient::with_interceptor(channel, CorrelationInterceptor);
-        Ok(RebacClientHelper { client })
+        Self { client }
     }
 }
 
@@ -280,10 +247,22 @@ impl RebacApiClient for RebacClientHelper {
     }
 }
 
-pub async fn grpc_get_rebac_client(auth_url: String) -> Result<RebacClientHelper, Status> {
-    RebacClientHelper::new(auth_url).await
+/// FORK-LOCAL (Tideshift, CR-029): a rebac client on a channel of its own, for
+/// the private domain verifier above.
+///
+/// Upstream b2ec22c0 replaced the per-call dial with one shared channel per
+/// auth service and removed this function. The verifier keeps one channel per
+/// call, as before the merge. The channel dials on its first RPC, so a service
+/// that cannot be reached now fails that RPC rather than this call; the
+/// verifier fails closed on either.
+pub fn grpc_get_rebac_client(auth_url: &str) -> Result<RebacClientHelper, Status> {
+    let channel = super::auth::auth_service_channel(
+        auth_url,
+        "rebac service",
+        &crate::settings::AuthServiceClientSettings::DEFAULT,
+    )?;
+    Ok(RebacClientHelper::new(channel))
 }
-
 impl InstrumentProvider for RebacClientHelper {
     fn namespace(&self) -> &'static str {
         "urc.authnz.rebac"

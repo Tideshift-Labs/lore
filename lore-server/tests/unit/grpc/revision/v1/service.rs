@@ -55,6 +55,8 @@ fn service_with(
         enforce,
         None,
         None,
+        crate::grpc::revision::v1::branch_list::unshared_reads(),
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
     )
 }
 
@@ -186,6 +188,7 @@ async fn all_write_rpcs_reject_read_only_token() {
         creator: Some("alice".into()),
         category: "default".into(),
         stack: vec![],
+        scope: None,
     });
     create.metadata_mut().insert_bin(
         REPOSITORY_ID_KEY,

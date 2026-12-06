@@ -40,6 +40,7 @@ use lore_revision::state;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::util::request_tracker::CollectStep;
 use lore_revision::util::request_tracker::StoreRequestTracker;
 use lore_server::domain::DomainContext;
 use lore_server::grpc::domain_operation_metadata::DomainOperationMetadata;
@@ -367,6 +368,7 @@ async fn enforcing_cell_rejects_before_legacy_branch_push_body() {
         &hooks,
         DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         &instruments,
         None,
         Some(&domain),
@@ -802,7 +804,11 @@ async fn push_linear_revisions(
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push revision")
@@ -848,7 +854,11 @@ async fn push_jump_revision(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push jump revision");
@@ -1022,7 +1032,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await;
 
@@ -1076,7 +1086,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -1142,7 +1152,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -1209,7 +1219,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -1284,7 +1294,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -1463,7 +1473,11 @@ mod push {
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
             let state = serialize_revision(&repository, branch, chain[0], Hash::default(), 2).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1499,6 +1513,15 @@ mod push {
                 collect + exist <= verify,
                 "{collect:?} + {exist:?} within {verify:?}"
             );
+            let steps = summary
+                .verify_collect_steps
+                .expect("the walk's steps are timed");
+            for step in CollectStep::ALL {
+                let finished = steps
+                    .finished(step)
+                    .unwrap_or_else(|| panic!("{} finished in {steps}", step.label()));
+                assert!(finished <= collect, "{} within the walk", step.label());
+            }
             let commit = summary
                 .phase_duration(PushPhase::Commit)
                 .expect("the head is stored");
@@ -1579,7 +1602,11 @@ mod push {
                 .await
                 .expect("serialize state");
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1630,7 +1657,11 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1677,7 +1708,11 @@ mod push {
             true,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push with a fast-forward merge")
@@ -1950,7 +1985,11 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -2037,7 +2076,11 @@ mod push {
             let (repository, local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 Some(&local),
@@ -2093,7 +2136,11 @@ mod push {
             let (repository, _local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 None,
@@ -2149,7 +2196,11 @@ mod push {
             let (repository, local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 Some(&local),
@@ -2173,21 +2224,195 @@ mod push {
     }
 }
 
+mod cancelled_push {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::test_util::PushStep;
+    use lore_server::test_util::step_push;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use lore_server::util::setup_execution;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_push_answers_cancelled_and_leaves_the_head() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
+            let state = serialize_revision(&repository, branch, chain[0], Hash::default(), 2).await;
+
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let cancelled = with_request_cancellation(cancellation, async {
+                setup_execution("test", String::default(), String::default())
+            })
+            .await;
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let result = LORE_CONTEXT
+                .scope(
+                    cancelled,
+                    push(
+                        repository.clone(),
+                        None,
+                        branch,
+                        state.revision(),
+                        crate::util::test_support::PUSH_ANY,
+                        false,
+                        false,
+                        DEFAULT_HISTORY_STEP_SIZE,
+                        RevisionListAcceleration::default(),
+                        &mut report,
+                    ),
+                )
+                .await;
+            let Err(status) = result else {
+                panic!("a cancelled push stops before it moves the head");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+
+            let head = branch::load_latest(repository.clone(), branch)
+                .await
+                .expect("the branch has a head");
+            assert_eq!(head, chain[0], "the head stays where it was");
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_cancelled_once_its_merge_is_diffed_writes_no_merge() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=2).await;
+            // Rooted at revision 1 while the latest is 2, so the push has to merge.
+            let divergent = serialize_revision_adding_a_file(
+                &repository,
+                branch,
+                chain[0],
+                Hash::default(),
+                2,
+                "merged.txt",
+            )
+            .await;
+
+            let cancellation = Cancellation::new();
+            let request = with_request_cancellation(cancellation.clone(), async {
+                setup_execution("test", String::default(), String::default())
+            })
+            .await;
+            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let resume = Arc::new(tokio::sync::Notify::new());
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let pushing = LORE_CONTEXT.scope(
+                request,
+                step_push(
+                    reached_tx,
+                    resume.clone(),
+                    push(
+                        repository.clone(),
+                        None,
+                        branch,
+                        divergent.revision(),
+                        crate::util::test_support::PUSH_ANY,
+                        false,
+                        true,
+                        DEFAULT_HISTORY_STEP_SIZE,
+                        RevisionListAcceleration::default(),
+                        &mut report,
+                    ),
+                ),
+            );
+            let cancelling = async {
+                assert_eq!(reached.recv().await, Some(PushStep::MergeDiffed));
+                cancellation.cancel();
+                resume.notify_one();
+            };
+            let (result, ()) = tokio::join!(pushing, cancelling);
+            let Err(status) = result else {
+                panic!("a push cancelled before its merge is applied stops");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+
+            let latest = branch::load_latest(repository.clone(), branch)
+                .await
+                .expect("the branch has a latest revision");
+            assert_eq!(latest, chain[1], "no merge is stored");
+        }))
+        .await;
+    }
+}
+
 mod push_outcome_of {
     use super::*;
 
     #[test]
     fn a_push_that_returned_is_declined_ahead_of_errored_and_completed_otherwise() {
-        assert_eq!(PushOutcome::of(true, true, true), PushOutcome::Declined);
-        assert_eq!(PushOutcome::of(true, true, false), PushOutcome::Declined);
-        assert_eq!(PushOutcome::of(true, false, true), PushOutcome::Error);
-        assert_eq!(PushOutcome::of(true, false, false), PushOutcome::Completed);
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::Error),
+            PushOutcome::Declined
+        );
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::None),
+            PushOutcome::Declined
+        );
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::Error),
+            PushOutcome::Error
+        );
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::None),
+            PushOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn a_push_that_returned_a_cancellation_is_cancelled() {
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::Cancelled),
+            PushOutcome::Cancelled
+        );
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::Cancelled),
+            PushOutcome::Declined
+        );
     }
 
     #[test]
     fn a_push_dropped_before_it_returned_is_cancelled_whatever_it_had_set() {
-        assert_eq!(PushOutcome::of(false, false, false), PushOutcome::Cancelled);
-        assert_eq!(PushOutcome::of(false, true, true), PushOutcome::Cancelled);
+        assert_eq!(
+            PushOutcome::of(false, false, PushFailure::None),
+            PushOutcome::Cancelled
+        );
+        assert_eq!(
+            PushOutcome::of(false, true, PushFailure::Error),
+            PushOutcome::Cancelled
+        );
     }
 }
 
@@ -2198,7 +2423,11 @@ mod summary {
 
     #[tokio::test(start_paused = true)]
     async fn a_phase_entered_again_accumulates_and_time_after_finishing_is_not_counted() {
-        let mut report = PushReport::new(PushHandler::V1, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::V1,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         // A merge whose swap loses goes back to merging onto the new head.
         report.enter(PushPhase::FastForwardMerge);
@@ -2235,7 +2464,11 @@ mod summary {
     /// snapshot names the phase it was cut off in and counts that phase up to the drop.
     #[tokio::test(start_paused = true)]
     async fn an_unfinished_report_counts_its_running_phase_up_to_the_snapshot() {
-        let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         report.enter(PushPhase::Verify);
         tokio::time::advance(Duration::from_secs(7)).await;
@@ -2297,6 +2530,7 @@ async fn no_op_push_does_not_repeat_notification_or_post_hook() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
             None,
             None,
@@ -2323,6 +2557,7 @@ async fn no_op_push_does_not_repeat_notification_or_post_hook() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
             None,
             None,
@@ -2607,6 +2842,7 @@ async fn verify_fragments_maps_slow_down_to_resource_exhausted() {
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await
@@ -2685,6 +2921,7 @@ async fn verify_fragments_maps_a_collect_walk_slow_down_to_resource_exhausted() 
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await
@@ -2744,7 +2981,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the first parent");
@@ -2753,7 +2992,9 @@ mod collect_new_addresses {
                 other.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the second parent");
@@ -2768,7 +3009,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other.clone()),
                 merge.clone(),
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against both parents");
@@ -2848,7 +3091,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("the first parent has to be walkable");
@@ -2858,7 +3103,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other),
                 merge,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             else {
@@ -2980,6 +3227,7 @@ mod push_protected_action {
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &TestInstrumentProvider,
                 None,
                 None,

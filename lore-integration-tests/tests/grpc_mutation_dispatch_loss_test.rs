@@ -407,6 +407,41 @@ mod grpc_mutation_dispatch_loss_tests {
         ) -> Result<Response<repository_v1::RepositoryStorageStatsResponse>, Status> {
             Err(Status::unimplemented("not used by this test"))
         }
+
+        async fn repository_rename(
+            &self,
+            _request: Request<repository_v1::RepositoryRenameRequest>,
+        ) -> Result<Response<repository_v1::RepositoryRenameResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn scope_create(
+            &self,
+            _request: Request<repository_v1::ScopeCreateRequest>,
+        ) -> Result<Response<repository_v1::ScopeCreateResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn scope_get(
+            &self,
+            _request: Request<repository_v1::ScopeGetRequest>,
+        ) -> Result<Response<repository_v1::ScopeGetResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn scope_rename(
+            &self,
+            _request: Request<repository_v1::ScopeRenameRequest>,
+        ) -> Result<Response<repository_v1::ScopeRenameResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn scope_archive(
+            &self,
+            _request: Request<repository_v1::ScopeArchiveRequest>,
+        ) -> Result<Response<repository_v1::ScopeArchiveResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
     }
 
     /// The discriminating test for the unary half of Phase 3. `with_reconnect_classified` has no

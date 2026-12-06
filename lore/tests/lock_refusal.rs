@@ -39,8 +39,8 @@ const LOCK_NOT_OWNED: i32 = 45;
 const F: &str = "f.file";
 const G: &str = "g.file";
 
-/// What the callback saw: log text (the refusal is logged with its full message) and any error
-/// event text.
+/// What the callback saw: log text (the refusal is logged with its full message) and the
+/// Complete event's error text. Upstream v0.15.0 removed the separate error event.
 #[derive(Default)]
 struct Seen {
     logs: Vec<String>,
@@ -59,7 +59,6 @@ fn capture() -> (LoreEventCallback, Arc<Mutex<Seen>>) {
         let mut seen = sink.lock().expect("the capture mutex must not be poisoned");
         match event {
             LoreEvent::Log(data) => seen.logs.push(data.message.as_str().to_owned()),
-            LoreEvent::Error(data) => seen.logs.push(data.error_inner.as_str().to_owned()),
             LoreEvent::LockFileStatus(data) => seen.lock_statuses.push((
                 data.path.as_str().to_owned(),
                 data.owner.as_str().to_owned(),

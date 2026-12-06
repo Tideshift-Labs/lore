@@ -8,6 +8,7 @@ mod tests {
     use std::sync::Mutex;
 
     use lore_base::error::NoRemote;
+    use lore_base::log::LoreLogLevel;
     use lore_base::runtime::LORE_CONTEXT;
     use lore_base::runtime::runtime;
     use lore_base::types::Context;
@@ -131,7 +132,7 @@ mod tests {
     /// `info()` silently emitted zero `RevisionInfoDelta` rows and returned
     /// `Ok(())` -- indistinguishable from a revision that genuinely changed
     /// nothing. Reverting the added `if let Err(error) = &delta_buffer { ...
-    /// send_error(...) }` block turns this test red (verified manually; see
+    /// Error-level log event }` block turns this test red (verified manually; see
     /// the report accompanying this test).
     ///
     /// Uses `State::set_delta_block` to point the persisted revision's tree
@@ -189,7 +190,9 @@ mod tests {
         let error_messages: Vec<String> = captured
             .iter()
             .filter_map(|event| match event {
-                LoreEvent::Error(data) => Some(data.error_inner.as_str().to_string()),
+                LoreEvent::Log(data) if data.level == LoreLogLevel::Error => {
+                    Some(data.message.as_str().to_string())
+                }
                 _ => None,
             })
             .collect();
@@ -197,7 +200,7 @@ mod tests {
             error_messages
                 .iter()
                 .any(|message| message.contains(&revision_string)),
-            "expected a LoreEvent::Error naming revision {revision_string}, got {error_messages:?}"
+            "expected an Error-level LoreEvent::Log naming revision {revision_string}, got {error_messages:?}"
         );
 
         let delta_row_count = captured
@@ -217,7 +220,7 @@ mod tests {
     /// changes" case the fix must not start misreporting as a failure --
     /// `lore_storage::read::load_fragment` short-circuits a zero hash to
     /// `Ok(empty)` before ever touching the store, so no read failure and no
-    /// `LoreEvent::Error` should occur.
+    /// Error-level `LoreEvent::Log` should occur.
     #[tokio::test]
     async fn zero_hash_delta_reports_no_error_and_no_delta_rows() {
         let (execution, repository, write_token, events) = setup_capturing_repository().await;
@@ -258,11 +261,13 @@ mod tests {
 
         let error_count = captured
             .iter()
-            .filter(|event| matches!(event, LoreEvent::Error(_)))
+            .filter(
+                |event| matches!(event, LoreEvent::Log(data) if data.level == LoreLogLevel::Error),
+            )
             .count();
         assert_eq!(
             error_count, 0,
-            "expected no LoreEvent::Error for a revision with a zero hash_delta, got event \
+            "expected no Error-level LoreEvent::Log for a revision with a zero hash_delta, got event \
              discriminants: {discriminants:?}"
         );
 
@@ -286,7 +291,7 @@ mod tests {
     /// `commit::commit` pipeline, the same one `tests/commit.rs` uses,
     /// rather than a hand-poked `State` -- and asserts both halves: the
     /// expected `RevisionInfoDelta` row for the one staged file, and no
-    /// `LoreEvent::Error`.
+    /// Error-level `LoreEvent::Log`.
     ///
     /// Revert-checked: narrowing `revision/info.rs`'s `if let Ok(delta_buffer)
     /// = delta_buffer { ... }` gate to also run its body when `delta_buffer`
@@ -402,11 +407,13 @@ mod tests {
 
         let error_count = captured
             .iter()
-            .filter(|event| matches!(event, LoreEvent::Error(_)))
+            .filter(
+                |event| matches!(event, LoreEvent::Log(data) if data.level == LoreLogLevel::Error),
+            )
             .count();
         assert_eq!(
             error_count, 0,
-            "expected no LoreEvent::Error for a healthy revision, got event discriminants: \
+            "expected no Error-level LoreEvent::Log for a healthy revision, got event discriminants: \
              {discriminants:?}"
         );
 

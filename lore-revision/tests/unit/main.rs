@@ -55,10 +55,13 @@ mod refusal;
 mod relay;
 mod repository;
 mod revision;
+mod runtime;
+mod scope;
 mod service_state;
 mod stage;
 mod state;
 mod store;
+mod unmergeable;
 mod unreachable_remote;
 mod util;
 /// The seeded xorshift these tests share with the FUSE tests' own binaries.

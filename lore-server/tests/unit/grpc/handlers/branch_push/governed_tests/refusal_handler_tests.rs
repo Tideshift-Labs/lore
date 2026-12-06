@@ -74,7 +74,15 @@ impl MutableStore for OverloadedMutable {
     ) -> Result<Hash, StoreError> {
         panic!("refused push must not CAS")
     }
-    async fn list(self: Arc<Self>, _: Partition, _: KeyType) -> Result<KeyValueStream, StoreError> {
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+    async fn list(
+        self: Arc<Self>,
+        _: Partition,
+        _: KeyType,
+        _: lore_storage::ReadConsistency,
+    ) -> Result<KeyValueStream, StoreError> {
         panic!("unused list")
     }
     async fn flush(self: Arc<Self>, _: lore_storage::FlushOptions) -> Result<(), StoreError> {
@@ -147,6 +155,7 @@ async fn both_push_handlers_terminalize_actual_early_store_slowdown_without_publ
                 &HookDispatcher::empty(),
                 branch::DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &TestInstrumentProvider,
                 None,
                 Some(&domain),
@@ -164,6 +173,7 @@ async fn both_push_handlers_terminalize_actual_early_store_slowdown_without_publ
                 &HookDispatcher::empty(),
                 branch::DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &TestInstrumentProvider,
                 None,
                 Some(&domain),

@@ -19,6 +19,8 @@ pub struct OpenOptions {
     create: bool,
     create_new: bool,
     truncate: bool,
+    #[cfg(target_family = "windows")]
+    unbuffered: bool,
     #[cfg(not(target_family = "windows"))]
     custom_flags: i32,
     #[cfg(target_family = "windows")]
@@ -55,6 +57,28 @@ impl OpenOptions {
         self
     }
 
+    /// Opens the file for unbuffered I/O: on Windows with `FILE_FLAG_NO_BUFFERING`, so its reads
+    /// and writes bypass the file cache, and each takes memory, an offset and a length aligned to
+    /// [`crate::UNBUFFERED_ALIGNMENT`], as an [`crate::AlignedBuf`] holds. A volume that refuses
+    /// it fails the open ([`crate::unbuffered_refused`]). Elsewhere it opens the file as without it.
+    pub fn unbuffered(self, unbuffered: bool) -> OpenOptions {
+        #[cfg(target_family = "windows")]
+        {
+            OpenOptions { unbuffered, ..self }
+        }
+        #[cfg(not(target_family = "windows"))]
+        {
+            let _ = unbuffered;
+            self
+        }
+    }
+
+    /// Whether the file opens for unbuffered I/O ([`Self::unbuffered`]).
+    #[cfg(target_family = "windows")]
+    pub(crate) fn is_unbuffered(&self) -> bool {
+        self.unbuffered
+    }
+
     /// Adds `flags` to the flags of the `open(2)` call, mirroring
     /// `std::os::unix::fs::OpenOptionsExt::custom_flags`. For a caller that must not follow a
     /// link at the path, or wait on a FIFO there, while it holds other locks.
@@ -88,15 +112,18 @@ impl OpenOptions {
         {
             use std::os::windows::fs::OpenOptionsExt;
 
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+
             let mut options = self.to_std_blocking();
-            options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED);
+            options.custom_flags(FILE_FLAG_OVERLAPPED | crate::unbuffered::open_flags(self));
             options
         }
     }
 
     /// The options for a handle a pool thread drives with ordinary synchronous calls, which an
-    /// overlapped handle cannot serve. Carries the same share modes as [`to_std`](Self::to_std),
-    /// so a one-shot whole-file operation guards the file exactly as a long-lived handle does.
+    /// overlapped handle cannot serve. Carries the same share modes and unbuffered flag as
+    /// [`to_std`](Self::to_std), so a one-shot whole-file operation guards the file exactly as a
+    /// long-lived handle does.
     pub(crate) fn to_std_blocking(&self) -> std::fs::OpenOptions {
         let mut options = std::fs::OpenOptions::new();
         options
@@ -132,6 +159,7 @@ impl OpenOptions {
                 self.share_mode
                     .unwrap_or(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
             );
+            options.custom_flags(crate::unbuffered::open_flags(self));
         }
         options
     }
@@ -146,6 +174,10 @@ impl OpenOptions {
 pub struct IoFile {
     driver: IoDriver,
     file: Arc<File>,
+    /// Whether a test refuses the padded writes of this file, opened unbuffered
+    /// ([`crate::unbuffered::test_util::refuse_unbuffered`]).
+    #[cfg(all(feature = "test-util", target_family = "windows"))]
+    refused_writes: bool,
 }
 
 impl std::fmt::Debug for IoFile {
@@ -272,7 +304,19 @@ fn try_lock_file(file: &File) -> std::io::Result<bool> {
 
 impl IoFile {
     pub(crate) fn new(driver: IoDriver, file: Arc<File>) -> IoFile {
-        IoFile { driver, file }
+        IoFile {
+            driver,
+            file,
+            #[cfg(all(feature = "test-util", target_family = "windows"))]
+            refused_writes: false,
+        }
+    }
+
+    /// The file, its padded writes refused where `refused`.
+    #[cfg(all(feature = "test-util", target_family = "windows"))]
+    pub(crate) fn refusing_writes(mut self, refused: bool) -> IoFile {
+        self.refused_writes = refused;
+        self
     }
 
     /// Wraps `file`, which the caller opened, so that `driver` runs its positional operations and
@@ -394,6 +438,28 @@ impl IoFile {
             done += written;
         }
         Ok(buffers)
+    }
+
+    /// Writes the concatenation of `buffers` at `offset`, padded with zeros to a multiple of
+    /// [`crate::UNBUFFERED_ALIGNMENT`], to a file opened unbuffered ([`OpenOptions::unbuffered`]):
+    /// one write on the syscall pool, for every backend, from the pool thread's aligned buffer, so
+    /// the segments need no alignment of their own. `offset` is a multiple of the alignment. A
+    /// write past the end of the file extends it to the end of the padding. Answers `buffers`, with
+    /// the error where the write failed: one [`crate::unbuffered_refused`] recognizes where the
+    /// volume refuses it.
+    #[cfg(target_family = "windows")]
+    pub async fn write_padded_at<B: StableBufList>(
+        &self,
+        buffers: B,
+        offset: u64,
+    ) -> Result<B, (std::io::Error, B)> {
+        #[cfg(feature = "test-util")]
+        if self.refused_writes {
+            return Err((crate::unbuffered::test_util::refused(), buffers));
+        }
+        crate::psync::PsyncDriver
+            .write_padded_at(Arc::clone(&self.file), buffers, offset)
+            .await
     }
 
     /// Syncs file data (not necessarily metadata) to disk.

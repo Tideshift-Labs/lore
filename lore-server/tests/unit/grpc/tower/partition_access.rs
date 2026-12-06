@@ -567,7 +567,7 @@ async fn a_stalled_authorizer_times_out_with_the_authorization_status() {
         .unwrap();
 
     let status = status_of(&response);
-    assert_eq!(status.code(), Code::Cancelled);
+    assert_eq!(status.code(), Code::DeadlineExceeded);
     assert_eq!(status.message(), "Authorization timeout exceeded");
     assert!(inner.0.lock().unwrap().is_empty());
 }

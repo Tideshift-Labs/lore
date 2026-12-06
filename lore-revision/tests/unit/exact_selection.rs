@@ -24,7 +24,6 @@ use lore_revision::commit::CommitOptions;
 use lore_revision::exact_selection::*;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::lore::BranchId;
@@ -163,12 +162,20 @@ impl MutableStore for FaultInjectingMutableStore {
             .await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn list(
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        self.inner.clone().list(partition, key_type).await
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(
@@ -404,10 +411,6 @@ fn lock_not_owned_has_lock_status_neutral_message_and_structured_kind() {
     });
 
     assert_eq!(error.code(), 45);
-    assert!(matches!(
-        lore_revision::event::EventError::translated(&error),
-        LoreError::InvalidArguments
-    ));
     assert_eq!(
         error.to_string(),
         "2 file(s) in this change are locked by another user: f.file (locked by user-a), \
@@ -438,7 +441,10 @@ fn plain_invalid_input_keeps_argument_status_and_prefixed_message() {
         paths: vec!["f.file".to_owned()],
     });
 
-    assert_eq!(error.code(), LoreError::InvalidArguments as i32);
+    assert_eq!(
+        error.code(),
+        lore_base::error::LoreErrorCode::InvalidArguments as i32
+    );
     assert_eq!(error.code(), 3);
     assert_eq!(error.to_string(), "invalid exact-selection input: bad");
 }
@@ -459,7 +465,10 @@ fn finalize_publication_failure_maps_public_kind_json_and_internal_code() {
                 reason: reason.clone(),
             }
         );
-        assert_eq!(error.code(), LoreError::Internal as i32);
+        assert_eq!(
+            error.code(),
+            lore_base::error::LoreErrorCode::Internal as i32
+        );
         assert_eq!(
             serde_json::to_value(error.kind()).expect("serialize public exact error kind"),
             serde_json::json!({
@@ -952,12 +961,20 @@ impl MutableStore for FailKeyMutableStore {
             .await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn list(
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        self.inner.clone().list(partition, key_type).await
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(

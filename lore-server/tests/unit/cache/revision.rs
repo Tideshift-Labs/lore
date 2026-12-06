@@ -17,6 +17,7 @@ use lore_revision::state::StateData;
 use lore_revision::state::allow_all_repositories;
 use lore_server::cache::revision::*;
 use lore_server::grpc::get_write_token;
+use lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT;
 use lore_server::grpc::handlers::branch_push::PushHandler;
 use lore_server::grpc::handlers::branch_push::PushReport;
 use lore_server::grpc::server::RevisionListAcceleration;
@@ -112,6 +113,19 @@ async fn load_step_key(
         .await
         .ok()
         .filter(|revision| !revision.is_zero())
+}
+
+/// An execution whose request has been cancelled.
+fn cancelled_execution() -> Arc<lore_revision::interface::ExecutionContext> {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    Arc::new(
+        lore_revision::interface::ExecutionContext::new_client(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+        )
+        .with_cancellation(cancellation),
+    )
 }
 
 mod load_cached_list {
@@ -241,6 +255,29 @@ mod try_backfill_segment {
                 panic!("a failing store must not be read as an unsealed segment");
             };
             assert!(!err.is_slow_down() && !err.is_address_not_found());
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_skips_the_backfill() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = test_repository(immutable_store, mutable_store);
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+
+            let Err(err) = LORE_CONTEXT
+                .scope(
+                    cancelled_execution(),
+                    try_backfill_segment(&repository, branch, 150, STEP_ONE_HUNDRED, true),
+                )
+                .await
+            else {
+                panic!("a cancelled backfill must not be read as an unsealed segment");
+            };
+            assert!(err.is_cancelled(), "{err:?}");
         }))
         .await;
     }
@@ -679,6 +716,53 @@ mod store_history_step {
     }
 }
 
+mod resolve_via_step_key {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_request_is_reported_rather_than_read_as_a_miss() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = test_repository(immutable_store, mutable_store);
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+            let chain = serialize_linear_chain(&repository, 150).await;
+            let older = load_state(&repository, chain[149]).await;
+            let newer = serialize_jump_revision(&repository, chain[149], 400).await;
+            store_history_step(
+                repository.clone(),
+                branch,
+                STEP_ONE_HUNDRED,
+                RevisionListAcceleration {
+                    step_keys: true,
+                    list_cache: false,
+                },
+                older,
+                newer,
+            )
+            .await;
+
+            let Err(err) = LORE_CONTEXT
+                .scope(
+                    cancelled_execution(),
+                    lore_server::cache::revision::resolve_via_step_key(
+                        &repository,
+                        branch,
+                        150,
+                        STEP_ONE_HUNDRED,
+                    ),
+                )
+                .await
+            else {
+                panic!("a cancelled lookup must not be read as a miss");
+            };
+            assert!(err.is_cancelled(), "{err:?}");
+        }))
+        .await;
+    }
+}
+
 mod resolve_revision_number {
     use super::*;
 
@@ -749,7 +833,11 @@ mod resolve_revision_number {
                 false,
                 STEP_ONE_HUNDRED,
                 BOTH,
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .expect("push revision")
@@ -783,7 +871,11 @@ mod resolve_revision_number {
             false,
             STEP_ONE_HUNDRED,
             BOTH,
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push jump revision");

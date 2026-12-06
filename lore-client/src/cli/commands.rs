@@ -13,5 +13,6 @@ pub mod notification;
 pub mod operation;
 pub mod repository;
 pub mod revision;
+pub mod scope;
 pub mod service;
 pub mod shared_store;

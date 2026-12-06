@@ -3,15 +3,25 @@
 """Shared test utility functions."""
 
 import os
+import stat
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lore_parsers import parse_jsonl, parse_status_json, to_posix
+from lore_parsers import (
+    SharedStoreList,
+    parse_jsonl,
+    parse_shared_store_list,
+    parse_status_json,
+    to_posix,
+)
 
 if TYPE_CHECKING:
     from lore import Lore
 
 _LORE_DIRECTORIES = frozenset({".urc", ".lore"})
+
+ZERO_HASH = "0" * 64
 
 
 def posix_join(*parts: str) -> str:
@@ -57,8 +67,9 @@ def working_tree_files(
     return sorted(found)
 
 
-def unstaged_entries(repo: "Lore") -> list[dict]:
-    """The entries `status --unstaged` reports that are not also staged, sorted by path.
+def unstaged_entries(repo: "Lore", path: str | None = None) -> list[dict]:
+    """The entries `status --unstaged` reports below `path` that are not also staged, sorted by
+    path.
 
     The command reports both, so the staged ones have to be filtered out to be
     left with what is only on the file system. Its JSON output is the event
@@ -67,11 +78,34 @@ def unstaged_entries(repo: "Lore") -> list[dict]:
     return sorted(
         (
             entry
-            for entry in parse_status_json(repo.status(json=True, unstaged=True))
+            for entry in parse_status_json(repo.status(path, json=True, unstaged=True))
             if not entry.get("flagStaged", False)
         ),
         key=lambda entry: entry["path"],
     )
+
+
+def unstaged_actions(repo: "Lore", path: str) -> list[tuple[str, str]]:
+    """The (path, action) pairs of `unstaged_entries` below `path`."""
+    return [(entry["path"], entry["action"]) for entry in unstaged_entries(repo, path)]
+
+
+def status_paths(repo: "Lore", flag: str) -> list[str]:
+    """The paths `status` reports with `flag` set, sorted."""
+    return sorted(
+        entry["path"]
+        for entry in parse_status_json(repo.status(json=True))
+        if entry.get(flag)
+    )
+
+
+def read_text(repo: "Lore", path: str) -> str:
+    with repo.open_file(path) as f:
+        return f.read()
+
+
+def is_executable(repo: "Lore", path: str) -> bool:
+    return bool(os.stat(os.path.join(repo.path, path)).st_mode & stat.S_IXUSR)
 
 
 def view_file(scratch_dir, name: str, rules: list[str]) -> str:
@@ -94,13 +128,42 @@ def status_by_path(repo: "Lore", **kwargs) -> dict[str, dict]:
     }
 
 
-def status_revisions(repo: "Lore") -> dict:
-    """What `repo` reports of the revisions it stands on."""
+def status_revisions(repo: "Lore", offline: bool = True) -> dict:
+    """What `repo` reports of the revisions it stands on, against its remote unless
+    `offline`."""
     entries = parse_jsonl(
-        repo.status(json=True, offline=True, revision_only=True),
+        repo.status(json=True, offline=offline, revision_only=True),
         "repositoryStatusRevision",
     )
     return entries[-1]
+
+
+def assert_in_sync(repo: "Lore"):
+    """The local branch of `repo` holds exactly what its remote branch holds."""
+    revision = status_revisions(repo, offline=False)
+    assert (
+        revision["remoteBranchExist"],
+        revision["isLocalAhead"],
+        revision["isRemoteAhead"],
+    ) == (1, 0, 0), f"the local branch must be in sync with the remote: {revision}"
+
+
+def has_pending_merge(repo: "Lore") -> bool:
+    """Whether `repo` holds a merge started and not committed."""
+    revision = status_revisions(repo)
+    return revision["revisionStaged"] not in (ZERO_HASH, revision["revision"]) and (
+        revision["revisionMerged"] != ZERO_HASH
+    )
+
+
+def assert_verifies(repo: "Lore"):
+    """`repository verify` finds the state of `repo` sound, with nothing to heal."""
+    [end] = parse_jsonl(repo.repository_verify(json=True), "repositoryVerifyStateEnd")
+    assert end["healedStagedState"] == ZERO_HASH, f"the state must verify: {end}"
+
+
+def current_revision(repo: "Lore") -> str:
+    return status_revisions(repo)["revision"]
 
 
 def staged_revision(repo: "Lore") -> str:
@@ -110,7 +173,7 @@ def staged_revision(repo: "Lore") -> str:
 
 def has_staged_anchor(repo: "Lore") -> bool:
     """Whether `status` reports a staged revision, the state every staged or dirty mark lives in."""
-    return staged_revision(repo) != "0" * 64
+    return staged_revision(repo) != ZERO_HASH
 
 
 def get_unstage_counts(output: str) -> dict:
@@ -126,12 +189,29 @@ def revision_metadata_keys(repo: "Lore") -> set[str]:
     return {event["key"] for event in events}
 
 
+def link_entries(repo: "Lore") -> list[dict]:
+    """The entries `link list` reports for `repo`."""
+    return parse_jsonl(repo.link_list(json=True), "linkEntry")
+
+
+def links_by_path(repo: "Lore", field: str) -> dict[str, str]:
+    """`field` of every `link list` entry of `repo`, by link path."""
+    return {entry["linkPath"]: entry[field] for entry in link_entries(repo)}
+
+
 def registered_links(repo: "Lore") -> dict[str, str]:
     """The link registry of `repo`, as the linked repository each link path names."""
-    return {
-        entry["linkPath"]: entry["link"]
-        for entry in parse_jsonl(repo.link_list(json=True), "linkEntry")
-    }
+    return links_by_path(repo, "link")
+
+
+def pins_by_link_path(repo: "Lore") -> dict[str, str]:
+    """The revision each link of `repo` pins, by link path."""
+    return links_by_path(repo, "revision")
+
+
+def source_paths_by_link_path(repo: "Lore") -> dict[str, str]:
+    """The path of its linked repository each link of `repo` mounts, by link path."""
+    return links_by_path(repo, "sourcePath")
 
 
 def commit_unstaged_below_a_staged_deletion(repo: "Lore", r: str) -> None:
@@ -159,3 +239,38 @@ def commit_unstaged_below_a_staged_deletion(repo: "Lore", r: str) -> None:
         posix_join(r, "a", "y"),
         posix_join(r, "a", "z"),
     ]
+
+
+def store_listing(stores: SharedStoreList, instance: "Lore") -> str | None:
+    """The path of the shared store in `stores` that lists `instance`, or `None`
+    where none lists it."""
+    wanted = os.path.realpath(instance.path)
+    for store, entry in stores.entries.items():
+        if any(os.path.realpath(path) == wanted for _, path in entry.instances or []):
+            return store
+    return None
+
+
+def shared_stores_listed_outside_the_service(
+    repo: "Lore",
+) -> tuple[SharedStoreList, str]:
+    """The shared stores with their instances, as `lore shared-store list` lists
+    them run in `repo` with relaying off, and the command's output.
+
+    Runs the CLI directly, bounded, as a listing that waits for a store the
+    service holds would otherwise run until the test's own timeout."""
+    listed = subprocess.run(
+        [
+            *(repo.lore_executable_path, "shared-store", "list"),
+            *("--include-instances", "true"),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        env=repo.sandboxed_env(LORE_USE_SERVICE="0"),
+        cwd=repo.path,
+        timeout=60,
+    )
+    output = listed.stdout + listed.stderr
+    assert listed.returncode == 0, output
+    return parse_shared_store_list(listed.stdout), output

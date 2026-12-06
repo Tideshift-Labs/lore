@@ -991,6 +991,19 @@ For repositories:
   the immutable store).
 - *Per repository name*: a *name-to-ID mapping* resolving repository names to their opaque IDs.
 
+For scopes, stored the way branches are:
+
+- *Per scope ID*: a *metadata pointer* (referring to a content-addressed metadata blob that holds
+  the scope's name, creator and creation time).
+- *Per scope name*: a *name-to-ID mapping* resolving each scope name to its opaque scope ID,
+  with the generation of the claim that wrote the mapping after the ID, so that a release of the
+  name takes only that claim.
+
+A repository's default scope has an ID derived from the repository's and no entries at all. Only
+the server writes scope entries, through the scope requests of the repository service: the
+generic mutable-store writes refuse both scope key types, as they refuse repository and branch
+metadata and branch latest pointers.
+
 The pattern across every entry is the same: a small key that names a piece of mutable state, a
 value that is either an inline pointer (a hash or an address) or another opaque identifier. The
 mutable store does not hold the metadata *bodies*; those are content-addressed and live in the
@@ -1049,6 +1062,23 @@ archived branch's history). Tools that need to refer to a branch
 unambiguously refer to it by ID; tools that need to present the branch to a human user
 use the name and let the mutable store resolve it.
 
+A scope has the same two identifiers and the same lifecycle: archiving it removes its name's
+mapping and keeps its metadata, and restoring it puts a mapping back. A scope can also be
+renamed, which claims the new name's mapping and then releases the old one.
+
+Every branch belongs to one scope, which the server assigns when it creates the branch. A create
+that names a scope must name a live scope of the repository. One that names none takes the scope
+of the branch's nearest ancestor the server holds, live or archived, and a branch with no such
+ancestor is in the default scope. Restoring an archived branch is a create too: it takes the scope
+it names, and keeps the branch's scope where it names none. No other write changes a branch's
+scope.
+
+A branch created or restored on an instance reaches the server on its next push, which names the
+scope the create named, or names none, so that the server has a new branch inherit its scope and a
+restored branch keep it. Until the server holds the branch, the instance shows the scope the
+create named, or the one the branch inherits as far as the instance knows, and it records the
+scope the server assigns.
+
 #### 9.4 Atomicity via compare-and-swap
 
 The mutable store's API is narrow: `load`, `store`, `cas`, `list`. The `cas` operation
@@ -1066,7 +1096,9 @@ metadata, restoring an archived name, registering a repository in the catalog - 
 store." No `cas` spans two keys. A restore writes the branch's metadata and its name's mapping,
 so it first records in the metadata the name it claims. A restore that stops between the two
 writes leaves that record, and the next restore or archive of the branch settles it: it releases
-the name, and keeps a record of it until a later restore removes it.
+the name, and keeps a record of it until a later restore removes it. A scope's restore and rename
+claim a name the same way, and the next rename, archive or restore of the scope settles one that
+stopped.
 The protocol exposes the `load`, `store`, and `cas` operations directly; clients and
 servers coordinate every mutable-state change through the same contract.
 
@@ -1120,8 +1152,9 @@ of *node blocks*, each holding a fixed number of fixed-size *node* records. A no
 a node block holds 512 nodes plus a 128-byte block header, totaling 49280 bytes - small enough
 to be a single fragment.
 
-A node carries the data needed to describe one file or one directory entry: flags, file mode,
-indexes into the tree (parent, child, sibling, all 32-bit), a name reference (offset and length
+A node carries the data needed to describe one file or one directory entry: flags, file mode
+(the caller's bits, of which Lore reads the executable bit, and Lore's own flags, the file's
+unmergeability decision among them, which only the revision holds), indexes into the tree (parent, child, sibling, all 32-bit), a name reference (offset and length
 into the block's name table, plus a 64-bit hash of the lower-cased name for fast lookup), the
 file size, and the content address (hash plus context, where context is the file ID for file
 nodes).
@@ -1267,11 +1300,13 @@ cheap to load, and fully resident in memory while in use.
 For each entity type, Lore reserves a set of *built-in* keys that the system itself reads or
 writes. Examples include `message`, `timestamp`, `created-by`, `committed-by`,
 `change-request`, and `cherry-picked-from` on a revision; `category`, `creator`, `created`,
-`protect`, and the `archived`, `restored`, `restoring` and `released` keys that archives and
-restores write on a branch; `name`, `description`, `default-branch`, `creator`, and `created` on a
-repository. Some built-in keys are read-only: the system assigns them, at creation or, for the
+`protect`, `scope`, and the `archived`, `restored`, `restoring` and `released` keys that archives
+and restores write on a branch; `name`, `description`, `default-branch`, `creator`, and `created`
+on a repository. Some built-in keys are read-only: the system assigns them, at creation or, for the
 keys archives and restores write, when it archives or restores the branch, and no metadata set
-or clear changes them. Others can be set or updated by users, but the key itself is reserved.
+or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
+archives and restores write, and `scope`. Others can be set or updated by users, but the key
+itself is reserved.
 
 The remaining key space is free for application use. Tools and integrations attach their own
 keys for purposes the system itself does not know about - code review IDs, build provenance,
@@ -1766,9 +1801,15 @@ file, and the mount serves one that holds the revision's content from the store 
 file a commit stores. A recorded time stands only for content read after no write could still carry
 that time, and only for the revision the mount serves, and a file returns to the store only while
 it still shows the time that was read, so no write racing a status, a stage or a commit is missed.
-It holds a link as the link's node alone, so nothing at or below a link is a change of its working
-tree, and nothing of a link is written through it: a merge bringing one, or a link's update or
-removal, changes the node.
+It holds a link as the link's node, and serves the link read-only with the content of the revision
+it pins, read from the linked repository at the pin the staged state holds, or the current
+revision's where nothing is staged, as an SWFS instance serves it
+([ADR-00036](../developing/decisions/00036-swfs-serve-links-and-layers.md)). A link whose pin cannot
+be read is served empty. Nothing at or below a link is a change of its working tree, and nothing of
+a link is written through it: a command changing a link, as a merge bringing one or a link's update,
+removal or reset does, places the node or takes it away, and the mount serves the change at once,
+where an ordinary instance writes it. A link a command would place where local changes stand is
+refused unless forced.
 
 #### 15.3 Paths into the dirty set
 
@@ -2316,10 +2357,13 @@ The check has time and work limits and reports when it cannot complete. Remote e
 stops when it encounters more than 10,000 branches, before collecting the rest of the listing. It covers the target
 repository's active branches, not archived branches or every other repository that links into
 it. Offline checks cannot establish remote impact. Branch listing deliberately omits unreadable
-branch metadata and reports a zero latest revision when that pointer cannot be read. The remote
-inspection warns that impact for omitted branches is unknown, and reports unknown impact for
-branches with a zero latest revision because it cannot distinguish an empty branch from a read
-failure. Concurrent pushes can change latest pointers after inspection; absence of a known
+branch metadata and reports a zero latest revision when that pointer cannot be read. The server
+reads a listing eventually consistently, so a branch created or archived about a second before
+the listing can be missing from it or still in it, and a latest revision can be out of date. With
+`include_deleted`, a live branch whose name entry the read missed is listed as deleted. The
+remote inspection warns that impact for omitted branches is unknown, and reports unknown impact
+for branches with a zero latest revision because it cannot distinguish an empty branch from a
+read failure. Concurrent pushes can change latest pointers after inspection; absence of a known
 impact warning is not a guarantee of cloneability. Zero-context structural targets report
 unknown impact instead of being classified as unreferenced. Direct storage/admin RPC callers
 do not run this revision-layer check.
@@ -2390,7 +2434,9 @@ The `MutableStore` trait exposes a narrow API: `load`, `store`, `cas`, `list`, e
 taking a typed key. The `cas` (compare-and-swap) operation is what gives Lore atomic
 state transitions (§9.4); every backend must implement it correctly. A key holds zero
 when it's absent: a `cas` from zero creates the key, and a `cas` or `store` to zero
-removes it and leaves no entry behind.
+removes it and leaves no entry behind. Each backend marks the key type in the key it
+keeps, in a place of its own, and `stored_typed_key` returns a key in the form that
+backend's `list` reports it.
 
 Lore ships with:
 
@@ -2610,6 +2656,11 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
+`lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
+repository holds the mount or is above it, or whose pinned revision, followed through every link
+it holds up to the link depth limit, links one of those repositories. A linked repository the user
+can't read is skipped. A cycle a branch cascade or a merge brings in is not refused.
+
 #### 22.3 Pinning, auto-follow, and branch mirroring
 
 A link in a parent revision always encodes a *specific* revision hash of the linked
@@ -2643,7 +2694,11 @@ A parent may link one repository at several paths, each mount exposing another f
 it. The mounts share one pin, branch and flags ([ADR-00043](../developing/decisions/00043-one-pin-per-linked-repository.md)):
 `link add` of a repository the parent already links takes the pin of its other mounts, and
 `link update` and a commit through any one mount move every mount together, as unstaging
-an update does in the top-level repository.
+an update does in the top-level repository. A stage, an unstage or a dirty walk through several
+mounts works on one state of the repository per parent, and pins it at each mount holding a
+change and each mount already on its uncommitted revision; the others keep the committed pin
+until the commit moves them. A commit that fails before it stores the parent's latest moves
+each linked branch it moved back, so a push publishes only revisions a parent pins.
 
 A branch create also reaches nested links, so the repositories those link to get the
 branch too, up to the link depth limit of 8. It follows three rules:
@@ -2674,12 +2729,16 @@ linked repository treats the links that repository holds by the same rules, so a
 nested links up to the link depth limit of 8, and the link holding them pins the result. A link
 back to a repository the merge is already inside is left out. A repository several links reach
 is merged once, and every one of them pins the result. That needs the links to pin it at one
-revision on one branch, and its merge to be free of conflicts; otherwise the merge is refused
-before it writes anything. A link the merged branch adds to such a repository is still merged on
-its own. A commit commits a staged linked revision only a merge staged once for all the links
-pinning it, which therefore take one per-link message. Before it writes anything, it refuses
-changes made in the working tree under several links to one repository, two staged revisions of
-one repository on one branch, and a commit of one of the links alone.
+revision on one branch, and, where links held by different repositories reach it, its merge to be
+free of conflicts; otherwise the merge is refused before it writes anything. Each conflict is
+marked at every mount exposing it, and a resolve through any mount settles the state every mount
+pinning the merge shares, and repins them all. A link the merged branch adds to such a repository
+lands at its merge. A commit commits a staged linked revision once for all the links pinning it, which
+therefore take one per-link message, reading the working tree under every mount of it the
+repository holding them has. Before it writes anything, it refuses two staged revisions of one
+repository on one branch, and changes made in the working tree under links to one repository that
+different repositories hold. A repository mounts each folder of a linked repository once, so the
+working tree holds each linked file at one path.
 
 A link's row, its pin, the branch it follows, its flags and the folder it mounts, is merged
 three ways against the common ancestor. A row only the merged branch changed lands whole. A
@@ -2698,8 +2757,8 @@ By default, committing and merging in Lore cascade through the parent and any li
 repositories that have changes. Two operations are scoped to a single link:
 
 - *Link-scoped committing.* `commit --link <path>` commits staged changes in one
-  linked repository only, advancing that link's pin in the parent's staged state
-  without touching the parent's other links or content. The parent itself is not
+  linked repository only, under every mount of it, advancing the pin of every mount in
+  the parent's staged state without touching the parent's other links or content. The parent itself is not
   committed; the new pin shows up in the parent's next revision. This is useful when
   resolving conflicts in one linked repository, or when making incremental progress
   on a link before committing at the parent level.
@@ -2715,7 +2774,9 @@ repositories that have changes. Two operations are scoped to a single link:
   the links above it stay staged. `commit --link` of a link commits it and each repository on
   the way to it whole, the merges they hold included, and an abort of the link after it leaves the pin the
   commit made. A merge of links alone ends with its last link, aborted or committed, and
-  leaves the parent's own staged changes in place.
+  leaves the parent's own staged changes in place. The other mounts of the link's repository
+  in the repository holding it take the same merge, abort and commit. A link reached through a
+  repository mounted several times is refused, and the merge of every link handles it.
 
 Both operations exist because the cascading default isn't always what the user wants.
 Working on a single linked repository at a time, with the parent quiet, matches the

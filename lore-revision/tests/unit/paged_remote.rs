@@ -74,7 +74,9 @@ struct Page {
 /// is never answered. A page item carries the state of a revision the remote holds, and no state
 /// otherwise. A remote with a `refusal` answers every branch query with it, and one built
 /// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
-/// each anchor a revision list asks for.
+/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
+/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// create names.
 pub(crate) struct PagedRemote {
     branch: BranchId,
     latest: Hash,
@@ -96,6 +98,8 @@ pub(crate) struct PagedRemote {
     refusal: Option<ProtocolError>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
+    created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
+    assigned: Option<lore_revision::scope::ScopeId>,
 }
 
 /// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended and signals
@@ -119,7 +123,23 @@ pub(crate) struct RemoteRevision {
 /// The revision numbered `number`, with `parent` as its self parent and `metadata` as its metadata
 /// hash, written nowhere the walk reads. A revision written with the same three is this one.
 pub(crate) async fn remote_revision(number: u64, parent: Hash, metadata: Hash) -> RemoteRevision {
-    let scratch = crate::branch::null_repository().await;
+    remote_revision_in(
+        &crate::branch::null_repository().await,
+        number,
+        parent,
+        metadata,
+    )
+    .await
+}
+
+/// [`remote_revision`], serialized in `scratch`, a [`crate::branch::null_repository`] that any
+/// number of revisions can share.
+pub(crate) async fn remote_revision_in(
+    scratch: &Arc<RepositoryContext>,
+    number: u64,
+    parent: Hash,
+    metadata: Hash,
+) -> RemoteRevision {
     let token = scratch
         .try_write_token()
         .expect("a null context carries a write token");
@@ -156,10 +176,11 @@ pub(crate) async fn branch_metadata(stores: &ClientStores, branch: BranchId) -> 
 /// Revisions numbered 1 to `count` that only the remote holds, oldest first, each with `metadata`
 /// as its metadata hash.
 pub(crate) async fn remote_line(count: u64, metadata: Hash) -> Vec<RemoteRevision> {
+    let scratch = crate::branch::null_repository().await;
     let mut line: Vec<RemoteRevision> = Vec::new();
     for number in 1..=count {
         let parent = line.last().map_or(Hash::default(), |below| below.signature);
-        line.push(remote_revision(number, parent, metadata).await);
+        line.push(remote_revision_in(&scratch, number, parent, metadata).await);
     }
     line
 }
@@ -344,12 +365,20 @@ impl PagedRemote {
             refusal: None,
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
+            created_scopes: std::sync::Mutex::default(),
+            assigned: None,
         }
     }
 
     /// Hold the branch's metadata at `metadata`.
     pub(crate) fn metadata(mut self, metadata: Hash) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Answer a branch create in `scope`, whichever scope the create names.
+    pub(crate) fn assigning(mut self, scope: Option<lore_revision::scope::ScopeId>) -> Self {
+        self.assigned = scope;
         self
     }
 
@@ -405,6 +434,14 @@ impl PagedRemote {
 
     pub(crate) fn lists(&self) -> usize {
         self.lists.load(Ordering::Relaxed)
+    }
+
+    /// The scopes the branch creates named, in order.
+    pub(crate) fn created_scopes(&self) -> Vec<Option<lore_revision::scope::ScopeId>> {
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .clone()
     }
 
     /// The names the branch queries asked for, in order.
@@ -756,9 +793,70 @@ impl ImmutableStore for CountingStore {
     }
 }
 
-/// A client context on `stores` whose remote is `remote`.
+/// A client context on `stores` whose remote is `remote`, with storage that fails every request as
+/// disconnected, which a read of it does not retry.
 pub(crate) fn client_on(stores: &ClientStores, remote: Arc<PagedRemote>) -> Arc<RepositoryContext> {
-    client_on_storage(stores, remote, Vec::new())
+    client_on_storage(stores, remote, vec![Arc::new(UnreachableStorage)])
+}
+
+/// Remote storage that answers every request with `Disconnected`.
+struct UnreachableStorage;
+
+#[async_trait]
+impl lore_transport::Storage for UnreachableStorage {
+    async fn session_start(&self, _: Partition, _: &str) -> Result<u32, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    // No connection, so no session it issues ever outlives one.
+    fn connection_epoch(&self) -> u32 {
+        0
+    }
+
+    fn connection_generation(&self) -> u32 {
+        0
+    }
+
+    async fn session_stop(&self, _: u32) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    async fn get(&self, _: u32, _: &Address) -> Result<(Fragment, Bytes), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn put(
+        &self,
+        _: u32,
+        _: Address,
+        _: Fragment,
+        _: Option<Bytes>,
+    ) -> Result<(), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn query(&self, _: u32, _: &[Address]) -> Result<Bytes, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn verify(
+        &self,
+        _: u32,
+        _: &Address,
+        _: bool,
+    ) -> Result<lore_base::types::VerifyResult, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn copy(
+        &self,
+        _: u32,
+        _: Partition,
+        _: Address,
+        _: Context,
+    ) -> Result<(), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
 }
 
 /// A client context on `stores` whose remote is `remote`, with `storage` as the remote's storage.
@@ -911,8 +1009,19 @@ impl Revision for PagedRemote {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        scope: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
-        unreachable!("no test of a paged remote creates a branch")
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .push(scope);
+        Ok(BranchRecord {
+            id: self.branch,
+            latest: self.latest,
+            metadata: self.metadata,
+            scope: self.assigned,
+            ..BranchRecord::default()
+        })
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {

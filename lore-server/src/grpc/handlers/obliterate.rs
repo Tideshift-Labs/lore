@@ -31,6 +31,7 @@ use crate::domain::admit_at_entry;
 use crate::domain_intent::CanonicalIntent;
 use crate::domain_intent::canonical_intent_digest;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
@@ -180,6 +181,11 @@ pub async fn handler(
                 if let DomainOutcome::NotApplied { reason, .. } = result.outcome {
                     return Err(crate::grpc::map_domain_rejection_to_status(&reason));
                 }
+            } else {
+                // Upstream b9bc6afa: an abandoned request stops before its first
+                // write. Ungoverned only: a governed obliterate already wrote its
+                // prepare record and began above, so it runs to completion.
+                check_request_cancelled()?;
             }
 
             let stats = Arc::new(StoreObliterateStats::default());

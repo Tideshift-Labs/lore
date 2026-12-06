@@ -19,6 +19,7 @@ use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lore::RepositoryId;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_catalog::BaselineRepositoryCatalog;
+use lore_server::authnz::repository_registry::RepositoryRegistry;
 use lore_server::grpc::GrpcInternalServerBuilder;
 use lore_server::grpc::server::FeatureSettings;
 use lore_server::grpc::server::GrpcServerBuilder;
@@ -98,7 +99,10 @@ async fn a_new_connect_is_refused_while_an_old_stream_holds_its_connection() {
     ));
     let server = GrpcServerBuilder::new()
         .with_environment(EnvironmentConfig::default())
-        .with_feature(FeatureSettings::default())
+        .with_feature(
+            FeatureSettings::default(),
+            crate::grpc::revision::v1::branch_list::unshared_reads(),
+        )
         .with_immutable_store(immutable.clone(), immutable, None)
         .with_mutable_store(mutable)
         .with_lock_store(None)
@@ -124,6 +128,7 @@ async fn a_new_connect_is_refused_while_an_old_stream_holds_its_connection() {
             false,
             Arc::new(AllowAllRepositoryAuthorizer),
             repository_catalog,
+            RepositoryRegistry::Unregistered,
         )
         .unwrap();
     let serving = lore_base::lore_spawn!(async move {
@@ -201,11 +206,12 @@ async fn the_internal_listener_refuses_a_new_connect_while_an_old_stream_holds_i
             None,
             notification_sender,
             Arc::new(HookDispatcher::empty()),
-            EnvironmentConfig::default(),
             None,
+            RepositoryRegistry::Unregistered,
             None,
             Arc::new(AllowAllRepositoryAuthorizer),
             lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY,
+            crate::grpc::revision::v1::branch_list::unshared_reads(),
         )
         .expect("the test store is local")
         .with_tls_config(None, None, None)

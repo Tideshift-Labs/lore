@@ -165,6 +165,85 @@ async fn path_resolves_a_leaf_whose_case_variation_coexists() {
     );
 }
 
+/// A path the file system holds under two spellings, none of them the one asked for, is refused as
+/// ambiguous, at the leaf and at a directory above a path both spellings hold, and the error names
+/// the path asked for. Only a case-sensitive filesystem can hold the two spellings.
+#[tokio::test]
+async fn a_path_held_under_two_other_spellings_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for directory in ["Assets", "ASSETS"] {
+        std::fs::create_dir_all(dir.path().join(directory).join("Rock.mesh"))
+            .expect("create a spelling");
+    }
+    std::fs::write(dir.path().join("Assets/Rock.mesh/a.txt"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh/a.txt"), b"a").expect("write");
+
+    for asked in ["assets", "assets/Rock.mesh/a.txt"] {
+        let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+        let err = filesystem_path(&operation, "", &path, None)
+            .await
+            .expect_err("two spellings, neither asked for, are ambiguous");
+        assert_eq!(ambiguous_path(&err), Some(asked), "{asked}: {err}");
+    }
+}
+
+/// A path the file system holds under two spellings below one spelling of a directory, where
+/// another spelling of the directory holds nothing of it, is refused as ambiguous, not as missing.
+#[tokio::test]
+async fn a_path_held_under_two_spellings_below_one_spelling_of_its_directory_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    std::fs::create_dir_all(dir.path().join("Assets")).expect("create a spelling");
+    std::fs::create_dir_all(dir.path().join("ASSETS")).expect("create a spelling");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/ROCK.MESH"), b"a").expect("write");
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("two spellings, neither asked for, are ambiguous");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// A path one spelling of a directory holds once, where another spelling of that directory holds it
+/// under two spellings, none of them the one asked for, is refused as ambiguous as a whole: the
+/// ambiguity below one spelling fails the path even though the other settles it.
+#[tokio::test]
+async fn an_ambiguity_below_one_spelling_fails_the_path_another_spelling_holds_once() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for file in ["ASSETS/rock.mesh", "Assets/ROCK.mesh", "Assets/Rock.MESH"] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a spelling");
+        std::fs::write(path, b"a").expect("write");
+    }
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("the ambiguity below one spelling fails the path");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// The path an [`AmbiguousSpelling`] error names, `None` for any other error.
+fn ambiguous_path(err: &std::io::Error) -> Option<&str> {
+    err.get_ref()?
+        .downcast_ref::<AmbiguousSpelling>()
+        .map(|ambiguous| ambiguous.0.as_str())
+}
+
 /// The path already in the case the filesystem holds it in - the case
 /// [`filesystem_path`] is built around - comes back unchanged.
 #[tokio::test]
@@ -440,6 +519,45 @@ fn an_unobserved_bit_keeps_the_stored_one() {
 fn only_a_file_carries_a_mode() {
     assert_eq!(0, mode_from_observed(false, Some(true), EXEC));
     assert_eq!(0, mode_from_observed(false, None, EXEC));
+}
+
+/// The disk holds no unmergeability decision, so a mode rebuilt from it keeps the stored one beside
+/// the observed bit, and one rebuilt with no bit observed keeps the whole stored mode.
+#[test]
+fn an_observed_bit_keeps_the_stored_decision() {
+    for decision in [
+        NodeFileMode::UnmergeableSet.bits(),
+        NodeFileMode::UNMERGEABLE,
+        NodeFileMode::UnmergeableValue.bits(),
+    ] {
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, Some(true), decision)
+        );
+        assert_eq!(
+            decision,
+            mode_from_observed(true, Some(false), EXEC | decision)
+        );
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, None, EXEC | decision)
+        );
+        assert_eq!(0, mode_from_observed(false, Some(true), EXEC | decision));
+    }
+}
+
+/// A change of the decision alone changes a node's mode, as a change of the executable bit does,
+/// while the disk, which holds the executable bit alone, sees only the latter.
+#[test]
+fn a_decision_changes_the_mode_and_not_the_executable_bit() {
+    let decision = NodeFileMode::UNMERGEABLE;
+    assert!(mode_changed(0, decision));
+    assert!(mode_changed(NodeFileMode::UnmergeableSet.bits(), decision));
+    assert!(mode_changed(0, EXEC));
+    assert!(!mode_changed(EXEC | decision, EXEC | decision));
+    assert!(!executable_changed(0, decision));
+    assert!(!executable_changed(EXEC, EXEC | decision));
+    assert!(executable_changed(decision, EXEC | decision));
 }
 
 /// An unlink holds no `Metadata` across the removal it awaits: the stat it decides by is reduced

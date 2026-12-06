@@ -593,6 +593,7 @@ mod line_pager {
     use lore_revision::state::State;
     use tokio::sync::Semaphore;
 
+    use crate::branch::null_repository;
     use crate::branch::write_line;
     use crate::helper::setup_test_execution;
     use crate::paged_remote::Anchor;
@@ -606,6 +607,7 @@ mod line_pager {
     use crate::paged_remote::paging_remote;
     use crate::paged_remote::remote_line;
     use crate::paged_remote::remote_revision;
+    use crate::paged_remote::remote_revision_in;
     use crate::paged_remote::signature_of;
     use crate::paged_remote::span;
     use crate::paged_remote::stored_locally;
@@ -1108,6 +1110,41 @@ mod line_pager {
             .await;
     }
 
+    /// A page of the walk's own that lists a revision without its own state below the one asked
+    /// for stores none of the page and stops the pager paging.
+    #[tokio::test]
+    async fn a_page_of_the_walks_own_listing_a_state_not_its_own_stores_nothing() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let line = remote_line(5, Hash::default()).await;
+                let other = remote_revision(4, Hash::default(), Hash::from([0xB0; 32])).await;
+                for (kind, listed) in without_its_own_state(&line[3], &other) {
+                    let stores = client_stores().await;
+                    let held: Vec<RemoteRevision> = line
+                        .iter()
+                        .filter(|revision| revision.signature != line[3].signature)
+                        .cloned()
+                        .chain(listed)
+                        .collect();
+                    let remote = PagedRemote::new(branch(), line[4].signature)
+                        .holding(&held)
+                        .page(signature_of(&line, 5), span(&line, 5, 3), Hash::default());
+                    let client = client_on(&stores, Arc::new(remote));
+                    let mut pager = LinePager::new(client.clone(), permits());
+
+                    pager.page_in(line[4].signature, u64::MAX, 0).await;
+
+                    assert!(!pager.paging(), "{kind}: the pager stops paging");
+                    assert_eq!(
+                        stored_locally(&client, &[line[4].signature]).await,
+                        [false],
+                        "{kind}: the page stores nothing"
+                    );
+                }
+            })
+            .await;
+    }
+
     /// A remote that answers a revision number the line skips with the page holding the line's
     /// nearest revision below it, as Lore Server does, lists the line ahead from there: the walk
     /// reads no page by hash signature below its own two.
@@ -1529,10 +1566,17 @@ mod line_pager {
                 let stores = client_stores().await;
                 let metadata = branch_metadata(&stores, branch()).await;
                 let line = remote_line(1000, metadata).await;
+                let scratch = null_repository().await;
                 let mut other = Vec::new();
                 for number in 1..=1000 {
                     other.push(
-                        remote_revision(number, Hash::default(), Hash::from([0xB0; 32])).await,
+                        remote_revision_in(
+                            &scratch,
+                            number,
+                            Hash::default(),
+                            Hash::from([0xB0; 32]),
+                        )
+                        .await,
                     );
                 }
                 let mut remote = PagedRemote::new(branch(), line[999].signature)
@@ -1691,10 +1735,16 @@ mod line_pager {
     /// whose revisions are off it.
     async fn skipping_line(metadata: Hash, below: u64) -> Vec<RemoteRevision> {
         let mut line = remote_line(1000, metadata).await;
+        let scratch = null_repository().await;
         for number in 805..=1000 {
             let parent = if number == 805 { below } else { number - 1 };
-            line[number as usize - 1] =
-                remote_revision(number, line[parent as usize - 1].signature, metadata).await;
+            line[number as usize - 1] = remote_revision_in(
+                &scratch,
+                number,
+                line[parent as usize - 1].signature,
+                metadata,
+            )
+            .await;
         }
         line
     }

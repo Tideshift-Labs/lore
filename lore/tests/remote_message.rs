@@ -3,17 +3,32 @@
 use bytes::Bytes;
 use lore::lock::LoreLockFileAcquireArgs;
 use lore::lock::LoreLockFileReleaseArgs;
+use lore::remote::call::blocking_check_answer;
+use lore::remote::call::blocking_request_stop;
 use lore::remote::command::LoreCommand;
+use lore::remote::message::Answer;
+use lore::remote::message::CONTROL_FRAME_LIMIT;
+use lore::remote::message::FrameKind;
 use lore::remote::message::Header;
+use lore::remote::message::MessageError;
 use lore::remote::message::MessageToClient;
 use lore::remote::message::MessageToServer;
-use lore::remote::message::SerializationType;
+use lore::remote::message::Opening;
+use lore::remote::message::Schemas;
+use lore::remote::message::blocking_read_answer;
 use lore::remote::message::blocking_read_message;
+use lore::remote::message::blocking_read_opening;
+use lore::remote::message::blocking_read_stop_result;
 use lore::remote::message::encode_message;
+use lore::remote::message::write_hello;
 use lore::remote::message::write_message;
 use lore::remote::message::write_payload;
+use lore::remote::message::write_refusal;
+use lore::remote::message::write_stop;
+use lore::remote::message::write_stop_result;
 use lore::repository::LoreRepositoryDeleteArgs;
 use lore::repository::LoreRepositoryInstanceCloneArgs;
+use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreRepositoryStatusArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
@@ -24,6 +39,7 @@ use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
 use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
 use lore::revision_tree::move_node::LoreRevisionTreeMoveArgs;
 use lore::revision_tree::move_node::LoreRevisionTreeMoveEntry;
+use lore_base::encoding::encode_position;
 use lore_base::env::CallEnvironment;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -35,10 +51,9 @@ use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 
-/// `message` as a peer reads it back from the bytes written for it, beside the payload it views.
-fn read_back<Message: bitcode::Encode + bitcode::DecodeOwned>(
-    message: &Message,
-) -> (Message, Bytes) {
+/// `message` as a peer reads it back, as a `Message`, from the bytes written for it, beside the
+/// payload it views.
+fn read_back<Message: bitcode::DecodeOwned>(message: &impl bitcode::Encode) -> (Message, Bytes) {
     let mut written = Vec::new();
     write_message(&mut written, message).expect("a message must write");
     blocking_read_message(&mut written.as_slice())
@@ -53,12 +68,12 @@ fn relayed(command: LoreCommand) -> LoreCommand {
         command,
         environment: CallEnvironment::default(),
     };
-    read_back(&message).0.command
+    read_back::<MessageToServer>(&message).0.command
 }
 
 #[test]
 fn header_to_and_from_bytes() {
-    let header = Header::new(0xffeeddcc, SerializationType::Bitcode);
+    let header = Header::new(0xffeeddcc, FrameKind::Message);
 
     let bytes = header.to_bytes();
     let processed_header = Header::from_bytes(&bytes);
@@ -71,6 +86,350 @@ fn header_to_and_from_bytes() {
     let bad_processed_header = Header::from_bytes(&bad_bytes);
 
     assert!(bad_processed_header.is_err());
+}
+
+/// The bytes `write` writes.
+fn written(write: impl FnOnce(&mut Vec<u8>) -> Result<(), MessageError>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write(&mut bytes).expect("a frame must write");
+    bytes
+}
+
+/// A frame of protocol version 3 holding `payload`.
+fn frame(kind: FrameKind, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![3];
+    bytes.extend_from_slice(&Header::new(payload.len() as u32, kind).to_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+#[test]
+fn a_hello_carries_the_schemas_of_this_build() {
+    let hello = written(write_hello);
+    assert_eq!(
+        blocking_read_opening(&mut hello.as_slice()).expect("a hello must read"),
+        Some(Opening::Hello(Schemas::THIS_BUILD))
+    );
+    assert_eq!(
+        blocking_read_answer(&mut hello.as_slice()).expect("a hello must read"),
+        Answer::Hello(Schemas::THIS_BUILD)
+    );
+}
+
+/// The hello of a client of another build reads as that build's schemas, which the service then
+/// compares with its own.
+#[test]
+fn a_hello_of_another_build_reads_as_its_schemas() {
+    let mut payload = 7u64.to_le_bytes().to_vec();
+    payload.extend_from_slice(&9u64.to_le_bytes());
+    let schemas = Schemas {
+        to_server: 7,
+        to_client: 9,
+    };
+    assert_ne!(schemas, Schemas::THIS_BUILD);
+    assert_eq!(
+        blocking_read_opening(&mut frame(FrameKind::Hello, &payload).as_slice())
+            .expect("a hello must read"),
+        Some(Opening::Hello(schemas))
+    );
+}
+
+#[test]
+fn a_stop_or_stop_result_of_the_wrong_size_is_an_error() {
+    for payload in [&[][..], &[1, 1]] {
+        assert!(blocking_read_opening(&mut frame(FrameKind::Stop, payload).as_slice()).is_err());
+    }
+    assert!(
+        blocking_read_stop_result(&mut frame(FrameKind::StopResult, &[0; 3]).as_slice()).is_err()
+    );
+}
+
+#[test]
+fn a_hello_of_the_wrong_size_is_an_error() {
+    for payload in [&[0u8; 8][..], &[0; 17], &[]] {
+        let hello = frame(FrameKind::Hello, payload);
+        assert!(blocking_read_opening(&mut hello.as_slice()).is_err());
+        assert!(blocking_read_answer(&mut hello.as_slice()).is_err());
+    }
+}
+
+#[test]
+fn a_stop_carries_its_force() {
+    for force in [false, true] {
+        let stop = written(|bytes| write_stop(bytes, force));
+        assert_eq!(
+            blocking_read_opening(&mut stop.as_slice()).expect("a stop must read"),
+            Some(Opening::Stop { force })
+        );
+    }
+}
+
+/// A client of a build from before protocol version 3 writes version 2, whose byte is 1.
+#[test]
+fn an_opening_of_another_protocol_reads_as_that_protocol() {
+    let mut opening = frame(FrameKind::Message, b"payload");
+    opening[0] = 1;
+    assert_eq!(
+        blocking_read_opening(&mut opening.as_slice()).expect("the protocol byte must read"),
+        Some(Opening::OtherProtocol(1))
+    );
+}
+
+#[test]
+fn a_connection_closed_before_its_opening_reads_as_none() {
+    assert_eq!(
+        blocking_read_opening(&mut [].as_slice()).expect("a closed connection must read"),
+        None
+    );
+}
+
+/// A call opens with a hello, so a message in its place is an error rather than decoded.
+#[test]
+fn a_message_without_a_hello_is_an_error() {
+    let message = written(|bytes| write_payload(bytes, b"payload"));
+    assert!(blocking_read_opening(&mut message.as_slice()).is_err());
+}
+
+#[test]
+fn a_refusal_carries_its_reason() {
+    let refusal = written(|bytes| write_refusal(bytes, "another build"));
+    assert_eq!(
+        blocking_read_answer(&mut refusal.as_slice()).expect("a refusal must read"),
+        Answer::Refusal("another build".to_string())
+    );
+}
+
+/// A service of an older protocol closes the connection on a hello it can't read.
+#[test]
+fn a_service_that_closes_without_answering_refuses_the_call() {
+    assert!(matches!(
+        blocking_read_answer(&mut [].as_slice()).expect("a closed connection must read"),
+        Answer::Closed
+    ));
+}
+
+/// A connection that the peer reset, as the OS may report a peer that closed it with this side's
+/// data unread.
+struct Reset;
+
+impl std::io::Read for Reset {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+/// A service of an older protocol closes the connection on a hello it can't read, with the call
+/// that follows the hello unread, which the OS may report as a reset.
+#[test]
+fn a_service_that_resets_the_connection_refuses_the_call() {
+    assert!(matches!(
+        blocking_read_answer(&mut Reset).expect("a reset connection must read as closed"),
+        Answer::Closed
+    ));
+    assert_eq!(
+        blocking_read_stop_result(&mut Reset).expect("a reset connection must read as closed"),
+        None
+    );
+}
+
+/// A service of another protocol answers in its own, as this one answers a client of another, so
+/// that a client of any protocol can tell it was refused.
+#[test]
+fn an_answer_of_another_protocol_reads_as_one() {
+    for protocol in [1, 4] {
+        let mut hello = written(write_hello);
+        hello[0] = protocol;
+        assert_eq!(
+            blocking_read_answer(&mut hello.as_slice()).expect("an answer of any protocol reads"),
+            Answer::OtherProtocol(protocol)
+        );
+    }
+}
+
+#[test]
+fn a_stop_result_carries_its_status_and_message() {
+    for (status, message) in [(0, ""), (51, "Mounts are busy: /mnt/a")] {
+        let result = written(|bytes| write_stop_result(bytes, status, message));
+        assert_eq!(
+            blocking_read_stop_result(&mut result.as_slice()).expect("a stop result must read"),
+            Some((status, message.to_string()))
+        );
+    }
+}
+
+#[test]
+fn a_service_that_closes_without_answering_a_stop_reads_as_none() {
+    assert_eq!(
+        blocking_read_stop_result(&mut [].as_slice()).expect("a closed connection must read"),
+        None
+    );
+}
+
+/// Text longer than a control frame holds is cut at a character boundary, so that the frame is
+/// read rather than refused.
+#[test]
+fn a_long_text_is_cut_to_fit_a_control_frame() {
+    // Offset by one byte, so that the limit falls inside a character.
+    let text = format!("a{}", "é".repeat(CONTROL_FRAME_LIMIT as usize));
+    let refusal = written(|bytes| write_refusal(bytes, &text));
+    let Answer::Refusal(read) =
+        blocking_read_answer(&mut refusal.as_slice()).expect("a long refusal must read")
+    else {
+        panic!("a refusal must read as one");
+    };
+    assert!(!read.is_empty() && text.starts_with(&read));
+
+    let result = written(|bytes| write_stop_result(bytes, 51, &text));
+    let (status, read) = blocking_read_stop_result(&mut result.as_slice())
+        .expect("a long stop result must read")
+        .expect("a stop result must be present");
+    assert_eq!(status, 51);
+    assert!(!read.is_empty() && text.starts_with(&read));
+}
+
+/// A control frame larger than the limit is an error, though it carries all the bytes its header
+/// claims, so that a peer can't make the reader allocate what a header claims. A frame of exactly
+/// the limit reads.
+#[test]
+fn a_control_frame_larger_than_the_limit_is_an_error() {
+    let limit = CONTROL_FRAME_LIMIT as usize;
+    let at_limit = vec![b'a'; limit];
+    let past_limit = vec![b'a'; limit + 1];
+
+    assert!(matches!(
+        blocking_read_answer(&mut frame(FrameKind::Refusal, &at_limit).as_slice()),
+        Ok(Answer::Refusal(_))
+    ));
+    assert!(blocking_read_answer(&mut frame(FrameKind::Refusal, &past_limit).as_slice()).is_err());
+
+    assert!(matches!(
+        blocking_read_stop_result(&mut frame(FrameKind::StopResult, &at_limit).as_slice()),
+        Ok(Some(_))
+    ));
+    assert!(
+        blocking_read_stop_result(&mut frame(FrameKind::StopResult, &past_limit).as_slice())
+            .is_err()
+    );
+}
+
+/// A reader of control frames refuses a message from its header, leaving its payload unread, so
+/// that a peer can't make it allocate a payload it would refuse.
+#[test]
+fn a_reader_of_control_frames_refuses_a_message_before_its_payload() {
+    let payload = vec![b'a'; CONTROL_FRAME_LIMIT as usize + 1];
+    let message = frame(FrameKind::Message, &payload);
+
+    let mut opening = message.as_slice();
+    assert!(blocking_read_opening(&mut opening).is_err());
+    assert_eq!(opening.len(), payload.len(), "an opening read the payload");
+
+    let mut answer = message.as_slice();
+    assert!(blocking_read_answer(&mut answer).is_err());
+    assert_eq!(answer.len(), payload.len(), "an answer read the payload");
+
+    let mut stop_result = message.as_slice();
+    assert!(blocking_read_stop_result(&mut stop_result).is_err());
+    assert_eq!(
+        stop_result.len(),
+        payload.len(),
+        "a stop result read the payload"
+    );
+}
+
+/// The client completes a call with `ServiceUnavailable` wherever the service didn't accept its
+/// hello: a refusal, schemas of another build in either direction, or no answer at all.
+#[test]
+fn a_client_fails_a_call_the_service_did_not_accept() {
+    let ours = Schemas::THIS_BUILD;
+    assert!(blocking_check_answer(&mut written(write_hello).as_slice(), Ok(())).is_ok());
+
+    let hello_of = |to_server: u64, to_client: u64| {
+        let mut payload = to_server.to_le_bytes().to_vec();
+        payload.extend_from_slice(&to_client.to_le_bytes());
+        frame(FrameKind::Hello, &payload)
+    };
+    for answer in [
+        written(|bytes| write_refusal(bytes, "another build")),
+        hello_of(ours.to_server ^ 1, ours.to_client),
+        hello_of(ours.to_server, ours.to_client ^ 1),
+        {
+            let mut later = written(write_hello);
+            later[0] = 4;
+            later
+        },
+        Vec::new(),
+    ] {
+        let error = blocking_check_answer(&mut answer.as_slice(), Ok(()))
+            .expect_err("a call the service didn't accept must fail");
+        assert!(error.is_service_unavailable(), "{error}");
+    }
+    let error =
+        blocking_check_answer(&mut Reset, Ok(())).expect_err("a reset connection must fail");
+    assert!(error.is_service_unavailable(), "{error}");
+}
+
+/// A call whose write failed against a service that closed the connection without answering, as
+/// one that exited does, fails with `ServiceUnavailable` and gives the write's failure.
+#[test]
+fn a_client_gives_the_write_that_failed_against_a_closed_connection() {
+    let write_error = || MessageError::internal("the write of the call");
+    let written_text = write_error().to_string();
+    let error = blocking_check_answer(&mut [].as_slice(), Err(write_error()))
+        .expect_err("a call the service didn't answer must fail");
+    assert!(error.is_service_unavailable(), "{error}");
+    assert!(
+        error.to_string().contains(&written_text),
+        "{error} must give {written_text}"
+    );
+
+    // A refusal gives its own reason, which explains a write it cut short.
+    let refusal = written(|bytes| write_refusal(bytes, "another build"));
+    let error = blocking_check_answer(&mut refusal.as_slice(), Err(write_error()))
+        .expect_err("a refused call must fail");
+    assert!(error.is_service_unavailable(), "{error}");
+    assert!(!error.to_string().contains(&written_text), "{error}");
+
+    // A service that accepted the call leaves the write's failure as it is.
+    let error = blocking_check_answer(&mut written(write_hello).as_slice(), Err(write_error()))
+        .expect_err("a call whose write failed must fail");
+    assert!(!error.is_service_unavailable(), "{error}");
+}
+
+/// A stop writes the request a service reads as one, and completes with the service's answer,
+/// or with `ServiceUnavailable` where the service closes the connection without one.
+#[test]
+fn a_client_stop_reads_the_service_answer() {
+    for force in [false, true] {
+        let mut request = Vec::new();
+        let answer = written(|bytes| write_stop_result(bytes, 51, "busy"));
+        assert_eq!(
+            blocking_request_stop(&mut request, &mut answer.as_slice(), force)
+                .expect("an answered stop must succeed"),
+            (51, "busy".to_string())
+        );
+        assert_eq!(
+            blocking_read_opening(&mut request.as_slice()).expect("the request must read"),
+            Some(Opening::Stop { force })
+        );
+    }
+
+    let error = blocking_request_stop(&mut Vec::new(), &mut [].as_slice(), false)
+        .expect_err("an unanswered stop must fail");
+    assert!(error.is_service_unavailable(), "{error}");
+}
+
+#[test]
+fn a_frame_other_than_a_message_is_not_read_as_one() {
+    let hello = written(write_hello);
+    assert!(blocking_read_message::<MessageToClient, _>(&mut hello.as_slice()).is_err());
+}
+
+#[test]
+fn a_message_of_another_protocol_is_an_error() {
+    let mut message =
+        written(|bytes| write_message(bytes, &MessageToClient::<LoreEvent>::ApiResult(0)));
+    message[0] = 1;
+    assert!(blocking_read_message::<MessageToClient, _>(&mut message.as_slice()).is_err());
 }
 
 /// A message from a client carries its globals, its command and its environment.
@@ -102,7 +461,7 @@ async fn message_to_server_to_and_from_bytes() {
         environment: environment.clone(),
     };
 
-    let (read, _payload) = read_back(&message);
+    let (read, _payload) = read_back::<MessageToServer>(&message);
 
     assert_eq!(read.globals.repository_path, path);
     assert_eq!(read.environment, environment);
@@ -169,7 +528,13 @@ fn text_that_is_not_utf8_crosses_unchanged() {
         environment: CallEnvironment::default(),
     };
 
-    assert_eq!(read_back(&message).0.globals.repository_path, path);
+    assert_eq!(
+        read_back::<MessageToServer>(&message)
+            .0
+            .globals
+            .repository_path,
+        path
+    );
 }
 
 /// The service refuses text that is not UTF-8 with the error the caller's own entry point gives,
@@ -185,7 +550,7 @@ async fn the_service_refuses_text_that_is_not_utf8() {
         environment: CallEnvironment::default(),
     };
 
-    let status = Box::pin(read_back(&message).0.invoke(None)).await;
+    let status = Box::pin(read_back::<MessageToServer>(&message).0.invoke(None)).await;
 
     assert_eq!(
         status,
@@ -227,7 +592,7 @@ fn a_put_carries_its_bytes_to_the_service() {
         environment: CallEnvironment::default(),
     };
 
-    let (read, payload) = read_back(&message);
+    let (read, payload) = read_back::<MessageToServer>(&message);
 
     let LoreCommand::StoragePut(args) = read.command else {
         panic!("Unexpected command");
@@ -262,16 +627,7 @@ fn a_borrowed_data_event_reaches_a_client_as_itself() {
         },
     });
 
-    let mut written = Vec::new();
-    write_payload(
-        &mut written,
-        &encode_message(&MessageToClient::Event(&event)),
-    )
-    .unwrap();
-    let (read, _payload): (MessageToClient, Bytes) = blocking_read_message(&mut written.as_slice())
-        .expect("an event must read back")
-        .expect("a whole message must be present");
-
+    let (read, _payload) = read_back::<MessageToClient>(&MessageToClient::Event(&event));
     match read {
         MessageToClient::Event(LoreEvent::StorageGetData(data)) => {
             assert_eq!((data.id, data.offset), (3, 64));
@@ -279,6 +635,42 @@ fn a_borrowed_data_event_reaches_a_client_as_itself() {
             assert_eq!(unsafe { data.bytes.as_slice() }, contents);
         }
         _ => panic!("expected a data event"),
+    }
+}
+
+/// The event of the variant at `position`, decoded from the position followed by the fewest zero
+/// bytes its payload decodes from, which hold empty text and arrays, zero numbers and the first
+/// variant of each enum.
+fn zero_event(position: u32) -> LoreEvent {
+    let mut encoded = Vec::new();
+    encode_position(position, &mut encoded);
+    for _ in 0..4096 {
+        if let Ok(event) = bitcode::decode(&encoded) {
+            return event;
+        }
+        encoded.push(0);
+    }
+    panic!("the payload of the variant at {position} must decode from zero bytes");
+}
+
+/// Every event reaches a client as itself, each variant at a position of its own.
+#[test]
+fn every_event_reaches_a_client_as_itself() {
+    let mut kinds = std::collections::BTreeSet::new();
+    for position in 0..LoreEvent::VARIANTS {
+        let event = zero_event(position);
+        assert!(
+            kinds.insert(event.discriminant()),
+            "the variant at {position} must be the only one there"
+        );
+        let (read, _payload) = read_back::<MessageToClient>(&MessageToClient::Event(&event));
+        match read {
+            MessageToClient::Event(read) => assert!(
+                read == event,
+                "the variant at {position} must read back as itself"
+            ),
+            _ => panic!("expected the event at {position}"),
+        }
     }
 }
 
@@ -324,6 +716,23 @@ async fn repository_delete_survives_the_wire() {
     match relayed(LoreCommand::RepositoryDelete(args.clone())) {
         LoreCommand::RepositoryDelete(read_back) => {
             assert_eq!(read_back, args, "must carry the URL unchanged");
+        }
+        other => panic!("Unexpected command: {other:?}"),
+    }
+}
+
+/// A rename names its repository and its new name by text alone, so the service renames the
+/// repository the caller named to the name it gave only if both cross the wire unchanged.
+#[tokio::test]
+async fn repository_rename_survives_the_wire() {
+    let args = LoreRepositoryRenameArgs {
+        repository_url: LoreString::from_str("lore://127.0.0.1:41337/org/project"),
+        name: LoreString::from_str("org/renamed"),
+    };
+
+    match relayed(LoreCommand::RepositoryRename(args.clone())) {
+        LoreCommand::RepositoryRename(read_back) => {
+            assert_eq!(read_back, args, "must carry the URL and the name unchanged");
         }
         other => panic!("Unexpected command: {other:?}"),
     }
@@ -542,7 +951,7 @@ async fn a_metadata_event_carries_a_binary_value_to_a_client() {
         value: value.clone(),
     });
 
-    match read_back(&MessageToClient::Event(event)).0 {
+    match read_back::<MessageToClient>(&MessageToClient::Event(event)).0 {
         MessageToClient::Event(LoreEvent::Metadata(data)) => {
             assert_eq!(data.key.as_str(), "thumbnail");
             assert_eq!(
@@ -825,6 +1234,7 @@ fn revision_graph_branch_create_survives_the_wire() {
             branch: Context::from([0x42u8; 16]),
             revision_number: 25,
         },
+        scope: Context::from([0x13u8; 16]),
     };
     let by_hash = LoreRevisionGraphBranchCreateArgs {
         category: LoreString::default(),

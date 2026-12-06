@@ -179,6 +179,7 @@ pub(crate) async fn create(
         creator,
         CREATED,
         stack,
+        None,
         latest,
         status,
         Context::default(),
@@ -510,6 +511,9 @@ pub(crate) fn counting_reads(
 }
 
 /// How [`NamingRevision`] answers a branch query.
+// FORK-LOCAL (Tideshift): the fork's branch record fields make Answer the large variant. A test
+// double, built a handful of times, so the size is not worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum QueryAnswer {
     /// The record of a live branch with this id, named `feature`, without a latest revision.
@@ -634,6 +638,7 @@ impl Revision for NamingRevision {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        _: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         Err(not_served())
     }
@@ -751,13 +756,36 @@ pub(crate) async fn store_with_remote_as(
     service: Arc<dyn Revision>,
     identity: &str,
 ) -> StoreInternal {
-    let connection = Connection::detached_revision_as(
-        identity.to_owned(),
-        Vec::new(),
-        Ok(()),
-        repository,
-        service,
-    );
+    store_over_connection(repository, connection_as(repository, service, identity)).await
+}
+
+/// [`store_with_remote_as`] whose remote's repository service is `scopes`.
+pub(crate) async fn store_with_scopes_as(
+    repository: Partition,
+    service: Arc<dyn Revision>,
+    scopes: Arc<dyn lore_transport::Repository>,
+    identity: &str,
+) -> StoreInternal {
+    let connection = connection_as(repository, service, identity).with_repository(scopes);
+    store_over_connection(repository, connection).await
+}
+
+/// A connection with no storage that authenticated as `identity`, whose revision service for
+/// `repository` is `service`.
+fn connection_as(
+    repository: Partition,
+    service: Arc<dyn Revision>,
+    identity: &str,
+) -> Arc<Connection> {
+    Connection::detached_revision_as(identity.to_owned(), Vec::new(), Ok(()), repository, service)
+}
+
+/// A new in-memory store whose remote reaches `repository` over `connection`, and that holds no
+/// identity of its own.
+async fn store_over_connection(
+    repository: Partition,
+    connection: Arc<Connection>,
+) -> StoreInternal {
     let endpoint = RemoteEndpoint::over(RemoteConnections::with_connection(repository, connection));
     let store = in_memory_store(Some(Arc::new(endpoint)), BoundFlags::default()).await;
     StoreInternal::new(

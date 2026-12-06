@@ -745,10 +745,14 @@ impl MutableStore for NullMutable {
     ) -> Result<Hash, StoreError> {
         unreachable!("never called")
     }
+    fn stored_typed_key(&self, key: Hash, _key_type: KeyType) -> Hash {
+        key
+    }
     async fn list(
         self: Arc<Self>,
         _partition: Partition,
         _key_type: KeyType,
+        _consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         unreachable!("never called")
     }

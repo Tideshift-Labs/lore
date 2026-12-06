@@ -450,3 +450,25 @@ fn an_accounting_failure_is_raised_when_the_release_itself_succeeded() {
         );
     }));
 }
+
+/// FORK-LOCAL (Tideshift, 2026-12 sync): upstream v0.15.0's `Cancelled` is non-decisive on the
+/// release verb too. See the matching module in `acquire.rs`.
+mod cancelled_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_is_not_decisive() {
+        let error = ReleaseError::from(lore_base::error::Cancelled);
+
+        assert!(
+            !error.is_decisive(),
+            "a cancelled release must never be reported decisive: {error:?}"
+        );
+    }
+
+    /// Control: an ordinary refusal stays decisive.
+    #[test]
+    fn an_ordinary_refusal_stays_decisive() {
+        assert!(ReleaseError::internal("denied").is_decisive());
+    }
+}

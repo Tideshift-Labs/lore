@@ -199,6 +199,7 @@ async fn push_revision(
         &mut lore_server::grpc::handlers::branch_push::PushReport::new(
             lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
             Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         ),
     )
     .await

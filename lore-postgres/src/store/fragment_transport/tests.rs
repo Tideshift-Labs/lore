@@ -11,8 +11,6 @@ use std::time::UNIX_EPOCH;
 use aws_sdk_s3::config::Credentials;
 use aws_smithy_types::retry::RetryConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
-use lore_aws::clients::AwsClientBuilder;
-use lore_aws::clients::HttpClientSettings;
 use lore_fragment_provider::BudgetPin;
 use lore_fragment_provider::CellProviderBoundary;
 use lore_fragment_provider::FragmentAttemptLedger;
@@ -37,6 +35,8 @@ use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
+use crate::s3_sdk::clients::AwsClientBuilder;
+use crate::s3_sdk::clients::HttpClientSettings;
 
 const BOUNDARY: &str = "retry-conformance-boundary";
 const BUCKET: &str = "retry-conformance-fragments";

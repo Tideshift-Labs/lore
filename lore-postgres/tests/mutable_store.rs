@@ -12,6 +12,7 @@ use lore_postgres::store::mutable_store::PostgresMutableStore;
 use lore_storage::Hash;
 use lore_storage::MutableStore;
 use lore_storage::Partition;
+use lore_storage::ReadConsistency;
 
 fn pg_url() -> Option<String> {
     std::env::var("LORE_TEST_PG_URL").ok()
@@ -148,7 +149,12 @@ async fn mutable_cas_lifecycle() {
         .store(part, key2, v5, kt)
         .await
         .expect("store key2");
-    let mut rx = store.clone().list(part, kt).await.expect("list").channel();
+    let mut rx = store
+        .clone()
+        .list(part, kt, ReadConsistency::Strong)
+        .await
+        .expect("list")
+        .channel();
     let mut items = Vec::new();
     while let Some(kv) = rx.recv().await {
         items.push(kv);
@@ -238,7 +244,12 @@ async fn zero_rows_from_an_older_build_read_as_absent() {
     );
 
     // list: the partition listing and the null-partition listing leave it out.
-    let mut rx = store.clone().list(part, kt).await.expect("list").channel();
+    let mut rx = store
+        .clone()
+        .list(part, kt, ReadConsistency::Strong)
+        .await
+        .expect("list")
+        .channel();
     let mut listed = Vec::new();
     while let Some(kv) = rx.recv().await {
         listed.push(kv);
@@ -249,7 +260,7 @@ async fn zero_rows_from_an_older_build_read_as_absent() {
     );
     let mut rx = store
         .clone()
-        .list(Partition::default(), kt)
+        .list(Partition::default(), kt, ReadConsistency::Strong)
         .await
         .expect("list null partition")
         .channel();

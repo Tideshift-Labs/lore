@@ -151,8 +151,12 @@ mod quic_strict_admission_tests {
             "resource_claim": "resources",
         }))
         .expect("the fixture's [server.auth] settings parse");
-        lore_server::authnz::repository_authorizer::repository_authorizer(Some(&auth), None)
-            .expect("ResourceGrants is a valid selection")
+        lore_server::authnz::repository_authorizer::repository_authorizer(
+            Some(&auth),
+            None,
+            &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+        )
+        .expect("ResourceGrants is a valid selection")
     }
 
     /// A read+write token for `repository`, so every refusal below is admission, not authz.
@@ -363,7 +367,14 @@ mod quic_strict_admission_tests {
             let outcome = async {
                 GrpcServerBuilder::new()
                     .with_environment(environment)
-                    .with_feature(FeatureSettings::default())
+                    .with_feature(
+                        FeatureSettings::default(),
+                        lore_server::grpc::revision::v1::branch_list::BranchListReads::new(
+                            lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                            &lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider,
+                        )
+                        .expect("the default window is below the maximum"),
+                    )
                     .with_immutable_store(immutable.clone(), immutable, None)
                     .with_mutable_store(mutable)
                     .with_lock_store(None)
@@ -389,6 +400,7 @@ mod quic_strict_admission_tests {
                         true,
                         authorizer(),
                         repository_catalog,
+                        lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                     )?
                     .serve_with_listener(listener, signal)
                     .await

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use lore::interface::LoreEventCallback;
+use lore_base::error::LoreErrorCode;
 use lore_base::error::NotAuthorized;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
@@ -17,7 +18,6 @@ use lore_revision::attempt_store::repository_attempt_store;
 use lore_revision::event::LoreCompleteEventData;
 use lore_revision::instance::load_current_anchor_boxed;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreString;
@@ -889,7 +889,7 @@ fn a_lost_answer_on_the_unlock_is_not_escalated_to_a_force_release() {
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a lost answer on the unlock must surface as the named OutcomeUnknown code, not merely a \
          nonzero status -- a nonzero-only assertion would pass on the buggy code path too"
     );
@@ -1004,7 +1004,7 @@ fn a_lost_answer_on_the_unlock_leaves_the_held_locks_ownership_row_standing() {
 
     assert_eq!(
         release_status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a lost answer on the unlock must surface as OutcomeUnknown to the caller"
     );
 
@@ -1115,7 +1115,7 @@ fn an_unlock_answered_with_cancelled_is_not_escalated_to_a_force_release() {
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "an unlock answered Cancelled must surface as the named OutcomeUnknown code, not merely a \
          nonzero status -- a nonzero-only assertion would pass on the pre-fix code path too, which \
          read a mid-flight reset as a decisive Internal refusal"
@@ -1224,7 +1224,7 @@ fn an_unlock_answered_with_cancelled_leaves_the_held_locks_ownership_row_standin
 
     assert_eq!(
         release_status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "an unlock answered Cancelled must surface as OutcomeUnknown to the caller"
     );
 
@@ -1422,7 +1422,7 @@ fn release_clears_ownership_for_exactly_what_the_server_confirmed_and_resolve_cl
 ///
 /// `LiveRepository::create` commits exactly one file, and `LOCK_BATCH_SIZE` is 100, so this
 /// acquire is one batch, one dispatch. **What this test proves, and what it does not:** the exact
-/// status code (`LoreError::OutcomeUnknown as i32`, asserted with `assert_eq!`, never a
+/// status code (`LoreErrorCode::OutcomeUnknown as i32`, asserted with `assert_eq!`, never a
 /// `assert_ne!(status, 0)` that would also pass on the pre-fix `Internal` code path) plus the
 /// surviving unresolved journal record together prove the answer was classified as ambiguous
 /// rather than as a decisive failure. The empty `Unlock`/`ForceUnlock` assertions below are a
@@ -1459,7 +1459,7 @@ fn a_lost_answer_on_the_acquire_is_not_rolled_back_and_surfaces_outcome_unknown(
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a lost answer on the acquire must surface as the named OutcomeUnknown code, not merely a \
          nonzero status -- a nonzero-only assertion would pass on the pre-fix code path too, \
          which fabricated a generic Internal failure"
@@ -1559,7 +1559,7 @@ fn an_acquire_answered_with_cancelled_is_not_rolled_back_and_surfaces_outcome_un
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "an acquire answered Cancelled must surface as the named OutcomeUnknown code, not merely \
          a nonzero status -- a nonzero-only assertion would pass on the pre-fix code path too, \
          which read a mid-flight reset as a decisive Internal failure"
@@ -1654,7 +1654,7 @@ fn a_decisive_refusal_on_the_acquire_stays_decisive_and_sends_no_rollback() {
 
     assert_ne!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a decisive permission-denied refusal must not surface as OutcomeUnknown"
     );
     assert_ne!(
@@ -1759,7 +1759,7 @@ fn a_refusal_proven_not_prepared_is_decisive_and_resolves_not_applied() {
 
     assert_ne!(
         run.status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a refusal the server proved was raised before any receipt was prepared must not surface \
          as OutcomeUnknown"
     );
@@ -1817,7 +1817,7 @@ fn an_unavailable_without_the_proof_stays_outcome_unknown() {
 
     assert_eq!(
         run.status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "an unmarked UNAVAILABLE must stay OutcomeUnknown"
     );
     assert!(run.spy.resolve_entries().is_empty());
@@ -1833,7 +1833,7 @@ fn a_proof_naming_another_attempt_stays_outcome_unknown() {
 
     assert_eq!(
         run.status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a not-prepared proof for some other attempt must not settle this one"
     );
     assert!(run.spy.resolve_entries().is_empty());
@@ -1889,7 +1889,7 @@ fn a_multi_batch_acquire_with_one_lost_answer_is_not_rolled_back() {
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a partial set carrying a lost answer must surface as the named OutcomeUnknown code, not \
          merely a nonzero status -- a nonzero-only assertion would pass on the pre-fix rollback \
          path too"
@@ -1957,7 +1957,7 @@ fn a_multi_batch_acquire_with_one_lost_answer_is_not_rolled_back() {
 ///
 /// This is the live proof of the unit-level claim in `acquire::tests::set_verdict`'s
 /// `an_unknown_batch_outranks_a_refusal_in_the_same_set`: pre-fix, this returned
-/// `LoreError::Internal as i32` (the refusal, or a fabricated internal failure), because the join
+/// `LoreErrorCode::Internal as i32` (the refusal, or a fabricated internal failure), because the join
 /// loop discarded each batch's classified error. A caller acting on a decisive-looking refusal
 /// here would conclude the whole acquire was cleanly refused and might retry it, when in fact one
 /// of the two locks it asked for may already be held.
@@ -1990,7 +1990,7 @@ fn a_multi_batch_acquire_mixing_a_refusal_and_a_lost_answer_surfaces_the_lost_an
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "the lost answer must outrank the decisive refusal in the same set -- pre-fix this \
          returned the Internal code instead"
     );
@@ -2083,7 +2083,7 @@ fn a_multi_batch_acquire_with_a_decisive_refusal_still_rolls_back() {
 
     assert_ne!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a set whose every failure is decisive must not surface as OutcomeUnknown"
     );
     assert_ne!(status, 0, "the refused batch must fail the acquire overall");
@@ -2139,7 +2139,7 @@ fn a_lost_answer_on_the_rollback_release_surfaces_outcome_unknown() {
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a rollback release whose own answer is lost must surface as OutcomeUnknown, not a \
          decisive acquire failure -- some of the requested locks may still be held and the \
          caller has to reconcile rather than assume the acquire cleanly failed"
@@ -2204,7 +2204,7 @@ fn a_panicking_batch_task_surfaces_outcome_unknown_naming_its_own_recorded_attem
 
     assert_eq!(
         status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "a batch task that panicked after its own dispatch was granted must surface as \
          OutcomeUnknown, not the pre-fix flat Internal fallback with no attempt id to name"
     );
@@ -2216,7 +2216,7 @@ fn a_panicking_batch_task_surfaces_outcome_unknown_naming_its_own_recorded_attem
         .expect("a Complete event must have been emitted");
     assert_eq!(
         complete.status,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "the Complete event's own status must agree with the returned status"
     );
     assert_eq!(
@@ -2250,7 +2250,7 @@ fn a_panicking_batch_task_surfaces_outcome_unknown_naming_its_own_recorded_attem
 /// `acquire`'s rollback arm re-raised a flat `AcquireError::internal("Failed to acquire the
 /// lock")`, which translates to `Internal`'s code (-1, CLI exit 255) regardless of what the
 /// server actually said. Every existing acquire test in this file asserts `assert_ne!` against 0
-/// and 248 (`LoreError::OutcomeUnknown as i32`) for exactly this reason: that assertion shape
+/// and 248 (`LoreErrorCode::OutcomeUnknown as i32`) for exactly this reason: that assertion shape
 /// stays green whether the carry-back exists or not, because both `Internal` and `NotAuthorized`
 /// satisfy it. Asserting the exact code is what a revert of the carry-back turns red.
 ///
@@ -2289,11 +2289,11 @@ fn a_decisive_refusal_in_a_partial_acquire_surfaces_the_refusals_own_ffi_code() 
         NotAuthorized::FFI_CODE,
         "a PermissionDenied refusal in a partial acquire must surface NotAuthorized's own ffi \
          code, not the pre-9106c1c Internal fallback -- got {status}, Internal is {}",
-        LoreError::Internal as i32
+        LoreErrorCode::Internal as i32
     );
     assert_ne!(
         status,
-        LoreError::Internal as i32,
+        LoreErrorCode::Internal as i32,
         "the discriminating fact: the pre-fix fallback and the fixed code must differ"
     );
 

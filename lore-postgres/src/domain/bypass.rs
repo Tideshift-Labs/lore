@@ -101,7 +101,13 @@ pub fn is_domain_owned(key_type: KeyType) -> bool {
         | KeyType::Instance => true,
         // The content-address resolution map, and the acceleration keys. Neither
         // participates in repository or branch lifecycle or indexing.
-        KeyType::Resolve | KeyType::Untyped => false,
+        //
+        // Upstream v0.15.0 scopes (2026-12 sync) are not domain-owned either: the coordinator
+        // has no scope tables, so fencing them would also pull them into the backfill and
+        // residue classification (`backfill_source::domain_key_types`) and refuse them at every
+        // cell's generic handlers. An armed cell refuses the scope write RPCs instead
+        // (`grpc::repository::v1::service`). Bringing scopes under CR-029 is a follow-up.
+        KeyType::Resolve | KeyType::Untyped | KeyType::ScopeMetadata | KeyType::ScopeId => false,
     }
 }
 

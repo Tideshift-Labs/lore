@@ -16,6 +16,7 @@ use tracing::info;
 use tracing::warn;
 
 use super::auth::AuthChannel;
+use super::auth::auth_service_channel;
 use super::auth::is_auth_dial_failure;
 use super::auth::is_auth_unavailable;
 use super::auth::with_auth_budget;
@@ -25,6 +26,7 @@ use super::resource_grants_authorizer::ResourceGrantsAuthorizer;
 use crate::auth::jwt::AuthorizationToken;
 use crate::auth::jwt::ResourceMatcher;
 use crate::grpc::rpc_code_to_str;
+use crate::settings::AuthServiceClientSettings;
 use crate::settings::AuthSettings;
 
 /// An action a caller may be asked to hold on a partition. Grants name
@@ -795,6 +797,7 @@ pub fn refuse_global_grants(selection: AuthorizerSelection) -> anyhow::Result<()
 pub fn repository_authorizer(
     auth: Option<&AuthSettings>,
     auth_url: Option<String>,
+    client: &AuthServiceClientSettings,
 ) -> anyhow::Result<Arc<dyn RepositoryAuthorizer>> {
     let selection = select_repository_authorizer(auth, auth_url.as_deref())?;
     // FORK-LOCAL (Tideshift): the startup constructor refuses GlobalGrants
@@ -804,9 +807,15 @@ pub fn repository_authorizer(
     info!("Repository authorizer: {selection}");
     Ok(match selection {
         AuthorizerSelection::AllowAll => Arc::new(AllowAllRepositoryAuthorizer),
-        AuthorizerSelection::AuthClient => Arc::new(AuthClientAuthorizer::new(
-            auth_url.expect("AuthClient is only selected when auth_url is set"),
-        )),
+        AuthorizerSelection::AuthClient => {
+            let auth_url = auth_url.expect("AuthClient is only selected when auth_url is set");
+            // Upstream b2ec22c0: a URL that doesn't parse stops the server at
+            // startup. FORK-LOCAL (Tideshift): the check builds upstream's
+            // channel and drops it; permission checks keep the fork's
+            // `AuthChannel`, with its request deadline and outage hold.
+            auth_service_channel(&auth_url, "lore auth service", client)?;
+            Arc::new(AuthClientAuthorizer::new(auth_url))
+        }
         AuthorizerSelection::GlobalGrants => {
             let auth = auth.expect("GlobalGrants is only selected under [server.auth]");
             Arc::new(GlobalGrantsAuthorizer::new(

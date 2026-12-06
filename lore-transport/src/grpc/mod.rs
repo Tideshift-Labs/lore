@@ -14,7 +14,10 @@ pub mod environment_client;
 mod lock_client;
 #[cfg(feature = "test-util")]
 pub mod lock_client;
+#[cfg(not(feature = "test-util"))]
 mod repository_client;
+#[cfg(feature = "test-util")]
+pub mod repository_client;
 #[cfg(not(feature = "test-util"))]
 mod revision_client;
 #[cfg(feature = "test-util")]
@@ -78,6 +81,8 @@ use crate::domain_receipt::DomainReceipt;
 use crate::domain_receipt::DomainReceiptQuery;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
 use crate::outcome::AttemptId;
 use crate::outcome::GrpcRpc;
 use crate::outcome::grpc_replay_class;
@@ -1378,18 +1383,19 @@ pub(crate) fn carries_push_lock_refused(status: &Status) -> bool {
             .is_some_and(|value| value.as_bytes() == PUSH_REFUSAL_LOCK_NOT_OWNED.as_bytes())
 }
 
-/// [`handle_error`] for a branch push, whose statuses map as
-/// [`branch_push_error`](crate::error::branch_push_error) maps them. A `RESOURCE_EXHAUSTED` takes
-/// the fork split in `handle_error`: only the server's own back-pressure is waited out; a lost
-/// answer ends the loop.
-pub(crate) async fn handle_branch_push_error(
+/// [`handle_error`] for a call whose other statuses `map` maps, such as
+/// [`branch_push_error`](crate::error::branch_push_error) for a branch push. A
+/// `RESOURCE_EXHAUSTED` takes the fork split in `handle_error`: only the server's own
+/// back-pressure is waited out; a lost answer ends the loop.
+pub(crate) async fn handle_error_as<E: From<ProtocolError>>(
     retry: &mut RetryBudget,
     status: Status,
-) -> Result<(), BranchPushError> {
+    map: impl FnOnce(Status) -> E,
+) -> Result<(), E> {
     if status.code() == tonic::Code::ResourceExhausted {
         return Ok(handle_error(retry, status).await?);
     }
-    Err(crate::error::branch_push_error(status))
+    Err(map(status))
 }
 
 #[allow(clippy::unused_async)]
@@ -1918,7 +1924,19 @@ impl Disconnects for ProtocolError {
     }
 }
 
+impl Disconnects for ScopeRequestError {
+    fn disconnected(&self) -> bool {
+        self.is_disconnected()
+    }
+}
+
 impl Disconnects for BranchPushError {
+    fn disconnected(&self) -> bool {
+        self.is_disconnected()
+    }
+}
+
+impl Disconnects for RepositoryRenameError {
     fn disconnected(&self) -> bool {
         self.is_disconnected()
     }
@@ -2445,6 +2463,7 @@ impl Revision for GRPCRevision {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         // boxed: the classified future is over 16 KB on Windows
         Box::pin(with_reconnect_classified(
@@ -2454,7 +2473,7 @@ impl Revision for GRPCRevision {
                 self.client
                     .read()
                     .await
-                    .branch_create(branch, name, category, creator, stack)
+                    .branch_create(branch, name, category, creator, stack, scope)
                     .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
@@ -2683,6 +2702,15 @@ impl GRPCRepository {
         {
             return None;
         }
+        Some(self.authorized_client(repository).await)
+    }
+
+    /// A client for the calls about `repository` that name the repository in their metadata and
+    /// carry its authorization token, as the revision service's calls do.
+    async fn authorized_client(
+        &self,
+        repository: RepositoryId,
+    ) -> repository_client::RepositoryService<AuthzInterceptor> {
         let auth = self
             .connection
             .repository_authz(
@@ -2692,11 +2720,11 @@ impl GRPCRepository {
                 &self.credentials,
             )
             .await;
-        Some(repository_client::RepositoryService::for_partition(
+        repository_client::RepositoryService::for_partition(
             self.connection.channel(),
             repository,
             auth,
-        ))
+        )
     }
 }
 
@@ -2744,6 +2772,23 @@ impl Repository for GRPCRepository {
                 match self.partition_client(id).await {
                     Some(client) => client.delete(id).await,
                     None => self.client.read().await.delete(id).await,
+                }
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError> {
+        // FORK-LOCAL (Tideshift, WP-120): classified, so a rename whose answer is lost is an
+        // unknown outcome, not resent on a new channel (upstream resends it).
+        with_reconnect_classified(
+            &self.connection,
+            GrpcRpc::RepositoryRename,
+            || async {
+                match self.partition_client(id).await {
+                    Some(client) => client.rename(id, name).await,
+                    None => self.client.read().await.rename(id, name).await,
                 }
             },
             |reconnect_id| self.reconnect(reconnect_id),
@@ -2858,6 +2903,84 @@ impl Repository for GRPCRepository {
                             .await
                     }
                 }
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_create(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect_classified(
+            &self.connection,
+            GrpcRpc::RepositoryScopeCreate,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_create(id, name)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_get(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect_classified(
+            &self.connection,
+            GrpcRpc::RepositoryScopeGet,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_get(query)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_rename(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect_classified(
+            &self.connection,
+            GrpcRpc::RepositoryScopeRename,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_rename(id, name)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_archive(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect_classified(
+            &self.connection,
+            GrpcRpc::RepositoryScopeArchive,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_archive(id)
+                    .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
         )

@@ -10,8 +10,6 @@ use crate::auth;
 use crate::branch;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
@@ -50,26 +48,11 @@ pub enum QueryError {
     OutcomeUnknown,
 }
 
-impl EventError for QueryError {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            QueryError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for an event that marks the start of a lock query result.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileQueryBeginEventData {
     /// Number of query entries that follow.
@@ -78,7 +61,7 @@ pub struct LoreLockFileQueryBeginEventData {
 
 /// Data for an event reporting a single lock matched by a query.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileQueryEventData {
     /// Identifier of the branch the lock belongs to.

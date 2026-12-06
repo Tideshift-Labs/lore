@@ -16,7 +16,6 @@ use lore::interface::FragmentFlags;
 use lore::interface::Hash;
 use lore::interface::LoreArray;
 use lore::interface::LoreBranchInfoArgs;
-use lore::interface::LoreError;
 use lore::interface::LoreEvent;
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreFragmentWriteEventData;
@@ -48,6 +47,7 @@ use lore::interface::metadata;
 use lore::remote::command::LoreCommand;
 use lore::revision;
 use lore::revision::LoreRevisionFindArgs;
+use lore_base::error::LoreErrorCode;
 use parking_lot::Mutex;
 
 use super::file::print_metadata;
@@ -1181,7 +1181,7 @@ fn handle_revision_commit_exact_selection(
     args: &RevisionCommitArgs,
     selection_file: &str,
 ) -> u8 {
-    const INVALID_ARGUMENTS: u8 = LoreError::InvalidArguments as i32 as u8;
+    const INVALID_ARGUMENTS: u8 = LoreErrorCode::InvalidArguments as i32 as u8;
     let text = match std::fs::read_to_string(selection_file) {
         Ok(text) => text,
         Err(error) => {

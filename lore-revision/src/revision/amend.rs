@@ -11,8 +11,6 @@ use crate::commit::complete_interrupted_commit;
 use crate::commit::store_branch_latest_and_make_current;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::metadata;
@@ -23,6 +21,7 @@ use crate::state::State;
 
 #[error_set]
 pub enum AmendRevisionError {
+    Cancelled,
     LinkPinsDiverge,
     IdenticalMetadata,
     AddressNotFound,
@@ -73,23 +72,6 @@ pub enum AmendRevisionError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for AmendRevisionError {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            AmendRevisionError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]

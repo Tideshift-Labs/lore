@@ -678,7 +678,11 @@ fn selection_follows_the_flowchart() {
         // Construction agrees with selection for every valid row.
         // FORK-LOCAL (Tideshift): except GlobalGrants, which the startup
         // constructor refuses.
-        let built = repository_authorizer(auth.as_ref(), auth_url.map(ToString::to_string));
+        let built = repository_authorizer(
+            auth.as_ref(),
+            auth_url.map(ToString::to_string),
+            &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+        );
         if expected == AuthorizerSelection::GlobalGrants {
             let message = built
                 .err()
@@ -752,10 +756,14 @@ fn startup_constructor_refuses_global_grants() {
         select_repository_authorizer(Some(&auth), None).unwrap(),
         AuthorizerSelection::GlobalGrants
     );
-    let message = repository_authorizer(Some(&auth), None)
-        .err()
-        .expect("GlobalGrants must be refused at startup")
-        .to_string();
+    let message = repository_authorizer(
+        Some(&auth),
+        None,
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .err()
+    .expect("GlobalGrants must be refused at startup")
+    .to_string();
     assert!(message.contains("GlobalGrantsAuthorizer"), "{message}");
     assert!(message.contains("resource_claim"), "{message}");
 }
@@ -778,9 +786,13 @@ fn implicit_actions_reach_the_tier_1_authorizer() {
         auth.permission_claim.clone(),
         auth.implicit_actions(),
     );
-    repository_authorizer(Some(&auth), None)
-        .err()
-        .expect("fork refuses GlobalGrants");
+    repository_authorizer(
+        Some(&auth),
+        None,
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .err()
+    .expect("fork refuses GlobalGrants");
 }
 
 /// Action names are checked when the config is parsed, so a misspelt or
@@ -951,7 +963,7 @@ mod failed_checks {
         let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let auth_url = format!("http://{}", unused.local_addr().unwrap());
         drop(unused);
-        let err = AuthClientAuthorizer::new(auth_url)
+        let err = AuthClientAuthorizer::new(auth_url.clone())
             .check_repository_access(Some(&token), Context::default().into(), Action::Read)
             .await
             .unwrap_err();

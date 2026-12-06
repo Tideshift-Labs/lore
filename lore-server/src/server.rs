@@ -38,6 +38,7 @@ use lore_postgres::store::write_behind::WriteBehindStage;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
 use lore_revision::store::composite::CompositeStore;
@@ -82,6 +83,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::auth::oidc::advertised_oidc;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::drain::ConnectionRegistry;
 use crate::drain::DrainState;
 use crate::drain::DrainTimeouts;
@@ -94,6 +96,8 @@ use crate::grpc::GrpcTimeouts;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
+use crate::grpc::revision::v1::branch_list::BranchListReads;
+use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -143,6 +147,7 @@ use crate::store::resolve_plugin_config_with_fallback;
 use crate::telemetry::OtelTokioRuntimeMetrics;
 use crate::telemetry::ResourceDetectorProvider;
 use crate::telemetry::TelemetryInitializer;
+use crate::telemetry::register_io_pool_metrics;
 use crate::tls::load_client_tls;
 use crate::topology::configure_topology_with_registry;
 use crate::util::setup_execution;
@@ -697,6 +702,47 @@ fn compiled_features(
     features
 }
 
+/// Narrow a configured batch limit to what the store behind it will actually take.
+///
+/// Whatever configuration asked for, a store that applies a request atomically only up to some size
+/// cannot be handed more than that. `0` is what the wire uses for "unset", so it reads as no
+/// configured limit rather than as a limit of nothing.
+fn narrow_to_store_limit(configured: &mut Option<usize>, limit: usize) {
+    let previous = configured.unwrap_or_default();
+
+    *configured = Some(if previous == 0 {
+        limit
+    } else {
+        limit.min(previous)
+    });
+}
+
+/// Narrow the batch limits `environment` advertises to what its stores take.
+///
+/// `query_limit`, when given, narrows the query limit. A lock store narrows the lock limit to
+/// [`store_lock_batch_size`] for it, including when the store names no limit of its own.
+#[lore_macro::test_pub]
+fn narrow_environment_to_stores(
+    environment: &mut EnvironmentConfig,
+    query_limit: Option<usize>,
+    lock_store: Option<&dyn LockStore>,
+) {
+    let lock_limit = lock_store.map(store_lock_batch_size);
+
+    if query_limit.is_none() && lock_limit.is_none() {
+        return;
+    }
+
+    let config = environment.config.get_or_insert_default();
+
+    if let Some(limit) = query_limit {
+        narrow_to_store_limit(&mut config.max_query_batch, limit);
+    }
+    if let Some(limit) = lock_limit {
+        narrow_to_store_limit(&mut config.max_lock_batch, limit);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch_grpc_server(
     immutable_store: Arc<dyn ImmutableStore>,
@@ -708,12 +754,14 @@ async fn launch_grpc_server(
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    repository_registry: RepositoryRegistry,
     settings: Settings,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
     user_agent_filter: Arc<UserAgentFilter>,
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
+    branch_list_reads: Arc<BranchListReads>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     drain_state: Arc<DrainState>,
     graceful_drain: bool,
@@ -788,21 +836,15 @@ async fn launch_grpc_server(
     let mut environment = settings.environment.clone().unwrap_or_default();
     let feature = settings.feature.clone().unwrap_or_default();
 
-    // Enforce store limits
-    if let Some(limit) = immutable_store.max_query_batch() {
-        let mut config = environment.config.unwrap_or_default();
-        let previous_limit = config.max_query_batch.unwrap_or_default();
-        config.max_query_batch = Some(if previous_limit == 0 || limit < previous_limit {
-            limit
-        } else {
-            previous_limit
-        });
-        environment.config = Some(config);
-    }
+    narrow_environment_to_stores(
+        &mut environment,
+        immutable_store.max_query_batch(),
+        lock_store.as_deref(),
+    );
 
     GrpcServerBuilder::new()
         .with_environment(environment)
-        .with_feature(feature)
+        .with_feature(feature, branch_list_reads)
         .with_immutable_store(immutable_store, local_store, local_tier)
         .with_mutable_store(mutable_store)
         .with_lock_store(lock_store)
@@ -833,6 +875,7 @@ async fn launch_grpc_server(
             enforce_write_permission,
             repository_authorizer,
             repository_catalog,
+            repository_registry,
         )?
         .serve(addr, async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
@@ -914,6 +957,8 @@ async fn launch_grpc_internal_server(
     stream_reset_service: Option<Arc<crate::event_relay::reset_service::StreamResetHandler>>,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+    repository_registry: RepositoryRegistry,
+    branch_list_reads: Arc<BranchListReads>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let grpc_settings = settings
@@ -949,14 +994,15 @@ async fn launch_grpc_internal_server(
             lock_store,
             notification_sender,
             hook_dispatcher,
-            settings.environment.clone().unwrap_or_default(),
             domain_context,
+            repository_registry,
             jwt_verifier,
             repository_authorizer,
             settings.feature.as_ref().map_or(
                 crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY,
                 crate::grpc::server::FeatureSettings::branch_list_concurrency,
             ),
+            branch_list_reads,
         )?
         .with_stream_reset_service(stream_reset_service)
         .with_tls_config(cert_path, key_path, cert_chain_path)?
@@ -2019,6 +2065,7 @@ async fn create_local_store(
             target_capacity_percentage: settings.target_capacity_percentage.unwrap_or(default_settings.target_capacity_percentage),
             target_size_percentage: settings.target_size_percentage.unwrap_or(default_settings.target_size_percentage),
             compaction_parallel_groups: settings.compaction_parallel_groups.unwrap_or(default_settings.compaction_parallel_groups),
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
             verify_write: false,
             atime: true,
             initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX, /* Server mode, full 256-bucket layout from the start */
@@ -2069,6 +2116,7 @@ async fn configure_local_mutable_store(
             fan_out_threshold: lore_storage::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
             authoritative: true, /* Server local store is the source of truth, not a cache */
             reuse_state_across_holds: true, /* Server mode, claimed for its life once configured: keeps what it loaded before the claim */
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
         },
         immutable_store,
     )
@@ -2715,6 +2763,9 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     report_serving_runtime();
     observe_task_lifecycles();
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::telemetry::observe_file_descriptors(&lore_telemetry::meter("lore.server"));
+
     let up_gauge = lore_telemetry::meter("urc.server")
         .u64_gauge("urc.server.up")
         .build();
@@ -2751,6 +2802,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             }
         }));
     }
+
+    register_io_pool_metrics(&lore_telemetry::meter("lore.io.pool"));
 
     if let Some(mode) = settings
         .environment
@@ -3081,6 +3134,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let repository_authorizer = crate::authnz::repository_authorizer::repository_authorizer(
         settings.server.auth.as_ref(),
         auth_url.clone(),
+        &settings.server.auth_service_client,
     )?;
     let user_url = settings
         .environment
@@ -3091,16 +3145,15 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         settings.server.auth.as_ref(),
         auth_url.as_deref(),
         user_url,
+        &settings.server.auth_service_client,
         immutable_store.clone(),
         mutable_store.clone(),
     )?;
-    info!(
-        "Repository registry: {}",
-        crate::authnz::repository_registry::RepositoryRegistry::select(
-            auth_url.as_deref(),
-            user_url
-        )
-    );
+    let repository_registry = crate::authnz::repository_registry::repository_registry(
+        auth_url.as_deref(),
+        user_url,
+        &settings.server.auth_service_client,
+    )?;
 
     let forwarded_requests: Option<Arc<dyn ForwardedRequests>> =
         if let Some(forwarded_requests_settings) =
@@ -3283,6 +3336,14 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             .expect("Failed to create hooks from configuration");
 
         let hook_dispatcher = Arc::new(HookDispatcher::from_hooks_default(enabled_hooks));
+        // One for the process, so that direct and forwarded calls share reads.
+        let branch_list_reads = BranchListReads::new(
+            settings.feature.as_ref().map_or(
+                crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                crate::grpc::server::FeatureSettings::branch_list_share_window,
+            ),
+            &RevisionServiceInstrumentProvider,
+        )?;
 
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
@@ -3291,10 +3352,12 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
+            let repository_registry = repository_registry.clone();
             let settings = settings.clone();
             let notification = notification.clone();
             let user_agent_filter = user_agent_filter.clone();
             let forwarded_requests = forwarded_requests.clone();
+            let branch_list_reads = branch_list_reads.clone();
             let shutdown_rx = _shutdown_rx.clone();
             let drain_state = drain_state.clone();
 
@@ -3315,12 +3378,14 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
+                repository_registry,
                 settings,
                 notification,
                 notification_service,
                 hook_dispatcher.clone(),
                 user_agent_filter,
                 forwarded_requests,
+                branch_list_reads,
                 shutdown_rx,
                 drain_state,
                 graceful_drain,
@@ -3352,6 +3417,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
                 let repository_authorizer = repository_authorizer.clone();
+                let repository_registry = repository_registry.clone();
+                let branch_list_reads = branch_list_reads.clone();
                 let shutdown_rx = _shutdown_rx.clone();
                 // CR-032 / WP-119 Step C. `None` on every cell whose relay is
                 // disabled, which is all of them today; the service is then not
@@ -3371,6 +3438,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     stream_reset_service,
                     jwt_verifier,
                     repository_authorizer,
+                    repository_registry,
+                    branch_list_reads,
                     shutdown_rx,
                 )
             });

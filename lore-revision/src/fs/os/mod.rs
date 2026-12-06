@@ -16,15 +16,19 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use lore_base::error::InvalidPath;
+use lore_base::error::LocalModifications;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_error_set::prelude::*;
 use lore_io::StatKind;
+use parking_lot::RwLock;
 
 use super::filesystem_provider::CaseLookup;
 use super::filesystem_provider::CloneAnswer;
@@ -72,6 +76,7 @@ impl OsFilesystem {
     pub fn begin_operation(&self) -> OsOperation {
         OsOperation {
             filesystem_root: self.filesystem_root.clone(),
+            unmoved: UnmovedPaths::default(),
         }
     }
 }
@@ -112,14 +117,228 @@ pub struct OsOperation {
     /// Where the mounted filesystem starts, which every repository in it shares: a link
     /// or layer context inherits its parent's path, so this is not a repository's root.
     filesystem_root: Arc<Path>,
+    /// The moves a dry run answered for without making them.
+    unmoved: UnmovedPaths,
+}
+
+/// The moves a dry run answered for without making them ([`OsOperation::respell_unmoved`]): each
+/// path a move would have filled, with the path that holds what it would have moved there,
+/// ordered by the first. Empty in every operation that is not a dry run's, which `any` answers
+/// without taking the lock.
+#[derive(Default)]
+struct UnmovedPaths {
+    any: AtomicBool,
+    moves: RwLock<Vec<(RelativePath, RelativePath)>>,
+}
+
+impl UnmovedPaths {
+    /// Has every path at `to` and below it answer from `held` and below it.
+    fn note(&self, to: RelativePath, held: RelativePath) {
+        let mut moves = self.moves.write();
+        if let Err(at) = moves.binary_search_by(|(noted, _)| noted.as_str().cmp(to.as_str())) {
+            moves.insert(at, (to, held));
+        }
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// The children the noted moves would have left in the directory `path` itself, each by its
+    /// name there and the path that holds it.
+    fn children_of(&self, path: &RelativePath) -> Vec<(String, RelativePath)> {
+        let moves = self.moves.read();
+        let first = moves.partition_point(|(to, _)| to.as_str() <= path.as_str());
+        moves[first..]
+            .iter()
+            .take_while(|(to, _)| to.as_str().starts_with(path.as_str()))
+            .filter(|(to, _)| {
+                to.below(path)
+                    .is_some_and(|below| !below.is_empty() && !below.contains('/'))
+            })
+            .map(|(to, held)| (to.name().to_owned(), held.clone()))
+            .collect()
+    }
+
+    /// The path that holds what a move would have left at `path`: the one noted for `path` or
+    /// for the nearest directory above it, with the names of `path` below that directory. `None`
+    /// where no move reaches `path`, which then holds its own.
+    #[cold]
+    #[inline(never)]
+    fn held_at(&self, path: &RelativePath) -> Option<RelativePath> {
+        let moves = self.moves.read();
+        let spelled = path.as_str();
+        let mut end = spelled.len();
+        loop {
+            let above = &spelled[..end];
+            if let Ok(at) = moves.binary_search_by(|(noted, _)| noted.as_str().cmp(above)) {
+                let below = spelled[end..].trim_start_matches('/');
+                return Some(RelativePath::new_from_clean_parts(
+                    moves[at].1.as_str(),
+                    below,
+                ));
+            }
+            end = above.rfind('/')?;
+        }
+    }
 }
 
 impl OsOperation {
     /// Where `path` is on disk, under the root the operation was opened on -- the top-level
-    /// repository every link and layer in it shares.
+    /// repository every link and layer in it shares. In a dry run that answered for a move to
+    /// `path` or above it without making it, where the file system holds what the move would
+    /// have left there.
     pub(crate) fn absolute(&self, path: &RelativePath) -> Result<PathBuf, FsError> {
+        if self.unmoved.any.load(Ordering::Acquire)
+            && let Some(held) = self.unmoved.held_at(path)
+        {
+            return self.placed(&held);
+        }
+        self.placed(path)
+    }
+
+    /// Where `path` is below the root the operation was opened on, as it is spelled.
+    fn placed(&self, path: &RelativePath) -> Result<PathBuf, FsError> {
         path.to_absolute_path(&self.filesystem_root)
             .forward::<FsError>("placing a path below the filesystem root")
+    }
+
+    /// The entries a listing of `path` adds for the children a dry run answered for moving there
+    /// without moving them, each measured where the file system holds it, a symbolic link not
+    /// followed. One that holds nothing a listing yields as tracked is left out, a symbolic link
+    /// and any other reparse point among them.
+    ///
+    /// A cold path, boxed by its caller: only a dry run that met a spelling the tree does not
+    /// carry takes it.
+    async fn unmoved_children(&self, path: &RelativePath) -> Result<Vec<DirectoryEntry>, FsError> {
+        let children = self.unmoved.children_of(path);
+        let mut entries = Vec::with_capacity(children.len());
+        for (name, held) in children {
+            let info = match lore_io::IoDriver::global()
+                .symlink_stat(self.placed(&held)?)
+                .await
+            {
+                Ok(stat) if !may_be_symlink(&stat) => FileInfo::from_stat(&stat),
+                _ => continue,
+            };
+            if info.is_dir() || info.is_file() {
+                entries.push(DirectoryEntry::new(name, info));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
+    /// checks, and moves nothing, for a dry run: a file the move would replace with other content
+    /// fails it as it fails the rename. Each path the move would have filled is noted with the
+    /// path that still holds its content, and every later read through the operation answers
+    /// from there ([`Self::absolute`]), so the dry run reads what the rename would have left.
+    /// A file the rename would drop for holding what `to` holds stays, `to` answering for it.
+    ///
+    /// Walks a directory held under both spellings child by child, as the rename does, failing
+    /// where either holds an entry a listing describes under a name that is not text
+    /// ([`listed_name`]). The children of `from` include those an earlier answered move left
+    /// there, read from where the file system holds them. Notes cannot lead into one another: each
+    /// names a path the file system holds, and a read follows a single note. A cold path, boxed by
+    /// its caller: only a dry run meeting a spelling the tree does not carry takes it, and it
+    /// allocates a path per child of such a directory.
+    pub(crate) async fn respell_unmoved(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let driver = lore_io::IoDriver::global();
+        let held = self.unmoved.held_at(from).unwrap_or_else(|| from.clone());
+        let mut pending = vec![(from.clone(), held, to.clone())];
+        while let Some((from, held, to)) = pending.pop() {
+            let (held_path, to_path) = (self.placed(&held)?, self.absolute(&to)?);
+            match held_duplicate(&held_path, &to_path, HeldFiles::Kept).await? {
+                HeldDuplicate::Nothing => self.unmoved.note(to, held),
+                HeldDuplicate::Alike | HeldDuplicate::OneEntry | HeldDuplicate::Files => {}
+                HeldDuplicate::Directories => {
+                    refuse_names_not_text(&to_path).await?;
+                    let mut listing = driver.read_dir(&held_path).await?;
+                    while let Some(entry) = listing.next().await {
+                        let entry = entry?;
+                        if let Some(name) = listed_name(&entry)? {
+                            pending.push((from.join(name), held.join(name), to.join(name)));
+                        }
+                    }
+                    for (name, noted) in self.unmoved.children_of(&from) {
+                        pending.push((from.join(&name), noted, to.join(&name)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does
+    /// for a stage: where the system refuses the rename and the two are directories to merge, a
+    /// name that is not text in a directory both hold fails it before anything moves
+    /// ([`refuse_names_not_text_in_merge`]). It repeats the start of [`rename_unifying`] to place
+    /// that check between the refusal and the merge; [`InstanceOperation::rename`] checks no name.
+    ///
+    /// Only the directories both hold are checked. A directory below only one of them moves whole,
+    /// and a rename onto an empty directory, which the system takes without refusing it, moves all
+    /// of `from`: a name that is not text there fails the stage once the walk lists it, after the
+    /// move. The stage then stages nothing and no file is lost, but the directory may already be
+    /// respelled on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
+    ///
+    /// A cold path, boxed by its caller: only a stage meeting a spelling the tree does not carry
+    /// takes it.
+    pub(crate) async fn respell(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        if held_duplicate_dropped(&from, &to).await? {
+            return Ok(());
+        }
+        if let Err(refused) = lore_io::IoDriver::global().rename(&from, &to).await {
+            refuse_names_not_text_in_merge(&from, &to).await?;
+            unify_refused_rename(&from, &to, refused, HeldFiles::Kept).await?;
+        }
+        Ok(())
+    }
+
+    /// Renames `from` to `to` as [`InstanceOperation::rename`] does, but a file moved onto a file
+    /// of other content replaces it, at `to` itself and among the children a merge of two
+    /// directories meets ([`HeldFiles::Replaced`]). A file against a directory is refused as the
+    /// rename refuses it.
+    pub(crate) async fn rename_replacing(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        rename_unifying(&from, &to, HeldFiles::Replaced).await?;
+        Ok(())
+    }
+
+    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
+    /// checks before it moves anything, and moves nothing ([`check_merge`]): answers the paths below
+    /// `to` of the files of other content the rename would meet, and
+    /// [`FsError::LocalModifications`] where it would meet an entry of another kind, or a file at a
+    /// path that is not text.
+    pub(crate) async fn check_respelling(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Vec<RelativePath>, FsError> {
+        let (from_path, to_path) = (self.absolute(from)?, self.absolute(to)?);
+        let mut clashes = Vec::new();
+        match check_merge(&from_path, &to_path, HeldFiles::Kept, Some(&mut clashes)).await {
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                lore_debug!("{err}");
+                return Err(LocalModifications.into());
+            }
+            checked => checked?,
+        }
+        clashes
+            .iter()
+            .map(|clash| {
+                spelled_below(to, &to_path, clash).ok_or_else(|| LocalModifications.into())
+            })
+            .collect()
     }
 
     /// Deletes a directory and its contents as [`InstanceOperation::remove_recursive`] does, but
@@ -137,6 +356,9 @@ impl OsOperation {
 /// dispatch to the io driver.
 pub struct OsDirectoryListing {
     entries: lore_io::DirStream,
+    /// The children a dry run answered for moving here without moving them
+    /// ([`UnmovedPaths::children_of`]), listed after the directory's own.
+    unmoved: Vec<DirectoryEntry>,
 }
 
 impl OsDirectoryListing {
@@ -182,7 +404,9 @@ impl OsDirectoryListing {
                 Err(err) => return Some(Err(err)),
             }
         }
-        None
+        self.unmoved
+            .pop()
+            .map(|entry| Ok(ListedEntry::Tracked(entry)))
     }
 }
 
@@ -286,13 +510,22 @@ impl InstanceOperation for OsOperation {
     }
 
     /// A path holding no directory, nothing or a file, is not found ([`listing_failure`]).
+    ///
+    /// In a dry run that answered for moves without making them, the children those moves would
+    /// have left in the directory are listed with its own, read on the cold path
+    /// [`Self::unmoved_children`] is boxed as.
     async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
         let entries = lore_io::IoDriver::global()
             .read_dir(self.absolute(path)?)
             .await
             .map_err(|error| listing_failure(error, path))?;
+        let unmoved = if self.unmoved.any.load(Ordering::Acquire) {
+            Box::pin(self.unmoved_children(path)).await?
+        } else {
+            Vec::new()
+        };
         Ok(DirectoryListing::new(StaticDispatchDirectoryListing::Os(
-            Box::new(OsDirectoryListing { entries }),
+            Box::new(OsDirectoryListing { entries, unmoved }),
         )))
     }
 
@@ -357,9 +590,17 @@ impl InstanceOperation for OsOperation {
         Ok(())
     }
 
+    /// Only a move to another spelling of the path's own name is checked for a file it would
+    /// replace ([`held_duplicate_dropped`]), boxed as the cold path it is: no other rename pays
+    /// for it.
     async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
+        let respelled =
+            from.as_str() != to.as_str() && from.as_lowercase_str() == to.as_lowercase_str();
         let (from, to) = (self.absolute(from)?, self.absolute(to)?);
-        rename_unifying(&from, &to).await?;
+        if respelled && Box::pin(held_duplicate_dropped(&from, &to)).await? {
+            return Ok(());
+        }
+        rename_unifying(&from, &to, HeldFiles::Kept).await?;
         Ok(())
     }
 
@@ -387,11 +628,19 @@ impl InstanceOperation for OsOperation {
         Ok(())
     }
 
-    async fn remove_empty_directory(&self, path: &RelativePath) -> Result<(), FsError> {
-        lore_io::IoDriver::global()
-            .remove_dir(self.absolute(path)?)
-            .await?;
-        Ok(())
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn remove_empty_directory(
+        &self,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send {
+        async move {
+            lore_io::IoDriver::global()
+                .remove_dir(self.absolute(path)?)
+                .await
+                .map_err(|error| removal_failure(error, path))?;
+            Ok(())
+        }
     }
 
     /// Takes the mode for the executable bit from the metadata the write captured, or from a
@@ -553,22 +802,30 @@ pub fn file_list_item(
     let Ok(entry) = entry else {
         return Ok(None);
     };
-    if entry.is_symlink {
-        return Ok(None);
-    }
-    let Some(metadata) = entry.metadata else {
+    let Some(metadata) = listed_metadata(&entry) else {
         return Ok(None);
     };
-    if metadata.kind == lore_io::StatKind::Other {
-        return Ok(None);
-    }
+    let info = FileInfo::from_stat(metadata);
     let name = entry_name(entry.file_name)?;
     let name_hash = hash_string(name.as_str());
     Ok(Some(FileListItem {
-        info: FileInfo::from_stat(&metadata),
+        info,
         name,
         name_hash,
     }))
+}
+
+/// The metadata of `entry` where a listing describes it ([`file_list_item`]): `None` for a link,
+/// an entry whose metadata would not resolve, and one the file system holds as neither a file nor
+/// a directory.
+fn listed_metadata(entry: &lore_io::DirEntry) -> Option<&lore_io::Stat> {
+    if entry.is_symlink {
+        return None;
+    }
+    entry
+        .metadata
+        .as_ref()
+        .filter(|metadata| metadata.kind != lore_io::StatKind::Other)
 }
 
 /// A directory entry's name as text, taking the bytes the listing already owns rather than a
@@ -679,6 +936,7 @@ async fn copy_and_unlink(from_path: &Path, to_path: &Path) -> std::io::Result<()
 fn rename_unifying<'a>(
     from_path: &'a Path,
     to_path: &'a Path,
+    held: HeldFiles,
 ) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
     async move {
         lore_debug!(
@@ -693,21 +951,43 @@ fn rename_unifying<'a>(
             }
             Err(refused) => {
                 let unifying: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> =
-                    Box::pin(unify_refused_rename(from_path, to_path, refused));
+                    Box::pin(unify_refused_rename(from_path, to_path, refused, held));
                 unifying.await
             }
         }
     }
 }
 
+/// The path `clash`, an absolute path below `to_path`, the absolute path of `to`, names, spelled
+/// from the root `to` is spelled from. `None` where a name on the way is not text.
+fn spelled_below(to: &RelativePath, to_path: &Path, clash: &Path) -> Option<RelativePath> {
+    let mut spelled = to.clone();
+    for name in clash.strip_prefix(to_path).ok()?.components() {
+        spelled = spelled.join(name.as_os_str().to_str()?);
+    }
+    Some(spelled)
+}
+
+/// How a merge of two directories settles a child file that meets a file of other content at its
+/// destination.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldFiles {
+    /// The merge is refused before it moves anything, and both files stay.
+    Kept,
+    /// The child file replaces the file at its destination.
+    Replaced,
+}
+
 /// Moves what the file system holds at `from_path` to `to_path` by hand, the rename between them
 /// having been refused with `refused`.
 ///
 /// A file goes to `to_path` whether or not a file is there, one that is there being removed first.
-/// A directory hands each child over to `to_path` through [`rename_unifying`], a child whose name
-/// the destination also holds being unified again, before it goes; a destination that is not there
-/// is created to take them. A `from_path` and `to_path` of different kinds are refused, there being
-/// no move that leaves one of them.
+/// A directory hands each child over to `to_path` before it goes ([`merge_directory`]); a
+/// destination that is not there is created to take them. A destination directory that is there
+/// is first checked in full ([`check_merge`]), so a merge `held` refuses moves nothing. A
+/// `from_path` and `to_path` of different kinds are refused, there being no move that leaves one of
+/// them.
 ///
 /// A `to_path` naming the entry `from_path` does, as another spelling of its name does on a file
 /// system that folds case, or one that cannot be told apart from it, is not unified: removing or
@@ -721,6 +1001,7 @@ fn unify_refused_rename<'a>(
     from_path: &'a Path,
     to_path: &'a Path,
     refused: std::io::Error,
+    held: HeldFiles,
 ) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
     async move {
         let driver = lore_io::IoDriver::global();
@@ -763,27 +1044,363 @@ fn unify_refused_rename<'a>(
         } else {
             if to_kind.is_none() {
                 driver.create_dir_all(to_path).await?;
+            } else {
+                check_merge(from_path, to_path, held, None).await?;
             }
-            // The listing is drained before the directory goes, so nothing is still walking it.
-            let names = {
-                let mut listing = driver.read_dir(from_path).await?;
-                let mut names = Vec::new();
-                while let Some(entry) = listing.next().await {
-                    names.push(entry?.file_name);
-                }
-                names
-            };
-            for name in names {
-                let from_path = from_path.join(&name);
-                let to_path = to_path.join(&name);
-                rename_unifying(&from_path, &to_path).await?;
-            }
-            driver.remove_dir_all(from_path).await?;
+            merge_directory(from_path, to_path, held).await?;
         }
 
         lore_debug!("Renamed {} -> {}", from_path.display(), to_path.display());
         Ok(())
     }
+}
+
+/// Hands each child of the directory `from_path` over to the directory `to_path`, then removes
+/// `from_path`. A child the destination holds nothing under is renamed ([`rename_unifying`]), a
+/// child directory meeting a directory is merged into it in turn, and a child file meeting a file
+/// of the same content is removed. A child file meeting a file of other content replaces it where
+/// `held` says so, and otherwise fails the merge, which leaves the children handed over before it
+/// where they went; [`check_merge`] answers that before anything moves.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn merge_directory<'a>(
+    from_path: &'a Path,
+    to_path: &'a Path,
+    held: HeldFiles,
+) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
+    async move {
+        let driver = lore_io::IoDriver::global();
+        // The listing is drained before the directory goes, so nothing is still walking it.
+        let names = {
+            let mut listing = driver.read_dir(from_path).await?;
+            let mut names = Vec::new();
+            while let Some(entry) = listing.next().await {
+                names.push(entry?.file_name);
+            }
+            names
+        };
+        for name in names {
+            let from_path = from_path.join(&name);
+            let to_path = to_path.join(&name);
+            match held_duplicate(&from_path, &to_path, HeldFiles::Kept).await {
+                Ok(HeldDuplicate::Alike) => driver.remove_file(&from_path).await?,
+                Ok(HeldDuplicate::Directories) => {
+                    let merged: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> =
+                        Box::pin(merge_directory(&from_path, &to_path, held));
+                    merged.await?;
+                }
+                Ok(HeldDuplicate::Nothing | HeldDuplicate::OneEntry | HeldDuplicate::Files) => {
+                    rename_unifying(&from_path, &to_path, held).await?;
+                }
+                Err(err)
+                    if held == HeldFiles::Replaced
+                        && err.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    rename_unifying(&from_path, &to_path, held).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        driver.remove_dir_all(from_path).await
+    }
+}
+
+/// Checks the merge of the directory `from_path` into the directory `to_path` that
+/// [`merge_directory`] makes, moving nothing: answers the error the merge would fail with, for a
+/// child file meeting a file of other content where `held` keeps it, or a child meeting an entry of
+/// another kind, at any depth. Descends only into the directories both hold.
+///
+/// Where `clashes` is given, a child file meeting a file of other content that `held` keeps does
+/// not fail the check: the path of the file it meets is pushed onto `clashes` instead. A child
+/// file meeting a file that `held` replaces passes without their content being compared, and so
+/// does a symbolic link meeting one of other target text.
+///
+/// A cold path: only a rename the system refused onto a directory that is there, and a check of a
+/// rename to another spelling, take it, and it allocates a path per child of the directories both
+/// hold.
+async fn check_merge(
+    from_path: &Path,
+    to_path: &Path,
+    held: HeldFiles,
+    mut clashes: Option<&mut Vec<PathBuf>>,
+) -> std::io::Result<()> {
+    let driver = lore_io::IoDriver::global();
+    let mut pending = vec![(from_path.to_path_buf(), to_path.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        match held_duplicate(&from, &to, held).await {
+            Ok(HeldDuplicate::Directories) => {
+                let mut listing = driver.read_dir(&from).await?;
+                while let Some(entry) = listing.next().await {
+                    let name = entry?.file_name;
+                    pending.push((from.join(&name), to.join(&name)));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match &mut clashes {
+                _ if held == HeldFiles::Replaced => {}
+                Some(clashes) => clashes.push(to),
+                None => return Err(err),
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Fails where a directory both `from_path` and `to_path` hold, the two themselves or one below
+/// them that a merge of the two descends into, holds in either an entry a listing describes under
+/// a name that is not text ([`listed_name`]). Moves nothing. It descends into every directory
+/// both hold, one the ignore file or the view excludes too, which no filter reaches here.
+///
+/// It walks the directories both hold as [`check_merge`] does, which checks no name: a merge it
+/// passes moves such a name with the rest. A cold path: only a stage's rename to another spelling
+/// that the system refused takes it, and it allocates a path per child of the directories both
+/// hold.
+async fn refuse_names_not_text_in_merge(from_path: &Path, to_path: &Path) -> Result<(), FsError> {
+    let driver = lore_io::IoDriver::global();
+    let mut pending = vec![(from_path.to_path_buf(), to_path.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        if !matches!(
+            held_duplicate(&from, &to, HeldFiles::Kept).await,
+            Ok(HeldDuplicate::Directories)
+        ) {
+            continue;
+        }
+        refuse_names_not_text(&to).await?;
+        let mut listing = driver.read_dir(&from).await?;
+        while let Some(entry) = listing.next().await {
+            let entry = entry?;
+            if let Some(name) = listed_name(&entry)? {
+                pending.push((from.join(name), to.join(name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails where the directory at `path` holds an entry a listing describes under a name that is not
+/// text ([`listed_name`]).
+/// A cold path: only a stage's rename to another spelling ([`refuse_names_not_text_in_merge`])
+/// and a dry run's ([`OsOperation::respell_unmoved`]) call it.
+async fn refuse_names_not_text(path: &Path) -> Result<(), FsError> {
+    let mut listing = lore_io::IoDriver::global().read_dir(path).await?;
+    while let Some(entry) = listing.next().await {
+        listed_name(&entry?)?;
+    }
+    Ok(())
+}
+
+/// The name of `entry` as text. `None` where it is not text and a listing leaves the entry out
+/// ([`listed_metadata`]), as no stage takes it; [`name_not_text`] where it is not text otherwise.
+fn listed_name(entry: &lore_io::DirEntry) -> Result<Option<&str>, FsError> {
+    match entry.file_name.to_str() {
+        Some(name) => Ok(Some(name)),
+        None if listed_metadata(entry).is_none() => Ok(None),
+        None => Err(name_not_text(&entry.file_name)),
+    }
+}
+
+/// The error of a merge of two directories one of which holds an entry whose name, `name`, is not
+/// text: [`InvalidPath`] naming the entry by its name, lossily, as a listing names it
+/// ([`entry_name`]).
+#[cold]
+fn name_not_text(name: &std::ffi::OsStr) -> FsError {
+    InvalidPath {
+        path: name.to_string_lossy().into_owned(),
+    }
+    .into()
+}
+
+/// Settles a path moved to another spelling of its own name onto a destination holding a file, so
+/// that it replaces no file: a file holding the content the destination's file holds is removed,
+/// the destination keeping its own, and `true` is answered. A file the move may not replace is
+/// refused and both are left as they stand ([`held_duplicate`]). `false` where the destination
+/// holds nothing, the two are directories, or the two name one entry: the caller moves or
+/// unifies those.
+async fn held_duplicate_dropped(from_path: &Path, to_path: &Path) -> std::io::Result<bool> {
+    if !matches!(
+        held_duplicate(from_path, to_path, HeldFiles::Kept).await?,
+        HeldDuplicate::Alike
+    ) {
+        return Ok(false);
+    }
+    lore_debug!(
+        "Dropping {}, {} holds the same content or symbolic link target",
+        from_path.display(),
+        to_path.display()
+    );
+    lore_io::IoDriver::global().remove_file(from_path).await?;
+    Ok(true)
+}
+
+/// What a move finds at its destination ([`held_duplicate`]).
+enum HeldDuplicate {
+    /// The destination holds nothing, so the move replaces nothing.
+    Nothing,
+    /// The two name one entry, as two spellings do on a file system that folds case, or cannot
+    /// be told apart.
+    OneEntry,
+    /// The two are directories, which are unified child by child.
+    Directories,
+    /// The two are files holding the same content, or symbolic links holding the same target
+    /// text.
+    Alike,
+    /// The two are files, their content not compared: the move replaces the one at the
+    /// destination ([`HeldFiles::Replaced`]).
+    Files,
+}
+
+/// What moving `from_path` finds at `to_path`, changing neither. A file moved onto a file holding
+/// other content is refused as already existing where `held` keeps it, and a file moved onto a
+/// file `held` replaces is answered without the two being compared. A file against anything but
+/// a file or a directory is refused as unsupported. No symbolic link is followed: where either may
+/// be one, a name that is neither a file nor a directory or a reparse point, the two are compared
+/// as symbolic links ([`linked_duplicate`]), and two that are neither, as two reparse points of
+/// another kind, as files or directories. A `from_path` naming nothing is answered as naming the
+/// entry `to_path` does, as nothing can be told about it.
+async fn held_duplicate(
+    from_path: &Path,
+    to_path: &Path,
+    held: HeldFiles,
+) -> std::io::Result<HeldDuplicate> {
+    let driver = lore_io::IoDriver::global();
+    let (to_kind, to_len, to_linked) = match driver.symlink_stat(to_path).await {
+        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HeldDuplicate::Nothing);
+        }
+        Err(err) => return Err(err),
+    };
+    let (from_kind, from_len, from_linked) = match driver.symlink_stat(from_path).await {
+        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HeldDuplicate::OneEntry);
+        }
+        Err(err) => return Err(err),
+    };
+    if (from_linked || to_linked)
+        && let Some(held) = Box::pin(linked_duplicate(from_path, to_path)).await?
+    {
+        return Ok(held);
+    }
+    if !matches!(
+        driver.names_one_entry(from_path, to_path).await,
+        Ok(Some(false))
+    ) {
+        return Ok(HeldDuplicate::OneEntry);
+    }
+    match (from_kind, to_kind) {
+        (StatKind::Directory, StatKind::Directory) => Ok(HeldDuplicate::Directories),
+        (StatKind::File, StatKind::File) if held == HeldFiles::Replaced => Ok(HeldDuplicate::Files),
+        (StatKind::File, StatKind::File) => {
+            if from_len != to_len
+                || !Box::pin(holds_same_content(from_path, to_path, from_len)).await?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Unable to unify {} into {}, the two hold different content",
+                        from_path.display(),
+                        to_path.display()
+                    ),
+                ));
+            }
+            Ok(HeldDuplicate::Alike)
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unable to rename, file/directory mismatch",
+        )),
+    }
+}
+
+/// Whether the name `stat` describes may be a symbolic link: one that is neither a file nor a
+/// directory, as a symbolic link is on Unix, or a reparse point, as a symbolic link or junction is
+/// on Windows, where its kind is the file or directory it is made to.
+fn may_be_symlink(stat: &lore_io::Stat) -> bool {
+    stat.kind == StatKind::Other || stat.reparse_point
+}
+
+/// [`held_duplicate`] where `from_path` or `to_path` may be a symbolic link ([`may_be_symlink`]):
+/// the two compared as symbolic links, neither followed ([`lore_io::IoDriver::compare_symlinks`]).
+/// Two holding the same target text are alike, two holding other target text are refused as
+/// already existing, and a symbolic link against an entry that is not one as unsupported. `None`
+/// where neither is a symbolic link, which leaves the two to be compared as what they are.
+///
+/// A cold path, boxed by its caller: only a merge meeting such an entry takes it.
+async fn linked_duplicate(
+    from_path: &Path,
+    to_path: &Path,
+) -> std::io::Result<Option<HeldDuplicate>> {
+    Ok(Some(
+        match lore_io::IoDriver::global()
+            .compare_symlinks(from_path, to_path)
+            .await?
+        {
+            lore_io::Symlinks::Neither => return Ok(None),
+            lore_io::Symlinks::OneEntry => HeldDuplicate::OneEntry,
+            lore_io::Symlinks::Alike => HeldDuplicate::Alike,
+            lore_io::Symlinks::Unlike => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Unable to unify {} into {}, the two symbolic links hold other targets",
+                        from_path.display(),
+                        to_path.display()
+                    ),
+                ));
+            }
+            lore_io::Symlinks::Apart => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "Unable to unify {} into {}, the two are not both symbolic links",
+                        from_path.display(),
+                        to_path.display()
+                    ),
+                ));
+            }
+        },
+    ))
+}
+
+/// Whether the files at `left` and `right`, each `len` bytes long, hold the same bytes, read a
+/// block at a time so that neither is held whole.
+///
+/// A cold path, boxed by its caller: only a file moved onto a file of the same length takes it.
+async fn holds_same_content(left: &Path, right: &Path, len: u64) -> std::io::Result<bool> {
+    const BLOCK: usize = 1024 * 1024;
+    let driver = lore_io::IoDriver::global();
+    let options = lore_io::OpenOptions::new().read(true);
+    let left = driver.open(left, &options).await?;
+    let right = driver.open(right, &options).await?;
+    let mut offset = 0;
+    while offset < len {
+        let block = usize::try_from(len - offset).map_or(BLOCK, |rest| rest.min(BLOCK));
+        let (left, right) = tokio::try_join!(
+            left.read_exact_at(block, offset),
+            right.read_exact_at(block, offset)
+        )?;
+        if left != right {
+            return Ok(false);
+        }
+        offset += block as u64;
+    }
+    Ok(true)
+}
+
+/// What removing the directory `path` answers for `error`: a path holding nothing is not found.
+#[cold]
+#[inline(never)]
+fn removal_failure(error: std::io::Error, path: &RelativePath) -> FsError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return lore_base::error::FileNotFound {
+            resource: path.to_string(),
+        }
+        .into();
+    }
+    error.into()
 }
 
 /// What a listing of `path` answers for `error`: a path holding no directory, nothing or a file,

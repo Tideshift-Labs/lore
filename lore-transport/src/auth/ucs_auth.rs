@@ -155,6 +155,8 @@ fn authentication_token(token: lore_proto::auth::UserToken) -> AuthenticationTok
         user_id: token.user_id,
         user_name: token.user_name,
         expires_ms: seconds_to_ms(token.expires_at),
+        // The UCS Auth API reports no xpires_in; expiry falls back to the JWT claims.
+        lifetime_ms: None,
         // Populated by the orchestration layer via JWT decode, not the proto response.
         acceptable_root_domains: Vec::new(),
         refresh_token: token.refresh_token.filter(|value| !value.is_empty()),
@@ -352,6 +354,7 @@ impl Authentication for UcsAuthentication {
         Ok(AuthorizationToken {
             token: token.user_token,
             expires_ms: seconds_to_ms(token.expires_at),
+            lifetime_ms: None,
             // Populated by orchestration layer via JWT decode, not the proto response
             acceptable_root_domains: Vec::new(),
         })

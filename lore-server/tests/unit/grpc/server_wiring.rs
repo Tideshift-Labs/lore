@@ -13,6 +13,7 @@ use std::time::Duration;
 use lore_revision::environment::EnvironmentConfig;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_catalog::BaselineRepositoryCatalog;
+use lore_server::authnz::repository_registry::RepositoryRegistry;
 use lore_server::grpc::server::FeatureSettings;
 use lore_server::grpc::server::GrpcServerBuilder;
 use lore_server::grpc::server::GrpcTimeouts;
@@ -40,7 +41,10 @@ async fn the_builder_binds_the_v0_repository_service_to_the_domain_context() {
     ));
     let server = GrpcServerBuilder::new()
         .with_environment(EnvironmentConfig::default())
-        .with_feature(FeatureSettings::default())
+        .with_feature(
+            FeatureSettings::default(),
+            crate::grpc::revision::v1::branch_list::unshared_reads(),
+        )
         .with_immutable_store(immutable.clone(), immutable, None)
         .with_mutable_store(mutable)
         .with_lock_store(None)
@@ -66,6 +70,7 @@ async fn the_builder_binds_the_v0_repository_service_to_the_domain_context() {
             false,
             Arc::new(AllowAllRepositoryAuthorizer),
             repository_catalog,
+            RepositoryRegistry::Unregistered,
         )
         .unwrap();
     let serving = lore_base::lore_spawn!(async move {

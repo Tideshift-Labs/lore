@@ -9,22 +9,25 @@ use lore_proto::lore::user::v1::RepositoryListRequest;
 use lore_proto::lore::user::v1::RepositoryListResponse;
 use lore_proto::lore::user::v1::RepositoryRegisterRequest;
 use lore_proto::lore::user::v1::RepositoryRegisterResponse;
+use lore_proto::lore::user::v1::RepositoryRenameRequest;
+use lore_proto::lore::user::v1::RepositoryRenameResponse;
 use lore_proto::lore::user::v1::RepositoryUnregisterRequest;
 use lore_proto::lore::user::v1::RepositoryUnregisterResponse;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryService;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryServiceServer;
 use lore_proto::rebac::CreateResourceRequest;
-use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lore::RepositoryId;
 use lore_server::authnz::rebac::RebacApiClient;
 use lore_server::authnz::repository_registry::*;
-use lore_transport::Endpoint;
+use lore_server::settings::AuthServiceClientSettings;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
 use tonic_types::ErrorDetails;
 use tonic_types::StatusExt;
+
+use crate::util::test_support::auth_channel;
 
 const AUTH_URL: &str = "https://auth.example.com";
 const USER_URL: &str = "https://directory.example.com";
@@ -54,19 +57,19 @@ fn repository() -> RepositoryId {
 
 #[test]
 fn selection_follows_user_url_then_auth_url() {
-    let user_service = RepositoryRegistry::UserService(USER_URL.to_string());
-    let auth_service = RepositoryRegistry::AuthService(AUTH_URL.to_string());
+    let user_service = RegistrySelection::UserService(USER_URL.to_string());
+    let auth_service = RegistrySelection::AuthService(AUTH_URL.to_string());
     let cases = [
         (Some(AUTH_URL), Some(USER_URL), &user_service),
         (None, Some(USER_URL), &user_service),
         (Some(AUTH_URL), None, &auth_service),
         (Some(AUTH_URL), Some(""), &auth_service),
-        (None, Some(""), &RepositoryRegistry::Unregistered),
-        (None, None, &RepositoryRegistry::Unregistered),
+        (None, Some(""), &RegistrySelection::Unregistered),
+        (None, None, &RegistrySelection::Unregistered),
     ];
     for (auth_url, user_url, expected) in cases {
         assert_eq!(
-            &RepositoryRegistry::select(auth_url, user_url),
+            &select_repository_registry(auth_url, user_url),
             expected,
             "auth_url {auth_url:?}, user_url {user_url:?}"
         );
@@ -74,34 +77,14 @@ fn selection_follows_user_url_then_auth_url() {
 }
 
 #[test]
-fn selection_reads_the_environment_endpoint() {
-    let environment = EnvironmentConfig {
-        endpoint: Some(Endpoint {
-            auth_url: Some(AUTH_URL.to_string()),
-            user_url: Some(USER_URL.to_string()),
-            ..Endpoint::default()
-        }),
-        ..EnvironmentConfig::default()
-    };
-    assert_eq!(
-        RepositoryRegistry::of(&environment),
-        RepositoryRegistry::UserService(USER_URL.to_string())
-    );
-    assert_eq!(
-        RepositoryRegistry::of(&EnvironmentConfig::default()),
-        RepositoryRegistry::Unregistered
-    );
-}
-
-#[test]
 fn display_names_the_registry() {
-    assert_eq!(RepositoryRegistry::Unregistered.to_string(), "none");
+    assert_eq!(RegistrySelection::Unregistered.to_string(), "none");
     assert_eq!(
-        RepositoryRegistry::AuthService(AUTH_URL.to_string()).to_string(),
+        RegistrySelection::AuthService(AUTH_URL.to_string()).to_string(),
         format!("RebacApi({AUTH_URL})")
     );
     assert_eq!(
-        RepositoryRegistry::UserService(USER_URL.to_string()).to_string(),
+        RegistrySelection::UserService(USER_URL.to_string()).to_string(),
         format!("RepositoryRegistryService({USER_URL})")
     );
 }
@@ -204,6 +187,33 @@ fn remove_outcome_maps_the_unregistration_status() {
     }
 }
 
+#[test]
+fn rename_outcome_maps_the_registry_status() {
+    let outcome = |status: Status| rename_outcome(Err(status), repository(), "org/renamed");
+    rename_outcome(Ok(()), repository(), "org/renamed").expect("OK continues the rename");
+    let cases = [
+        (Status::permission_denied(""), Code::PermissionDenied),
+        (Status::unauthenticated(""), Code::Unauthenticated),
+        (Status::already_exists(""), Code::AlreadyExists),
+        (Status::not_found(""), Code::FailedPrecondition),
+        (Status::unimplemented(""), Code::Unimplemented),
+        (invalid_name("name", "bad name"), Code::InvalidArgument),
+        (Status::invalid_argument("bad name"), Code::Internal),
+        (invalid_name("id", "bad id"), Code::Internal),
+        (Status::aborted(""), Code::Internal),
+    ];
+    for (status, expected) in cases {
+        let answer = status.code();
+        assert_eq!(outcome(status).unwrap_err().code(), expected, "{answer:?}");
+    }
+
+    let err = outcome(invalid_name("name", "must be <org>/<repo>")).unwrap_err();
+    assert_eq!(
+        err.message(),
+        "Invalid repository name: must be <org>/<repo>"
+    );
+}
+
 #[tokio::test]
 async fn unregistered_sends_nothing() {
     RepositoryRegistry::Unregistered
@@ -214,16 +224,21 @@ async fn unregistered_sends_nothing() {
         .remove(None, repository())
         .await
         .expect("nothing to unregister from");
+    RepositoryRegistry::Unregistered
+        .rename(None, repository(), "org/renamed")
+        .await
+        .expect("nothing to rename in");
 }
 
-/// Records `RepositoryRegister` and `RepositoryUnregister` requests with
-/// their `authorization` header, answering each with `status`, `OK` when
-/// `None`.
+/// Records `RepositoryRegister`, `RepositoryUnregister` and
+/// `RepositoryRename` requests with their `authorization` header, answering
+/// each with `status`, `OK` when `None`.
 #[derive(Default)]
 struct Registry {
     status: Option<Status>,
     registers: Mutex<Vec<(RepositoryRegisterRequest, Option<String>)>>,
     unregisters: Mutex<Vec<(RepositoryUnregisterRequest, Option<String>)>>,
+    renames: Mutex<Vec<(RepositoryRenameRequest, Option<String>)>>,
 }
 
 fn authorization<T>(request: &tonic::Request<T>) -> Option<String> {
@@ -276,6 +291,18 @@ impl RepositoryRegistryService for Registry {
             .push((request.into_inner(), authorization));
         self.answer()
     }
+
+    async fn repository_rename(
+        &self,
+        request: tonic::Request<RepositoryRenameRequest>,
+    ) -> Result<tonic::Response<RepositoryRenameResponse>, Status> {
+        let authorization = authorization(&request);
+        self.renames
+            .lock()
+            .unwrap()
+            .push((request.into_inner(), authorization));
+        self.answer()
+    }
 }
 
 async fn serve(status: Option<Status>) -> (RepositoryRegistry, Arc<Registry>) {
@@ -292,7 +319,12 @@ async fn serve(status: Option<Status>) -> (RepositoryRegistry, Arc<Registry>) {
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
-    let registry = RepositoryRegistry::select(Some(AUTH_URL), Some(&format!("http://{address}")));
+    let registry = repository_registry(
+        Some(AUTH_URL),
+        Some(&format!("http://{address}")),
+        &AuthServiceClientSettings::DEFAULT,
+    )
+    .expect("a registry for well-formed URLs");
     (registry, stub)
 }
 
@@ -513,4 +545,74 @@ mod repository_create_auth_resource_tests {
         );
         assert!(error.message().contains("You used my api wrong!"),);
     }
+}
+
+/// The registry is sent the repository id bytes and the new name, under the
+/// caller's token.
+#[tokio::test]
+async fn user_service_renames_the_repository() {
+    let (registry, stub) = serve(None).await;
+    let bearer = Some("Bearer caller".to_string());
+
+    registry
+        .rename(bearer.clone(), repository(), "org/renamed")
+        .await
+        .expect("the registry renames the repository");
+
+    let expected_id: bytes::Bytes = repository().into();
+    let renames = stub.renames.lock().unwrap();
+    let [(rename, rename_authorization)] = renames.as_slice() else {
+        panic!("one RepositoryRename, got {}", renames.len());
+    };
+    assert_eq!(rename.id, expected_id);
+    assert_eq!(rename.name, "org/renamed");
+    assert_eq!(rename_authorization, &bearer);
+}
+
+/// The registry's refusal reaches `rename_outcome`, its `ErrorInfo` included.
+/// `UNIMPLEMENTED` shows the answer goes through `rename_outcome`, not
+/// `add_outcome`.
+#[tokio::test]
+async fn user_service_rename_refusals_map_to_lore_statuses() {
+    for (answer, expected) in [
+        (Status::unimplemented(""), Code::Unimplemented),
+        (
+            invalid_name("name", "must be <org>/<repo>"),
+            Code::InvalidArgument,
+        ),
+    ] {
+        let code = answer.code();
+        let (registry, _stub) = serve(Some(answer)).await;
+        let err = registry
+            .rename(None, repository(), "org/renamed")
+            .await
+            .expect_err("the registry refuses the rename");
+        assert_eq!(err.code(), expected, "rename answered {code:?}");
+    }
+}
+
+/// `RebacApi` has no rename: the server refuses without connecting to it.
+#[tokio::test]
+async fn auth_service_rename_is_unimplemented_without_a_call() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let registry = RepositoryRegistry::AuthService(auth_channel(&format!("http://{address}")));
+
+    let rename = registry.rename(
+        Some("Bearer caller".to_string()),
+        repository(),
+        "org/renamed",
+    );
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), rename)
+        .await
+        .expect("rename answers without waiting on RebacApi")
+        .expect_err("RebacApi cannot rename");
+    assert_eq!(err.code(), Code::Unimplemented);
+    let accepted = listener.accept().map(drop).unwrap_err();
+    assert_eq!(
+        accepted.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "rename connected to RebacApi"
+    );
 }

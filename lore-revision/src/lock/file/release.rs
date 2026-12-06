@@ -22,17 +22,15 @@ use crate::branch;
 use crate::dispatch::under_own_attempt;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lock;
 use crate::lock::util::BatchSetError;
 use crate::lock::util::BatchSetLabels;
-use crate::lock::util::LOCK_BATCH_SIZE;
 use crate::lock::util::SetFailure;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::classify_batch_set;
+use crate::lock::util::lock_batch_size;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
 use crate::lore::execution_context;
@@ -59,6 +57,7 @@ pub struct ReleaseOptions {
 
 #[error_set]
 pub enum ReleaseError {
+    Cancelled,
     LinkPinsDiverge,
     Disconnected,
     InvalidArguments,
@@ -111,26 +110,11 @@ pub enum ReleaseError {
     OutcomeUnknown,
 }
 
-impl EventError for ReleaseError {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            ReleaseError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for an event that marks the start of a lock release report.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileReleaseBeginEventData {
     /// Number of release entries that follow.
@@ -141,7 +125,7 @@ pub struct LoreLockFileReleaseBeginEventData {
 
 /// Data for an event reporting a path whose lock is being released.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLockFileReleaseEventData {
     /// The path whose lock is being released.
@@ -498,7 +482,11 @@ pub async fn release(
 /// See [`BatchSetError`] for the rule and why it is one `matches!` per verb.
 impl BatchSetError for ReleaseError {
     fn is_decisive(&self) -> bool {
-        !matches!(self, ReleaseError::OutcomeUnknown(_))
+        // `Cancelled` is non-decisive for the reason `AcquireError`'s rule gives.
+        !matches!(
+            self,
+            ReleaseError::OutcomeUnknown(_) | ReleaseError::Cancelled(_)
+        )
     }
 
     fn set_failed(message: &'static str) -> Self {
@@ -561,7 +549,7 @@ async fn unlock_batches(
     released: &mut Vec<LockResource>,
     attempts: Option<&Arc<dyn AttemptStore>>,
 ) -> Result<(), UnlockSetFailure> {
-    let batch_iterator = resources.chunks(LOCK_BATCH_SIZE);
+    let batch_iterator = resources.chunks(lock_batch_size(&remote.environment));
     let num_batches = batch_iterator.len();
 
     let mut batches: JoinSet<Result<Vec<LockResource>, ReleaseError>> = JoinSet::new();
@@ -688,7 +676,7 @@ async fn force_release(
     // hundred are gone. Collecting locally and returning them only on success would drop that, and
     // their tokens would stay in the store naming rows nobody holds any more.
     for (owner, owned) in by_owner {
-        for batch in owned.chunks(LOCK_BATCH_SIZE) {
+        for batch in owned.chunks(lock_batch_size(&remote.environment)) {
             let connection = match remote.lock(repository_id).await {
                 Ok(connection) => connection,
                 Err(_) => return Err(unlock_error),

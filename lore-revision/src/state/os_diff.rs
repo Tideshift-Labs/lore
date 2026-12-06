@@ -29,6 +29,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::commit::removes_merge_copies;
 use crate::errors::NodeNotFound;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -46,11 +47,13 @@ use crate::lore::*;
 use crate::lore_drain_tasks;
 use crate::lore_trace;
 use crate::node::*;
-use crate::repository::BASE_SUFFIX;
 use crate::repository::RepositoryContext;
 use crate::repository::TEMP_FILE_EXTENSION;
-use crate::repository::THEIRS_SUFFIX;
 use crate::repository::is_reserved_node_name;
+use crate::repository::merge_copy_owner;
+use crate::stage::Absence;
+use crate::stage::AbsentChildren;
+use crate::stage::holds_pending_merge_change;
 use crate::state::ChangeSender;
 use crate::state::DiffSide;
 use crate::state::diff::NodeMatch;
@@ -1315,7 +1318,7 @@ async fn flush_pending_dir_deletes(
 ///
 /// Materialization follows the view's directory rule: excluded children are pruned (never
 /// written), a non-excluded file or link materializes, and a directory materializes where the
-/// view creates it ([`FilterStates::creates_directory`]) or a descendant materializes.
+/// view keeps it ([`FilterStates::creates_directory`]) or a descendant materializes.
 ///
 /// Any other directory stands on disk only for what materializes below it, so its delete record
 /// is buffered in `pending` and emitted only once a materializing descendant proves it existed on
@@ -1348,6 +1351,7 @@ async fn emit_filesystem_subtree_deletes(
     link_mounts: &[LinkMountInfo],
 ) -> Result<bool, StateError> {
     if intent.stage().is_some() {
+        let links_registered = state.registers_link();
         return Box::pin(stage_absent_subtree(
             state,
             repository,
@@ -1359,9 +1363,10 @@ async fn emit_filesystem_subtree_deletes(
             intent,
             changes,
             link_mounts,
+            links_registered,
         ))
         .await
-        .map(|kept| !kept);
+        .map(|absence| absence == Absence::Deleted);
     }
 
     // Caller guarantees `node` is not filter-excluded.
@@ -1386,10 +1391,8 @@ async fn emit_filesystem_subtree_deletes(
 
     let mut children =
         StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node_id).await?;
-    let mut had_child = false;
     let mut any_materialized = false;
     while let Some((child_id, child_node, child_name)) = children.next().await? {
-        had_child = true;
         let child_path = path.push_into_buf(&child_name).freeze();
         // Release the block read lock before recursing (see NodeNameLock docs).
         drop(child_name);
@@ -1426,7 +1429,7 @@ async fn emit_filesystem_subtree_deletes(
         return Ok(true);
     }
 
-    if !states.excluded(filter_mode) && states.creates_directory(!had_child) {
+    if !states.excluded(filter_mode) && states.creates_directory() {
         flush_pending_dir_deletes(&state, &repository, changes, pending, intent).await?;
         return Ok(true);
     }
@@ -1439,12 +1442,19 @@ async fn emit_filesystem_subtree_deletes(
 }
 
 /// Settle the deletion of the absent subtree at `node` for a staging walk, as `stage` stages an
-/// absent directory, answering whether part of it is kept.
+/// absent node ([`Absence`]), answering what it made of the node.
 ///
-/// A child the filter excludes stays, with every directory on its path: the working tree lacks it
-/// because the filter left it out, not because it was deleted. A link stays too, and so does a
-/// directory the filter excludes that holds no children, which nothing materializes. Each node
-/// deleted is marked and reported once its children are settled.
+/// A link stays while its mount is absent, and so does every directory on its path. A node the view
+/// excludes is not on disk, so its absence alone deletes nothing. A directory the working tree
+/// held, one the view keeps ([`FilterStates::creates_directory`]) or one holding a node it held, is
+/// deleted with everything below it, what the view excludes included, which committing drops with
+/// it, and one the view keeps and hides everything below ([`Filter::view_hides_below`]) is deleted
+/// at once, without a walk of what it holds. Where
+/// `keeps_partial`, as in a tree that registers a link, and in a directory that may hold a pending
+/// merge's change ([`holds_pending_merge_change`]), a directory stays wherever staging keeps or
+/// leaves out a node below it, as [`AbsentChildren`] says, or a link of `link_mounts` lies below
+/// it, and so does an empty directory the filter excludes. Each node deleted is marked and reported
+/// once its children are settled.
 #[allow(clippy::too_many_arguments)]
 async fn stage_absent_subtree(
     state: Arc<State>,
@@ -1457,61 +1467,135 @@ async fn stage_absent_subtree(
     intent: FilesystemDiffIntent,
     changes: &ChangeSender,
     link_mounts: &[LinkMountInfo],
-) -> Result<bool, StateError> {
+    keeps_partial: bool,
+) -> Result<Absence, StateError> {
     if keeps_absent_link(node, path) {
-        return Ok(true);
+        return Ok(Absence::Kept);
     }
-    if node.is_directory() {
-        let mut kept = LinkMountInfo::any_under(link_mounts, path);
-        let mut had_child = false;
-        let mut children =
-            StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node_id)
-                .await?;
-        while let Some((child_id, child_node, child_name)) = children.next().await? {
-            had_child = true;
-            let child_path = path.push_into_buf(&child_name).freeze();
-            // Release the block read lock before recursing (see NodeNameLock docs).
-            drop(child_name);
-            let (child_states, excluded) = repository.filter.child_excludes_tree(
-                states,
-                &child_path,
-                !child_node.is_file(),
-                filter_mode,
-            );
-            kept |= excluded
-                || Box::pin(stage_absent_subtree(
-                    state.clone(),
-                    repository.clone(),
-                    child_id,
-                    &child_node,
-                    &child_path,
-                    child_states,
-                    filter_mode,
-                    intent,
-                    changes,
-                    link_mounts,
-                ))
-                .await?;
-        }
-        if kept || (!had_child && states.excluded(filter_mode)) {
-            return Ok(true);
+    let keeps_partial = keeps_partial
+        || holds_pending_merge_change(&state, NodeFlags::from_bits_retain(node.flags));
+    if node.is_directory()
+        && (keeps_partial
+            || !states.creates_directory()
+            || !repository.filter.view_hides_below(states, path))
+    {
+        match stage_absent_children(
+            &state,
+            &repository,
+            node_id,
+            path,
+            states,
+            filter_mode,
+            intent,
+            changes,
+            link_mounts,
+            keeps_partial,
+        )
+        .await?
+        {
+            Absence::Deleted => {}
+            absence => return Ok(absence),
         }
     }
     mark_settled(&state, &repository, node_id, SettledAction::Delete, intent).await?;
     emit_single_delete(state, repository, node_id, path, changes).await?;
-    Ok(false)
+    Ok(Absence::Deleted)
 }
 
-/// Whether staging leaves the name alone: a scratch file of the client's own making, or the
-/// base and theirs sides a merge resolution has not consumed yet. A marking walk reports
-/// them, since the working tree does hold them.
-///
-/// The mine side is not among them, as `stage` does not skip it either: a resolution that
-/// keeps the working copy leaves it beside the resolved file.
-fn staging_ignores_name(name: &str) -> bool {
-    name.ends_with(TEMP_FILE_EXTENSION)
-        || name.ends_with(BASE_SUFFIX)
-        || name.ends_with(THEIRS_SUFFIX)
+/// Settles the children of the absent directory `node_id` as [`stage_absent_subtree`] does, and
+/// answers what it makes of the directory ([`AbsentChildren::settle`]).
+#[allow(clippy::too_many_arguments)]
+async fn stage_absent_children(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    node_id: NodeID,
+    path: &RelativePath,
+    states: FilterStates,
+    filter_mode: FilterMode,
+    intent: FilesystemDiffIntent,
+    changes: &ChangeSender,
+    link_mounts: &[LinkMountInfo],
+    keeps_partial: bool,
+) -> Result<Absence, StateError> {
+    let mut settled = AbsentChildren::of(
+        keeps_partial,
+        keeps_partial && LinkMountInfo::any_under(link_mounts, path),
+    );
+    let mut had_child = false;
+    let mut children =
+        StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node_id).await?;
+    while let Some((child_id, child_node, child_name)) = children.next().await? {
+        had_child = true;
+        let child_path = path.push_into_buf(&child_name).freeze();
+        // Release the block read lock before recursing (see NodeNameLock docs).
+        drop(child_name);
+        let (child_states, excluded) = repository.filter.child_excludes_tree(
+            states,
+            &child_path,
+            !child_node.is_file(),
+            filter_mode,
+        );
+        if excluded {
+            settled.add(Absence::NeverHeld);
+            continue;
+        }
+        settled.add(
+            Box::pin(stage_absent_subtree(
+                state.clone(),
+                repository.clone(),
+                child_id,
+                &child_node,
+                &child_path,
+                child_states,
+                filter_mode,
+                intent,
+                changes,
+                link_mounts,
+                keeps_partial,
+            ))
+            .await?,
+        );
+    }
+    if keeps_partial && !had_child && states.excluded(filter_mode) {
+        return Ok(Absence::NeverHeld);
+    }
+    Ok(settled.settle(states.creates_directory()))
+}
+
+/// Whether a staging walk leaves the entry `name` alone: a scratch file of the client's own making,
+/// or a file named as a merge copy of a file whose staged merge conflict makes the commit remove
+/// its merge copies ([`removes_merge_copies`]). `node_list` is the directory's children sorted by
+/// name hash, searched only for a file name ending in a merge copy suffix ([`merge_copy_owner`]).
+async fn staging_leaves_out(
+    node_list: &StateChildrenNodes,
+    name: &str,
+    is_directory: bool,
+) -> Result<bool, StateError> {
+    if name.ends_with(TEMP_FILE_EXTENSION) {
+        return Ok(true);
+    }
+    if is_directory {
+        return Ok(false);
+    }
+    let Some(owner) = merge_copy_owner(name) else {
+        return Ok(false);
+    };
+    let name_hash = crate::hash::hash_string(owner);
+    let children = node_list.children.as_slice();
+    let start = children.partition_point(|child| child.name < name_hash);
+    for child in children[start..]
+        .iter()
+        .take_while(|child| child.name == name_hash)
+    {
+        let node = node_list
+            .state
+            .node(node_list.repository.clone(), child.node)
+            .await?;
+        if removes_merge_copies(&node) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The index in `node_list` of the child an entry named `name_hash` claims, `None` where the
@@ -1700,10 +1784,6 @@ async fn diff_filesystem_directory_walk(
         if is_reserved_node_name(item.name.as_str()) {
             continue;
         }
-        if staging && staging_ignores_name(item.name.as_str()) {
-            continue;
-        }
-
         let entry = EntryPath::enter(&mut entry_buffer, item.name.as_str());
 
         // Claimed before the filter is asked: a node the tree tracks as the kind the entry is is
@@ -1711,6 +1791,12 @@ async fn diff_filesystem_directory_walk(
         // out. An entry the filter drops is left unclaimed, as before.
         let claimed =
             claim_named_child(node_list, node_list_found, item.name_hash, staging).await?;
+        if staging && staging_leaves_out(node_list, item.name.as_str(), item.info.is_dir()).await? {
+            if let Some(index) = claimed {
+                node_list_found[index] = true;
+            }
+            continue;
+        }
         let is_directory = item.info.is_dir();
         let filter = &ctx.from.repository.filter;
         let (item_states, reason) = filter
@@ -2004,7 +2090,7 @@ pub(crate) async fn diff_filesystem_new_entry(
     let staging = ctx.intent.stage().is_some();
     let mut stats = FilesystemDiffStats::default();
     if is_reserved_node_name(item.name.as_str())
-        || (staging && staging_ignores_name(item.name.as_str()))
+        || (staging && item.name.ends_with(TEMP_FILE_EXTENSION))
     {
         return Ok(stats);
     }
@@ -2084,8 +2170,9 @@ async fn diff_filesystem_linked_directory(
         )
         .await?;
     }
+    let from_link = from_node.linked_node();
     let current_link = current_node.is_link().then(|| current_node.linked_node());
-    let (from, current) = crate::state::cross_links(
+    let crossed = crate::state::cross_links(
         DiffSide {
             repository: ctx.from.repository.clone(),
             state: ctx.from.state.clone(),
@@ -2098,10 +2185,18 @@ async fn diff_filesystem_linked_directory(
                 .as_ref()
                 .map_or(INVALID_NODE, |(node, _)| *node),
         },
-        Some(&from_node.linked_node()),
+        Some(&from_link),
         current_link.as_ref(),
-    )
-    .await?;
+    );
+    let Some((from, current)) =
+        crate::link::skip_denied((from_link.repository, item_path.as_str()), crossed).await?
+    else {
+        // What the mount holds is unknown, so a caller removing it has to hear of anything there.
+        if crate::state::holds_anything(&ctx.operation, &item_path).await {
+            stats.record_unreadable(item_path);
+        }
+        return Ok(());
+    };
     let from_item_states = from_directory_states(ctx, &from_path, &item_path, item_states);
     // The mounts are spelled from the from-side path the walk below compares against.
     let linked_mounts =

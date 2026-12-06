@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // Copyright 2026 Khurram Virani
 // SPDX-License-Identifier: MIT
-use futures::FutureExt;
-
 use crate::authnz::repository_authorizer::Action;
 pub mod admin_service;
 pub mod caller_capabilities;
@@ -18,6 +16,7 @@ pub mod handlers;
 pub mod lock_service;
 pub mod notification_service;
 pub mod repository;
+pub mod repository_metadata;
 pub mod repository_service;
 pub mod revision;
 pub mod revision_service;
@@ -26,7 +25,10 @@ pub mod storage;
 pub mod storage_service;
 pub mod thinclient;
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context as TaskContext;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -36,7 +38,10 @@ mod replication_service;
 pub mod tower;
 
 pub use admin_service::LoreAdminService;
+use futures::FutureExt;
+use futures::Stream;
 pub use grpc_internal_server::GrpcInternalServerBuilder;
+use lore_base::error::Cancelled;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_postgres::domain::locks::VerifiedLockOwner;
@@ -54,12 +59,15 @@ use lore_revision::notification::NotificationSender;
 use lore_revision::repository::RepositoryError;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::ServerContext;
+use lore_revision::runtime::Cancellation;
+use lore_revision::scope::ScopeError;
 use lore_revision::state::StateError;
 use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::CORRELATION_ID_HEADER;
 use lore_transport::grpc::PARTITION_ID_KEY;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
+use pin_project::pin_project;
 pub use repository::LoreRepositoryV1Service;
 pub use revision::LoreRevisionV1Service;
 pub use revision_service::LoreRevisionService;
@@ -69,7 +77,9 @@ pub use server::GrpcTimeouts;
 pub use storage_service::LoreStorageService;
 pub use thinclient::LoreThinClientV1Service;
 use tokio::sync::mpsc::Sender;
-use tokio::time::timeout;
+use tokio::time::Sleep;
+use tokio::time::sleep;
+use tokio_util::sync::WaitForCancellationFutureOwned;
 use tonic::Code;
 use tonic::Extensions;
 use tonic::Status;
@@ -95,12 +105,19 @@ use crate::hooks::traits::HookError;
 use crate::hooks::traits::StatusCode;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::storage::messages::MessageHandleError;
+use crate::util::core_hop::poll_with_request_cancellation;
+use crate::util::core_hop::request_cancellation;
+use crate::util::core_hop::request_is_cancelled;
 use crate::util::get_user_id_from_token_ref;
 
-/// Matches the Infrastructure alerting rule regex
-/// for what counts as an internal status code error
+/// The status codes the server logs as a server fault.
+///
+/// `CANCELLED` is not one: a client that leaves or times out causes it.
 pub fn is_code_considered_server_error(code: &Code) -> bool {
-    matches!(code, Code::Internal | Code::Unavailable | Code::Cancelled)
+    matches!(
+        code,
+        Code::Internal | Code::Unavailable | Code::DeadlineExceeded
+    )
 }
 
 pub(crate) fn simple_map_message_handle_error(error: MessageHandleError) -> Status {
@@ -503,11 +520,18 @@ pub(crate) struct BranchWriteFollowUp<P> {
     pub(crate) instrument_provider: P,
 }
 
-/// Creates `branch` in `repository`, as `lore_revision::branch::create` does without a dry run or
-/// linked repositories, in a task that runs to its end ([`run_detached`]). Once the create
-/// succeeds, the task sends its notification, spawns its post hooks and counts it, with what
-/// `follow_up` holds. A request dropped part way stops neither the create between its writes nor
-/// what follows it.
+/// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
+/// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
+/// request names, in a task that runs to its end ([`run_detached`]). The create is given that scope
+/// where it isn't the default scope, and `None` for the default scope, so a default-scope branch
+/// stores no `scope` key, whether the request named the default scope or the branch inherited it.
+/// A create that restores the branch records the scope the request names, and keeps the branch's
+/// scope where it names none. The scope is resolved after the create's argument checks
+/// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
+/// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
+/// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
+/// holds. A request dropped part way stops neither the create between its writes nor what follows
+/// it.
 ///
 /// Not an `async fn`, which would hold its arguments until its first poll, and spawn only then.
 #[allow(clippy::too_many_arguments)]
@@ -519,11 +543,24 @@ pub(crate) fn create_branch_detached(
     creator: String,
     created: u64,
     stack: Vec<lore_base::types::BranchPoint>,
+    scope: Option<lore_revision::scope::ScopeId>,
     follow_up: BranchWriteFollowUp<impl InstrumentProvider + Send + 'static>,
 ) -> impl Future<Output = Result<Result<Context, BranchError>, Status>> {
-    run_detached("branch create", async move {
+    let task = run_detached("branch create", async move {
+        if let Err(err) = lore_revision::branch::check_create_arguments(branch, &name) {
+            return Ok(Err(err));
+        }
+        let named = scope.is_some();
+        let scope = new_branch_scope(&repository, scope, &stack).await?;
         let repository_id = repository.id;
-        let branch = lore_revision::branch::create(
+        let scope =
+            (scope != lore_revision::scope::default_scope_id(repository_id)).then_some(scope);
+        let scope = if named {
+            lore_revision::branch::CreateScope::Named(scope)
+        } else {
+            lore_revision::branch::CreateScope::Inherited(scope)
+        };
+        let created = lore_revision::branch::create_at(
             repository,
             &get_write_token(),
             branch,
@@ -532,10 +569,15 @@ pub(crate) fn create_branch_detached(
             creator.as_str(),
             created,
             stack,
+            scope,
             false,
             false,
         )
-        .await?;
+        .await;
+        let branch = match created {
+            Ok(created) => created.branch,
+            Err(err) => return Ok(Err(err)),
+        };
         follow_up
             .notification_sender
             .branch_created(repository_id, branch)
@@ -547,8 +589,39 @@ pub(crate) fn create_branch_detached(
             .instrument_provider
             .counter("num_branches_created")
             .add(1, &[]);
-        Ok::<_, BranchError>(branch)
-    })
+        Ok(Ok(branch))
+    });
+    task.map(Result::flatten)
+}
+
+/// The scope a create with `stack` in `repository` gives its branch: `named`, where the request
+/// names one, which must be a live scope of the repository, as the default scope is, and otherwise
+/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]).
+///
+/// Answers `FailedPrecondition` where `named` is an unknown or archived scope, `ResourceExhausted`
+/// where a read is throttled, and `Internal` where a read fails. Writes nothing.
+async fn new_branch_scope(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    named: Option<lore_revision::scope::ScopeId>,
+    stack: &[lore_base::types::BranchPoint],
+) -> Result<lore_revision::scope::ScopeId, Status> {
+    let Some(named) = named else {
+        return lore_revision::branch::inherited_scope(repository.clone(), stack)
+            .await
+            .filter_slow_down()?
+            .warn_map_err(|err| Status::internal(err.to_string()));
+    };
+    let live = lore_revision::scope::is_live(repository.clone(), named)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| Status::internal(err.to_string()))?;
+    if live {
+        Ok(named)
+    } else {
+        Err(Status::failed_precondition(format!(
+            "The scope {named} is not a live scope of the repository"
+        )))
+    }
 }
 
 /// Archives `branch` in `repository`, as `lore_revision::branch::delete` does, in a task that runs
@@ -587,11 +660,14 @@ pub(crate) fn delete_branch_detached(
 ///
 /// Not an `async fn`, which would hold `task` in its future as well as spawn it: the task starts
 /// at the call, and the answer holds only its handle.
-fn run_detached<T: Send + 'static>(
+#[lore_macro::test_pub]
+pub(crate) fn run_detached<T: Send + 'static>(
     what: &'static str,
     task: impl Future<Output = T> + Send + 'static,
 ) -> impl Future<Output = Result<T, Status>> {
-    let handle = lore_base::lore_spawn!(tracing::Instrument::in_current_span(task));
+    let handle = lore_base::lore_spawn!(tracing::Instrument::in_current_span(
+        crate::util::core_hop::outliving_request(task)
+    ));
     async move {
         handle.await.map_err(|err| {
             warn_error_to_status(&err, |err| {
@@ -743,27 +819,47 @@ pub async fn may_administer_repository(
     )
 }
 
-/// The creator recorded in `repository`'s metadata. Reads only, so it does
-/// not repair the name mapping and may run before the caller is authorized.
+/// The metadata of `repository`, refused with `not_found` where the repository or its metadata
+/// doesn't exist. Reads only, so it does not repair the name mapping and may run before the
+/// caller is authorized.
+pub async fn read_repository_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+) -> Result<lore_revision::metadata::Metadata, Status> {
+    let not_found = || Status::not_found("Repository does not exist");
+    let internal = |err: &dyn std::fmt::Display| {
+        Status::internal(format!("Failed to read repository metadata: {err}"))
+    };
+    let hash = lore_revision::repository::metadata_hash(repository.clone())
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
+        })?;
+    lore_revision::metadata::Metadata::deserialize(repository, hash)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
+        })
+}
+
+/// The creator recorded in `repository`'s metadata, read as [`read_repository_metadata`] reads.
 pub async fn repository_creator(
     repository: Arc<lore_revision::repository::RepositoryContext>,
 ) -> Result<String, Status> {
-    let to_status = |err: &lore_revision::repository::RepositoryError| {
-        if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
-            Status::not_found("Repository does not exist")
-        } else {
-            Status::internal(format!("Failed to read repository metadata: {err}"))
-        }
-    };
-    let metadata_hash = lore_revision::repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()?
-        .warn_map_err(to_status)?;
-    let metadata = lore_revision::repository::metadata(repository, metadata_hash)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(to_status)?;
-    Ok(metadata.creator)
+    let metadata = read_repository_metadata(repository).await?;
+    metadata
+        .get_string(lore_revision::repository::CREATOR)
+        .map(str::to_string)
+        .warn_map_err(|err| Status::internal(format!("Failed to read repository metadata: {err}")))
 }
 
 /// Refuses with `permission_denied` unless the caller may administer
@@ -1170,16 +1266,78 @@ pub fn no_repository_access_status() -> Status {
 /// worded apart from a handler timeout so that which of the two elapsed stays
 /// legible in logs and metrics.
 pub fn authorization_timeout_status() -> Status {
-    Status::cancelled("Authorization timeout exceeded")
+    Status::deadline_exceeded("Authorization timeout exceeded")
 }
 
-pub fn timeout_grpc<T>(
+/// Runs a request handler with a deadline.
+///
+/// At the deadline the handler is cancelled, not dropped: it runs on to its next cancellation
+/// check, so a write it has started is never cut off part way. A handler that still fails as
+/// cancelled reports the timeout as `DEADLINE_EXCEEDED`, unless its request was cancelled before
+/// the deadline, and one that completes regardless keeps its result.
+pub fn timeout_grpc<T, F>(duration: Duration, fut: F) -> TimeoutGrpc<F>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    TimeoutGrpc {
+        handler: fut,
+        sleep: sleep(duration),
+        duration,
+        deadline: None,
+        elapsed: false,
+    }
+}
+
+/// The future [`timeout_grpc`] returns. It holds the handler future once, in place.
+#[pin_project]
+pub struct TimeoutGrpc<F> {
+    #[pin]
+    handler: F,
+    #[pin]
+    sleep: Sleep,
     duration: Duration,
-    fut: impl Future<Output = Result<T, Status>>,
-) -> impl Future<Output = Result<T, Status>> {
-    timeout(duration, fut).map(|result| {
-        result.unwrap_or_else(|_| Err(Status::cancelled("Request handler timeout exceeded")))
-    })
+    /// The handler's cancellation: a child of the request's, made on first poll.
+    deadline: Option<Cancellation>,
+    elapsed: bool,
+}
+
+impl<T, F> Future for TimeoutGrpc<F>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    type Output = Result<T, Status>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let deadline = this.deadline.get_or_insert_with(|| {
+            request_cancellation().map_or_else(Cancellation::new, |request| request.child())
+        });
+        let handler = this.handler;
+        if let Poll::Ready(result) =
+            poll_with_request_cancellation(deadline.clone(), || handler.poll(cx))
+        {
+            return Poll::Ready(match result {
+                // The deadline fired first, so the timeout is reported even if the client has
+                // also gone: nobody receives the status then, but metrics and logs record it.
+                Err(status) if *this.elapsed && status.code() == Code::Cancelled => Err(
+                    Status::deadline_exceeded("Request handler timeout exceeded"),
+                ),
+                result => result,
+            });
+        }
+        // A request its client has already left has no deadline left to miss, so the client's
+        // own status stands. Only this future cancels `deadline` alone.
+        if !*this.elapsed && !deadline.is_cancelled() && this.sleep.poll(cx).is_ready() {
+            warn!(
+                timeout_ms = this.duration.as_millis(),
+                "Request handler timeout exceeded, cancelling"
+            );
+            *this.elapsed = true;
+            // Wakes the handler if it waits for cancellation, so it is polled again to see it.
+            deadline.cancel();
+        }
+        Poll::Pending
+    }
 }
 
 pub trait FilterSlowDownExt<T, E> {
@@ -1217,8 +1375,112 @@ impl_filter_slow_down!(
     MetadataError,
     RepositoryError,
     RepositoryMetadataError,
+    ScopeError,
     StateError,
     StoreError,
+);
+
+/// Fails with `CANCELLED` once the request being served has been cancelled, whether or not the
+/// caller has entered the request's execution context yet.
+///
+/// Call it only where returning leaves no partial write behind, as with
+/// [`lore_revision::runtime::check_cancelled`].
+pub fn check_request_cancelled() -> Result<(), Status> {
+    if request_is_cancelled() {
+        return Err(Status::cancelled(Cancelled.to_string()));
+    }
+    Ok(())
+}
+
+/// `stream`, ending once the request being served is cancelled rather than at its next message.
+pub fn until_request_cancelled<S: Stream>(stream: S) -> UntilCancelled<S> {
+    UntilCancelled {
+        stream,
+        cancellation: request_cancellation(),
+        waiting: None,
+        ended: false,
+    }
+}
+
+/// The stream [`until_request_cancelled`] returns. Each poll reads the cancellation's flags
+/// before polling the inner stream, and only an inner stream that is waiting also waits on the
+/// cancellation, so a message costs no lock.
+#[pin_project]
+pub struct UntilCancelled<S> {
+    #[pin]
+    stream: S,
+    cancellation: Option<Cancellation>,
+    #[pin]
+    waiting: Option<WaitForCancellationFutureOwned>,
+    ended: bool,
+}
+
+impl<S: Stream> Stream for UntilCancelled<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<S::Item>> {
+        let mut this = self.project();
+        if *this.ended {
+            return Poll::Ready(None);
+        }
+        if this
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            *this.ended = true;
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(item) = this.stream.poll_next(cx) {
+            *this.ended = item.is_none();
+            return Poll::Ready(item);
+        }
+        let Some(cancellation) = this.cancellation.as_ref() else {
+            return Poll::Pending;
+        };
+        if this.waiting.is_none() {
+            this.waiting.set(Some(cancellation.cancelled()));
+        }
+        if let Some(waiting) = this.waiting.as_pin_mut()
+            && waiting.poll(cx).is_ready()
+        {
+            *this.ended = true;
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+
+pub trait FilterCancelledExt<T, E> {
+    fn filter_cancelled(self) -> Result<Result<T, E>, Status>;
+}
+
+/// Implements [`FilterCancelledExt`] for error sets that declare a `Cancelled` variant: an
+/// operation that stopped because nobody waits for it any more becomes `CANCELLED`, and every
+/// other outcome passes through for the caller to match on.
+macro_rules! impl_filter_cancelled {
+    ($($error:ty),+ $(,)?) => {
+        $(
+            impl<T> FilterCancelledExt<T, $error> for Result<T, $error> {
+                fn filter_cancelled(self) -> Result<Result<T, $error>, Status> {
+                    if let Err(err) = &self
+                        && err.is_cancelled()
+                    {
+                        return Err(Status::cancelled(err.to_string()));
+                    }
+                    Ok(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_filter_cancelled!(
+    BranchError,
+    DiffError,
+    LinkError,
+    RepositoryError,
+    StateError
 );
 
 /// Converts a failed result into `Ok(None)` when `discard` accepts the error,

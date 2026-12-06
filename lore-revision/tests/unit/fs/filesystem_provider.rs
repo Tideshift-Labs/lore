@@ -24,6 +24,7 @@ use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
 use lore_revision::fs::filesystem_provider::test_util::CommittedCalls;
 use lore_revision::fs::filesystem_provider::test_util::HoldCalls;
+use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::filesystem_provider::test_util::StoredCalls;
 use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
@@ -60,6 +61,10 @@ pub struct TestFilesystemProvider {
     pub stale_on_scan: Arc<Mutex<Vec<(String, NodeID)>>>,
     /// Paths each recursive removal was asked for.
     pub removed: Arc<Mutex<Vec<String>>>,
+    /// Paths each removal of an empty directory its operations were asked for.
+    pub empty_directory_removals: Arc<Mutex<Vec<String>>>,
+    /// How many directory creates its operations were asked for.
+    pub directory_creates: Arc<AtomicUsize>,
     identity: TestIdentity,
     /// How many directories its operations read.
     pub directory_reads: Arc<AtomicUsize>,
@@ -75,6 +80,12 @@ pub struct TestFilesystemProvider {
     hold_refuses: bool,
     /// What its operations answer for `case_lookup`.
     case_lookup: CaseLookup,
+    /// The error that refuses each rename its operations are asked for, by the number asked for
+    /// before it ([`TestOperation::refuses_rename`]).
+    refuses_rename: Option<fn(usize) -> Option<FsError>>,
+    /// What its operations await once they answer a call for a path
+    /// ([`TestOperation::path_hook`]).
+    path_hook: Option<PathHook>,
 }
 
 impl TestFilesystemProvider {
@@ -86,6 +97,27 @@ impl TestFilesystemProvider {
     /// says.
     pub fn with_identity(self, identity: TestIdentity) -> TestFilesystemProvider {
         Self { identity, ..self }
+    }
+
+    /// This provider, its operations refusing each rename `refuses_rename` answers an error for,
+    /// by the number of renames the operation was asked for before it, and carrying out the others
+    /// in the directory it reads from.
+    pub fn with_refused_renames(
+        self,
+        refuses_rename: fn(usize) -> Option<FsError>,
+    ) -> TestFilesystemProvider {
+        Self {
+            refuses_rename: Some(refuses_rename),
+            ..self
+        }
+    }
+
+    /// This provider, its operations awaiting `path_hook` once they answer a call for a path.
+    pub fn with_path_hook(self, path_hook: PathHook) -> TestFilesystemProvider {
+        Self {
+            path_hook: Some(path_hook),
+            ..self
+        }
     }
 
     /// The provider, its operations answering `case_lookup` for how a walk finds a name held in
@@ -246,6 +278,8 @@ impl FilesystemProvider for TestFilesystemProvider {
         Ok(Arc::new(InstanceOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 file_info_count: self.file_info_count.clone(),
+                path_hook: self.path_hook.clone(),
+                reads_spellings: false,
                 holds_name_count: self.holds_name_count.clone(),
                 names_folding_count: self.names_folding_count.clone(),
                 finalize_events: self.finalize_events.clone(),
@@ -253,6 +287,7 @@ impl FilesystemProvider for TestFilesystemProvider {
                 write_fails: self.write_fails,
                 file_info_fails: self.file_info_fails,
                 failing_file_infos: Arc::default(),
+                failing_spellings: Arc::default(),
                 content_source_fails: self.content_source_fails,
                 content_source_missing: self.content_source_missing,
                 holds_paths: self.holds_paths,
@@ -269,9 +304,10 @@ impl FilesystemProvider for TestFilesystemProvider {
                 identity: self.identity,
                 case_lookup: self.case_lookup,
                 directory_reads: self.directory_reads.clone(),
-                directory_creates: Arc::default(),
+                directory_creates: self.directory_creates.clone(),
+                empty_directory_removals: self.empty_directory_removals.clone(),
                 rename_count: Arc::default(),
-                refuses_rename: None,
+                refuses_rename: self.refuses_rename,
             }),
             self.holds_state,
         )))
@@ -741,6 +777,7 @@ fn file_information_reads_every_kind_of_stat() {
         len: 7,
         modified,
         mode,
+        reparse_point: false,
     };
     let file = |executable, mtime| FileInfo::File {
         executable,

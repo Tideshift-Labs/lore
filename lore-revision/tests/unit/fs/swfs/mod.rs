@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 mod absent_paths;
+mod across_threads;
+mod cache_contents;
 mod callback_counters;
 mod committed_removals;
+mod described_paths;
 mod fake_frozen;
 mod file;
 mod frozen_files;
 mod frozen_snapshot;
 mod handle_gate;
+mod hold;
 mod keep_unwritten;
 mod listing_fixture;
 mod modified_tree;
@@ -19,6 +23,7 @@ mod operation_lock;
 mod operation_reads;
 mod panic_guard;
 mod paths;
+mod read_files;
 mod realize;
 mod renamed_at_risk;
 mod served_tree;
@@ -26,5 +31,6 @@ mod thaw;
 mod unchanged;
 mod view;
 mod view_content;
+mod view_hides;
 mod view_listing;
 mod view_names;

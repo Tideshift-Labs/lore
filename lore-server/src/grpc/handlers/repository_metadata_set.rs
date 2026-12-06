@@ -38,6 +38,8 @@ use crate::grpc::get_authorization_optional;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
+use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_unmergeable;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -100,6 +102,8 @@ async fn validate_binary_blobs(
     Ok(())
 }
 
+/// `RepositoryService.RepositoryMetadataSet` handler: the compare-and-swap of the repository
+/// metadata pointer, validated and authorized as the `lore.repository.v1` handler's is.
 #[tracing::instrument(name = "RepositoryMetadataSet::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataSetRequest>,
@@ -224,6 +228,24 @@ pub async fn handler(
 
             // Validate read-only fields are unchanged
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+            // FORK-LOCAL (Tideshift): CR-029 answers every auth check, and an
+            // auth-service outage, before the governed prepare. The check above
+            // the prepare already proved what `authorize_unmergeable` asks
+            // (`admin`, or `write` without a token, is
+            // `RepositoryAdministration::Permitted`), so the governed path keeps
+            // only its shape checks and never calls the auth service here.
+            if governed.is_some() {
+                validate_unmergeable(&current_metadata, &proposed_metadata)?;
+            } else {
+                authorize_unmergeable(
+                    &authorizer,
+                    &extensions,
+                    repository_id.into(),
+                    &current_metadata,
+                    &proposed_metadata,
+                )
+                .await?;
+            }
 
             // Validate binary blob references exist
             validate_binary_blobs(repository.clone(), &proposed_metadata).await?;

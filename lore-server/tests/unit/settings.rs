@@ -2984,3 +2984,219 @@ mod quic_settings_slow_send_threshold {
         );
     }
 }
+
+mod auth_service_client_settings {
+    use super::*;
+
+    fn seconds(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).expect("non-zero")
+    }
+
+    #[test]
+    fn an_absent_table_takes_the_defaults() {
+        let server: ServerSettings = toml::from_str("").expect("[server] with no tables");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                connect_timeout_seconds: seconds(5),
+                tcp_keepalive_seconds: seconds(30),
+                http2_keepalive_interval_seconds: seconds(20),
+                http2_keepalive_timeout_seconds: seconds(10),
+                http2_keepalive_while_idle: false,
+            }
+        );
+    }
+
+    #[test]
+    fn each_key_the_table_leaves_out_takes_its_default() {
+        let server: ServerSettings = toml::from_str(
+            "[auth_service_client]\nhttp2_keepalive_interval_seconds = 45\nhttp2_keepalive_while_idle = true",
+        )
+        .expect("[server.auth_service_client] naming two keys");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                http2_keepalive_interval_seconds: seconds(45),
+                http2_keepalive_while_idle: true,
+                ..AuthServiceClientSettings::DEFAULT
+            }
+        );
+    }
+
+    /// A zero would fail every dial, PING without pause, drop a connection at
+    /// its first PING, or fail to set TCP keep-alive, so each duration
+    /// refuses it.
+    #[test]
+    fn a_zero_duration_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 0"))
+                    .expect_err("a zero duration");
+            assert!(err.message().contains("nonzero"), "{key}: {err}");
+        }
+    }
+
+    /// The HTTP/2 client adds each duration to the current instant, so one
+    /// past a day is refused rather than overflowing the clock.
+    #[test]
+    fn a_duration_over_a_day_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 86401"))
+                    .expect_err("a duration over a day");
+            assert!(
+                err.message()
+                    .contains("86401 seconds is more than the 86400 allowed"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duration_of_a_day_is_taken() {
+        let server: ServerSettings =
+            toml::from_str("[auth_service_client]\nhttp2_keepalive_interval_seconds = 86400")
+                .expect("a duration of a day");
+
+        assert_eq!(
+            server.auth_service_client.http2_keepalive_interval_seconds,
+            seconds(86400)
+        );
+    }
+}
+
+/// Settings with the given `[feature]` keys.
+fn settings_with_feature_keys(feature_keys: &str) -> Settings {
+    let config = format!(
+        r#"
+            [server]
+            runtime_shutdown_timeout_seconds = 0
+
+            [immutable_store]
+            mode = "local"
+
+            [mutable_store]
+            mode = "local"
+
+            [feature]
+            {feature_keys}
+        "#
+    );
+    toml::from_str(Box::leak(config.into_boxed_str())).expect("the settings parse")
+}
+
+#[test]
+fn a_branch_list_share_window_up_to_its_maximum_passes_validation() {
+    for keys in [
+        "",
+        "branch_list_share_window_millis = 0",
+        "branch_list_share_window_millis = 60000",
+    ] {
+        validate_feature_config(&settings_with_feature_keys(keys))
+            .unwrap_or_else(|error| panic!("{keys} must validate: {error}"));
+    }
+}
+
+#[test]
+fn a_branch_list_share_window_above_its_maximum_fails_validation() {
+    for keys in [
+        "branch_list_share_window_millis = 60001",
+        "branch_list_share_window_millis = 9223372036854775807",
+    ] {
+        assert!(
+            validate_feature_config(&settings_with_feature_keys(keys)).is_err(),
+            "{keys}"
+        );
+    }
+}
+
+mod branch_push_max_fragment_lookups_in_flight {
+    use lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT;
+
+    use super::*;
+
+    /// Loads the server's settings with `feature_keys` in a `local.toml` beside the built-in
+    /// defaults, as a deployment's configuration directory supplies them, with no environment
+    /// variable that overrides the setting.
+    fn load_with_feature_keys(feature_keys: &str) -> Result<Settings, config::ConfigError> {
+        let config = lore_base::test_util::TempDir::new("lore-server-push-lookups-");
+        fs::write(
+            config.path().join("local.toml"),
+            format!("[feature]\n{feature_keys}\n"),
+        )
+        .expect("the local config is written");
+        temp_env::with_vars_unset(
+            [
+                "LORE__FEATURE__BRANCH_PUSH_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT",
+                "LORE_PLATFORM_REGION",
+            ],
+            || Settings::load(config.path().to_str(), None).map(|(settings, _)| settings),
+        )
+    }
+
+    fn limit(settings: &Settings) -> NonZeroUsize {
+        settings
+            .feature
+            .as_ref()
+            .expect("the built-in settings have a [feature] table")
+            .branch_push_max_fragment_lookups_in_flight()
+    }
+
+    #[test]
+    fn defaults_when_unset() {
+        let settings = load_with_feature_keys("").expect("the settings load");
+        assert_eq!(limit(&settings), DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn takes_the_configured_value() {
+        let settings = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 512")
+            .expect("the settings load");
+        assert_eq!(limit(&settings).get(), 512);
+    }
+
+    #[test]
+    fn refuses_zero() {
+        let Err(error) = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 0")
+        else {
+            panic!("a limit of 0 must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("nonzero"),
+            "the error names the setting and the zero: {error}"
+        );
+    }
+
+    #[test]
+    fn refuses_more_than_a_semaphore_holds() {
+        let keys = format!(
+            "branch_push_max_fragment_lookups_in_flight = {}",
+            tokio::sync::Semaphore::MAX_PERMITS + 1
+        );
+        let Err(error) = load_with_feature_keys(&keys) else {
+            panic!("a limit above the semaphore maximum must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("must be at most"),
+            "the error names the setting and its maximum: {error}"
+        );
+    }
+}

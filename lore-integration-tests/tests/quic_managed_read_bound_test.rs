@@ -143,7 +143,14 @@ mod tests {
             ));
             let _ = GrpcServerBuilder::new()
                 .with_environment(EnvironmentConfig::default())
-                .with_feature(FeatureSettings::default())
+                .with_feature(
+                    FeatureSettings::default(),
+                    lore_server::grpc::revision::v1::branch_list::BranchListReads::new(
+                        lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                        &lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider,
+                    )
+                    .expect("the default window is below the maximum"),
+                )
                 .with_immutable_store(immutable.clone(), immutable, None)
                 .with_mutable_store(mutable)
                 .with_lock_store(None)
@@ -169,6 +176,7 @@ mod tests {
                     false,
                     Arc::new(AllowAllRepositoryAuthorizer),
                     repository_catalog,
+                    lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                 )
                 .expect("jwt verifier")
                 .serve_with_listener(listener, async {

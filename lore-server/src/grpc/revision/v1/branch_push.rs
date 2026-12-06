@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-FileCopyrightText: 2026 Tideshift Labs
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lore_base::lore_spawn;
@@ -87,6 +88,7 @@ pub async fn handler(
     hook_dispatcher: &HookDispatcher,
     history_step_size: u64,
     acceleration: crate::grpc::server::RevisionListAcceleration,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: &impl InstrumentProvider,
     lock_enforcement: Option<&push_lock_guard::PushLockEnforcement>,
     domain_context: Option<&Arc<DomainContext>>,
@@ -97,256 +99,254 @@ pub async fn handler(
     let repository_id = get_repository(request.metadata())?;
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
-    PushReport::new(PushHandler::V1, repository_id)
-        .run(execution, async move |report| {
-            let request_metadata = request.metadata().clone();
-            let request_authorization =
-                crate::grpc::get_authorization_optional(request.extensions());
-            let access = PushAccess::of(&authorizer, request.extensions(), repository_id).await?;
+    PushReport::new(
+        PushHandler::V1,
+        repository_id,
+        max_fragment_lookups_in_flight,
+    )
+    .run(execution, async move |report| {
+        let request_metadata = request.metadata().clone();
+        let request_authorization = crate::grpc::get_authorization_optional(request.extensions());
+        let access = PushAccess::of(&authorizer, request.extensions(), repository_id).await?;
 
-            let client_ip: Option<String> = extract_client_ip(&request).map(|ip| ip.to_string());
-            let req = request.into_inner();
+        let client_ip: Option<String> = extract_client_ip(&request).map(|ip| ip.to_string());
+        let req = request.into_inner();
 
-            // FORK-LOCAL (Tideshift, CR-029): the one shared reader of the
-            // domain-operation headers.
-            let admitted = admit_at_entry(
-                domain_context,
-                &request_metadata,
-                request_authorization.as_ref(),
-                GovernedScope::TargetRepository {
-                    repository_id: repository_id.data(),
-                },
-            )?;
-            let branch_id = BranchId::from(req.id);
-            let revision = Hash::from(req.revision_signature);
-            let force = req.force;
-            let fast_forward_merge = req.fast_forward_merge;
-            report.set_target(branch_id, revision);
+        // FORK-LOCAL (Tideshift, CR-029): the one shared reader of the
+        // domain-operation headers.
+        let admitted = admit_at_entry(
+            domain_context,
+            &request_metadata,
+            request_authorization.as_ref(),
+            GovernedScope::TargetRepository {
+                repository_id: repository_id.data(),
+            },
+        )?;
+        let branch_id = BranchId::from(req.id);
+        let revision = Hash::from(req.revision_signature);
+        let force = req.force;
+        let fast_forward_merge = req.fast_forward_merge;
+        report.set_target(branch_id, revision);
 
-            // Request validation precedes witness capture: a zero-revision request is
-            // malformed, not a CR-019 bypass, and must not pay for a database read
-            // before it is rejected (INV-EE P2-10).
-            if revision.is_zero() {
-                info!("Invalid branch push request, revision_signature is zero");
-                return Err(carried_push_preparation_error(
-                    admitted.as_ref(),
-                    Status::invalid_argument("revision_signature must be non-zero"),
-                ));
-            }
-
-            let fenced_coordinator =
-                domain_context.and_then(|domain| domain.lock_coordinator().cloned());
-            let governed_push = prepare_governed_push(
-                domain_context,
-                admitted,
-                repository_id,
-                branch_id,
-                revision,
-                force,
-                fast_forward_merge,
-            )
-            .await?;
-
-            debug!(
-                {REVISION} = %revision,
-                ?access,
-                {BRANCH_ID} = %branch_id,
-                force,
-                fast_forward_merge,
-                "Handling branch push request",
-            );
-
-            // The fast-forward merge must build the same revision whoever pushes; narrowing its
-            // diff to the pusher's reads would change it.
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                repository_id,
-                allow_all_repositories(),
+        // Request validation precedes witness capture: a zero-revision request is
+        // malformed, not a CR-019 bypass, and must not pay for a database read
+        // before it is rejected (INV-EE P2-10).
+        if revision.is_zero() {
+            info!("Invalid branch push request, revision_signature is zero");
+            return Err(carried_push_preparation_error(
+                admitted.as_ref(),
+                Status::invalid_argument("revision_signature must be non-zero"),
             ));
-            let repository_id: RepositoryId = repository.id;
+        }
 
-            // FORK-LOCAL (Tideshift, CR-019/CR-029/CR-030): everything from the
-            // branch read to the publication is one result, so a governed push's
-            // refusal is settled against its publication receipt before it is
-            // answered. See the shared v0 handler.
-            let admitted_push = async {
-                let (branch_metadata, loaded) =
-                    load_branch_and_head(repository.clone(), branch_id, revision).await;
-                let branch_metadata = branch_metadata?;
+        let fenced_coordinator =
+            domain_context.and_then(|domain| domain.lock_coordinator().cloned());
+        let governed_push = prepare_governed_push(
+            domain_context,
+            admitted,
+            repository_id,
+            branch_id,
+            revision,
+            force,
+            fast_forward_merge,
+        )
+        .await?;
 
-                let mut ctx_builder = HookContext::builder()
-                    .correlation_id(correlation_id.clone())
-                    .hook_point(HookPoint::BranchPush)
-                    .repository(repository_id)
-                    .user(user_id.clone())
-                    .branch(branch_id)
-                    .revision(revision)
-                    .metadata(
-                        METADATA_BRANCH_NAME,
-                        branch::name(&branch_metadata).unwrap_or_default(),
-                    )
-                    .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string());
+        debug!(
+            {REVISION} = %revision,
+            ?access,
+            {BRANCH_ID} = %branch_id,
+            force,
+            fast_forward_merge,
+            "Handling branch push request",
+        );
 
-                if let Some(ip) = client_ip {
-                    ctx_builder = ctx_builder.metadata("client_ip", ip);
-                }
+        // The fast-forward merge must build the same revision whoever pushes; narrowing its
+        // diff to the pusher's reads would change it.
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            repository_id,
+            allow_all_repositories(),
+        ));
+        let repository_id: RepositoryId = repository.id;
 
-                let hook_ctx = ctx_builder.build();
+        // FORK-LOCAL (Tideshift, CR-019/CR-029/CR-030): everything from the
+        // branch read to the publication is one result, so a governed push's
+        // refusal is settled against its publication receipt before it is
+        // answered. See the shared v0 handler.
+        let admitted_push = async {
+            let (branch_metadata, loaded) =
+                load_branch_and_head(repository.clone(), branch_id, revision).await;
+            let branch_metadata = branch_metadata?;
 
-                hook_dispatcher
-                    .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
-                    .await
-                    .map_err(hook_error_to_status)?;
+            let mut ctx_builder = HookContext::builder()
+                .correlation_id(correlation_id.clone())
+                .hook_point(HookPoint::BranchPush)
+                .repository(repository_id)
+                .user(user_id.clone())
+                .branch(branch_id)
+                .revision(revision)
+                .metadata(
+                    METADATA_BRANCH_NAME,
+                    branch::name(&branch_metadata).unwrap_or_default(),
+                )
+                .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string());
 
-                // On a fenced cell the coordinator checks every push, governed or
-                // not, because it is the only authority holding a lock's verified
-                // owner pair; off a fenced cell CR-019's opt-in guard applies.
-                if let Some(coordinator) = fenced_coordinator.as_ref() {
-                    let pusher = match governed_push.as_ref() {
-                        Some(governed) => governed.owner.clone(),
-                        None => {
-                            push_lock_guard::verified_push_owner(request_authorization.as_ref())?
-                        }
-                    };
-                    enforce_fenced_locks(
-                        coordinator,
-                        repository.clone(),
-                        branch_id,
-                        revision,
-                        &pusher,
-                    )
-                    .await?;
-                } else if let Some(enforcement) = lock_enforcement {
-                    let pusher =
-                        push_lock_guard::verified_push_owner(request_authorization.as_ref())?;
-                    push_lock_guard::enforce_push_locks(
-                        repository.clone(),
-                        enforcement,
-                        branch_id,
-                        revision,
-                        &pusher,
-                    )
-                    .await?;
-                }
-                Ok::<_, Status>((branch_metadata, loaded, hook_ctx))
-            }
-            .await;
-
-            let (pushed, hook_ctx, repository_metadata) = match admitted_push {
-                Ok((branch_metadata, loaded, hook_ctx)) => {
-                    let (pushed, repository_metadata) = tokio::join!(
-                        async {
-                            let pushed = push_loaded(
-                                repository.clone(),
-                                local_tier.as_ref(),
-                                branch_id,
-                                revision,
-                                access,
-                                force,
-                                fast_forward_merge,
-                                history_step_size,
-                                acceleration,
-                                branch_metadata,
-                                loaded,
-                                governed_push.as_ref(),
-                                &mut *report,
-                            )
-                            .await;
-                            report.enter(PushPhase::Respond);
-                            pushed
-                        },
-                        load_response_repository_metadata(hook_dispatcher, repository.clone()),
-                    );
-                    (pushed, Some(hook_ctx), repository_metadata)
-                }
-                Err(status) => {
-                    report.enter(PushPhase::Respond);
-                    (Err(status), None, None)
-                }
-            };
-            let PushResult {
-                success,
-                advanced,
-                fast_forward_merged,
-                revision: resulting_revision,
-                revision_number,
-                branch_name,
-            } = settle_governed_push(governed_push.as_ref(), pushed).await?;
-
-            // A successful no-op push (the current head again) is answered but
-            // emits no push side effect: Lorehub reads a hook as a real branch
-            // transition.
-            if advanced {
-                instrument_provider
-                    .counter("num_branches_pushed")
-                    .add(1, &[]);
+            if let Some(ip) = client_ip {
+                ctx_builder = ctx_builder.metadata("client_ip", ip);
             }
 
-            if !success {
-                let detail = if fast_forward_merge {
-                    format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
-                } else {
-                    format!(
-                        "Branch push is not a fast-forward; branch latest: {resulting_revision}"
-                    )
+            let hook_ctx = ctx_builder.build();
+
+            hook_dispatcher
+                .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
+                .await
+                .map_err(hook_error_to_status)?;
+
+            // On a fenced cell the coordinator checks every push, governed or
+            // not, because it is the only authority holding a lock's verified
+            // owner pair; off a fenced cell CR-019's opt-in guard applies.
+            if let Some(coordinator) = fenced_coordinator.as_ref() {
+                let pusher = match governed_push.as_ref() {
+                    Some(governed) => governed.owner.clone(),
+                    None => push_lock_guard::verified_push_owner(request_authorization.as_ref())?,
                 };
-                debug!(
-                    {BRANCH_ID} = %branch_id,
-                    branch_latest = %resulting_revision,
-                    fast_forward_merge,
-                    "Branch push rejected",
+                enforce_fenced_locks(
+                    coordinator,
+                    repository.clone(),
+                    branch_id,
+                    revision,
+                    &pusher,
+                )
+                .await?;
+            } else if let Some(enforcement) = lock_enforcement {
+                let pusher = push_lock_guard::verified_push_owner(request_authorization.as_ref())?;
+                push_lock_guard::enforce_push_locks(
+                    repository.clone(),
+                    enforcement,
+                    branch_id,
+                    revision,
+                    &pusher,
+                )
+                .await?;
+            }
+            Ok::<_, Status>((branch_metadata, loaded, hook_ctx))
+        }
+        .await;
+
+        let (pushed, hook_ctx, repository_metadata) = match admitted_push {
+            Ok((branch_metadata, loaded, hook_ctx)) => {
+                let (pushed, repository_metadata) = tokio::join!(
+                    async {
+                        let pushed = push_loaded(
+                            repository.clone(),
+                            local_tier.as_ref(),
+                            branch_id,
+                            revision,
+                            access,
+                            force,
+                            fast_forward_merge,
+                            history_step_size,
+                            acceleration,
+                            branch_metadata,
+                            loaded,
+                            governed_push.as_ref(),
+                            &mut *report,
+                        )
+                        .await;
+                        report.enter(PushPhase::Respond);
+                        pushed
+                    },
+                    load_response_repository_metadata(hook_dispatcher, repository.clone()),
                 );
-                return Err(branch_advanced_status(resulting_revision, detail));
+                (pushed, Some(hook_ctx), repository_metadata)
             }
-
-            if advanced && let Some(mut hook_ctx) = hook_ctx {
-                lore_spawn!({
-                    let user_id = user_id.clone();
-                    async move {
-                        notification
-                            .branch_pushed(
-                                repository_id,
-                                branch_id,
-                                &user_id,
-                                resulting_revision,
-                                revision_number,
-                            )
-                            .instrument(span!(Level::DEBUG, "publish_notification"))
-                            .await;
-                    }
-                    .in_current_span()
-                });
-
-                hook_ctx.set_revision_number(revision_number);
-                hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
+            Err(status) => {
+                report.enter(PushPhase::Respond);
+                (Err(status), None, None)
             }
+        };
+        let PushResult {
+            success,
+            advanced,
+            fast_forward_merged,
+            revision: resulting_revision,
+            revision_number,
+            branch_name,
+        } = settle_governed_push(governed_push.as_ref(), pushed).await?;
 
-            let message = dispatch_response_message(
-                hook_dispatcher,
-                &correlation_id,
-                &user_id,
-                repository_id,
-                branch_id,
-                &branch_name,
-                resulting_revision,
-                repository_metadata.as_ref(),
-            );
+        // A successful no-op push (the current head again) is answered but
+        // emits no push side effect: Lorehub reads a hook as a real branch
+        // transition.
+        if advanced {
+            instrument_provider
+                .counter("num_branches_pushed")
+                .add(1, &[]);
+        }
 
+        if !success {
+            let detail = if fast_forward_merge {
+                format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
+            } else {
+                format!("Branch push is not a fast-forward; branch latest: {resulting_revision}")
+            };
             debug!(
                 {BRANCH_ID} = %branch_id,
-                {REVISION} = %resulting_revision,
-                revision_number,
-                fast_forward_merged,
-                "Branch push response",
+                branch_latest = %resulting_revision,
+                fast_forward_merge,
+                "Branch push rejected",
             );
+            return Err(branch_advanced_status(resulting_revision, detail));
+        }
 
-            Ok(Response::new(BranchPushResponse {
-                revision_signature: resulting_revision.into(),
-                revision_number,
-                fast_forward_merged,
-                message,
-            }))
-        })
-        .await
+        if advanced && let Some(mut hook_ctx) = hook_ctx {
+            lore_spawn!({
+                let user_id = user_id.clone();
+                async move {
+                    notification
+                        .branch_pushed(
+                            repository_id,
+                            branch_id,
+                            &user_id,
+                            resulting_revision,
+                            revision_number,
+                        )
+                        .instrument(span!(Level::DEBUG, "publish_notification"))
+                        .await;
+                }
+                .in_current_span()
+            });
+
+            hook_ctx.set_revision_number(revision_number);
+            hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
+        }
+
+        let message = dispatch_response_message(
+            hook_dispatcher,
+            &correlation_id,
+            &user_id,
+            repository_id,
+            branch_id,
+            &branch_name,
+            resulting_revision,
+            repository_metadata.as_ref(),
+        );
+
+        debug!(
+            {BRANCH_ID} = %branch_id,
+            {REVISION} = %resulting_revision,
+            revision_number,
+            fast_forward_merged,
+            "Branch push response",
+        );
+
+        Ok(Response::new(BranchPushResponse {
+            revision_signature: resulting_revision.into(),
+            revision_number,
+            fast_forward_merged,
+            message,
+        }))
+    })
+    .await
 }

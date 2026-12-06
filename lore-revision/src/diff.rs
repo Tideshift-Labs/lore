@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 
 use crate::change;
 use crate::change::NodeChange;
+use crate::errors::Cancelled;
 use crate::errors::InvalidArguments;
 use crate::errors::OutcomeUnknown;
 use crate::errors::SlowDown;
@@ -28,6 +29,7 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum DiffError {
+    Cancelled,
     InvalidArguments,
     /// A dispatched mutable request whose outcome is not known (WP-120).
     ///
@@ -183,11 +185,11 @@ async fn diff_filesystem_paths_in(
             let mut exists_in_state = false;
             let mut exists_in_filesystem = false;
 
-            let node_link = state_from
-                .find_node_link(repository.clone(), path.as_str())
+            let found = state_from
+                .locate_node(repository.clone(), path.as_str())
                 .await
                 .unwrap_or_default();
-            if node_link.is_valid() {
+            if found.is_valid() {
                 exists_in_state = true;
             } else {
                 let repository_path = path.clone();

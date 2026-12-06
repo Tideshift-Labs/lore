@@ -9,8 +9,6 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::BucketVersioningStatus;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-use lore_aws::aws_error::is_retryable_sdk_error;
-use lore_aws::net_http_client::HttpRequestAttemptCounter;
 use lore_fragment_provider::FragmentDirectPutPort;
 use lore_fragment_provider::FragmentDirectPutRequest;
 use lore_fragment_provider::FragmentGetExchange;
@@ -25,6 +23,8 @@ use lore_fragment_provider::FragmentTransportResponse;
 use lore_fragment_provider::ProviderAttemptOutcome;
 
 use super::immutable_store::PostgresFragmentTransportConfigError;
+use crate::s3_sdk::aws_error::is_retryable_sdk_error;
+use crate::s3_sdk::net_http_client::HttpRequestAttemptCounter;
 
 #[cfg(test)]
 mod tests;

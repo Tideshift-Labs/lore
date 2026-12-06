@@ -228,8 +228,9 @@ async fn test_handle_cas_on_nonexistent_key() {
         .await;
 }
 
-/// Repository and branch metadata and a branch's latest pointer are written
-/// only through requests that validate the write; a compare-and-swap through
+/// Repository and branch metadata, a branch's latest pointer, and scope
+/// metadata and name mappings are written only through requests that validate
+/// the write; a compare-and-swap through
 /// the generic path would skip that, so it is refused and the stored value is
 /// left as it was.
 #[tokio::test]
@@ -243,6 +244,8 @@ async fn rejects_key_types_with_a_dedicated_write_request() {
         KeyType::RepositoryMetadata,
         KeyType::BranchMetadata,
         KeyType::BranchLatestPointer,
+        KeyType::ScopeMetadata,
+        KeyType::ScopeId,
     ] {
         let context = Arc::new(AttributeMap::default());
         context.insert(repository);
@@ -268,16 +271,28 @@ async fn rejects_key_types_with_a_dedicated_write_request() {
                     .handle_mutable(context, mutable_store.clone())
                     .await
                     .expect_err("a protected key type must be refused on the generic path");
-                // Fork: protected keys are refused with DomainKeyRefused, not InvalidArgument.
-                let MessageHandleError::DomainKeyRefused(refused) = error else {
-                    panic!("{key_type:?} must be refused as DomainKeyRefused, got {error:?}");
-                };
-                assert_eq!(refused, key_type);
-                let reason = MessageHandleError::DomainKeyRefused(refused).to_string();
-                assert!(
-                    reason.contains(&format!("{key_type:?}")),
-                    "the reason must name {key_type:?}, got {reason:?}"
-                );
+                // Fork: domain-owned keys are refused with DomainKeyRefused. Scope keys are not
+                // domain-owned (`lore-postgres/src/domain/bypass.rs`, 2026-12 sync ruling d), so
+                // upstream's `InvalidArgument` refusal stands for them.
+                if matches!(key_type, KeyType::ScopeMetadata | KeyType::ScopeId) {
+                    let MessageHandleError::InvalidArgument(reason) = error else {
+                        panic!("{key_type:?} must be refused as InvalidArgument, got {error:?}");
+                    };
+                    assert!(
+                        reason.contains(&format!("{key_type:?}")),
+                        "the reason must name {key_type:?}, got {reason:?}"
+                    );
+                } else {
+                    let MessageHandleError::DomainKeyRefused(refused) = error else {
+                        panic!("{key_type:?} must be refused as DomainKeyRefused, got {error:?}");
+                    };
+                    assert_eq!(refused, key_type);
+                    let reason = MessageHandleError::DomainKeyRefused(refused).to_string();
+                    assert!(
+                        reason.contains(&format!("{key_type:?}")),
+                        "the reason must name {key_type:?}, got {reason:?}"
+                    );
+                }
 
                 let loaded = mutable_store
                     .load(repository, key, key_type)

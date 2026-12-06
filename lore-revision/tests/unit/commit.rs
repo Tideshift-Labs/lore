@@ -291,8 +291,7 @@ async fn commit_files_and_rehash_wrapper_forwards_callers_modified_times() {
                     write_token.share(),
                     state_staged.clone(),
                     BasedOn::FirstParent,
-                    RelativePath::new(),
-                    ROOT_NODE,
+                    vec![(RelativePath::new(), ROOT_NODE)],
                     metadata,
                     Arc::new(HashMap::new()),
                     branch_id,
@@ -301,6 +300,7 @@ async fn commit_files_and_rehash_wrapper_forwards_callers_modified_times() {
                     CommitStats::new(),
                     execution_context().globals().event_interval(),
                     None,
+                    Arc::<LinkCommits>::default(),
                 )
                 .await
             })

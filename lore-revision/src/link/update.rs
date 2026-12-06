@@ -163,6 +163,19 @@ pub(crate) async fn update(
         return Ok(());
     }
 
+    let holders = chain.holder_ids();
+    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
+    let link_state = State::deserialize(link.clone(), link_revision)
+        .await
+        .forward_with::<LinkError, _>(unreachable)?;
+    Box::pin(link::refuse_link_cycle(
+        &link,
+        &link_state,
+        &holders,
+        &link_path,
+    ))
+    .await?;
+
     let moved = link::repin_repository(
         &inner_state,
         inner_repository.clone(),
@@ -172,13 +185,6 @@ pub(crate) async fn update(
     )
     .await
     .forward::<LinkError>("Failed to update link")?;
-    if moved.is_empty() {
-        // Only the branch changes, so nothing below reads the pin; reading it here still refuses
-        // a repository the user can't reach.
-        State::deserialize(link.clone(), link_revision)
-            .await
-            .forward_with::<LinkError, _>(unreachable)?;
-    }
 
     let mut pins = Vec::with_capacity(moved.len());
     let mut mount_paths = Vec::with_capacity(rows.len());
@@ -207,7 +213,7 @@ pub(crate) async fn update(
             .iter()
             .find(|mount| mount.link_node == row.local_node())
         {
-            pins.push(mount.pin(mount_path.clone()));
+            pins.push((link.clone(), mount.pin(mount_path.clone())));
         }
         mount_paths.push(mount_path);
     }
@@ -215,19 +221,12 @@ pub(crate) async fn update(
     // The staged state is stored before the operation that realizes the new pin finalizes: an
     // SWFS instance serves the link from what is stored then (ADR-00042).
     with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
-        futures::future::try_join_all(pins.iter().map(|pin| {
-            link::realize_resolved_link_pin_in_operation(
-                &operation,
-                repository.clone(),
-                link.clone(),
-                pin,
-                false,
-            )
-        }))
-        .await?;
+        link::realize_resolved_link_pins_in_operation(&operation, repository.clone(), &pins)
+            .await?;
 
         // Fold nested link revisions up into the top-level state (no-op if flat).
         link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
+        link::serve_outermost_link(&operation, &chain).await?;
 
         state_staged.reparent_onto(state_current.revision());
 

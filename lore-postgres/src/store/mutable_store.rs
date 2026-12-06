@@ -154,6 +154,12 @@ impl MutableStore for PostgresMutableStore {
         Ok(None)
     }
 
+    /// The key as given: a row keeps the key type in its own `key_type` column, so the key
+    /// `list` reports is the key the caller stored.
+    fn stored_typed_key(&self, key: Hash, _key_type: KeyType) -> Hash {
+        key
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     async fn load(
         self: Arc<Self>,
@@ -298,6 +304,8 @@ impl MutableStore for PostgresMutableStore {
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        // This store has no cheaper read, so it reads strongly (trait contract).
+        _consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         let _t = self.instruments.start("list", self.pool.status());
         let client = self.pool.get().await.map_err(pool_err)?;

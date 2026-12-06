@@ -170,7 +170,12 @@ fn resource_grants_authorizer() -> Arc<dyn RepositoryAuthorizer> {
         "jwt_issuer = \"https://auth.example.com\"\njwt_audience = [\"lore\"]\nresource_claim = \"resources\"",
     )
     .unwrap();
-    lore_server::authnz::repository_authorizer::repository_authorizer(Some(&auth), None).unwrap()
+    lore_server::authnz::repository_authorizer::repository_authorizer(
+        Some(&auth),
+        None,
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .unwrap()
 }
 
 /// PUTs [`PAYLOAD`] under `ResourceGrants`. `bearer` gets the repository the

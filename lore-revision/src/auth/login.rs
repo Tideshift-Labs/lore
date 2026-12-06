@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::auth::LoreAuthPendingEventData;
 use crate::auth::LoreAuthUrlEventData;
-use crate::auth::userinfo::session_valid;
+use crate::auth::userinfo::token_session_valid;
 use crate::errors::AddressNotFound;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
@@ -41,8 +41,6 @@ use crate::errors::Oversized;
 use crate::errors::SlowDown;
 use crate::errors::TokenNotFound;
 use crate::event;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_info;
@@ -67,23 +65,6 @@ pub enum LoginError {
     OutcomeUnknown,
 }
 
-impl EventError for LoginError {
-    fn translated(&self) -> LoreError {
-        match self {
-            LoginError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            LoginError::Disconnected(_) => LoreError::Connection,
-            LoginError::SlowDown(_) => LoreError::SlowDown,
-            LoginError::Oversized(_) => LoreError::Oversized,
-            LoginError::NotFound(_) => LoreError::NotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 #[error_set]
 pub enum InteractiveLoginError {
     Disconnected,
@@ -102,23 +83,6 @@ pub enum InteractiveLoginError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for InteractiveLoginError {
-    fn translated(&self) -> LoreError {
-        match self {
-            InteractiveLoginError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            InteractiveLoginError::Disconnected(_) => LoreError::Connection,
-            InteractiveLoginError::SlowDown(_) => LoreError::SlowDown,
-            InteractiveLoginError::Oversized(_) => LoreError::Oversized,
-            InteractiveLoginError::NotFound(_) => LoreError::NotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn select_auth_path(environment: &EnvironmentConfig) -> Result<Selected, ProtocolError> {
@@ -192,7 +156,7 @@ async fn store_authentication(
     .forward::<LoginError>("verifying JWT usage for remote")?;
 
     if !execution_context().globals().dry_run() {
-        token_store::store_user_token_and_refresh_token(
+        token_store::store_user_token_and_refresh_token_with_receipt(
             auth_url,
             user_info.id.as_str(),
             &authn.token,
@@ -200,6 +164,7 @@ async fn store_authentication(
             authn.refresh_token.as_deref(),
             authn.refresh_expires_ms,
             authn.scope.as_deref(),
+            token_store::TokenReceipt::now(authn.lifetime_ms),
         )
         .await
         .forward::<LoginError>("storing authentication credentials")?;
@@ -268,7 +233,9 @@ pub(crate) async fn with_token(
 
         if let Some(user_info) = lore_credential::user_info_from_token(token.to_string()) {
             if !execution_context().globals().dry_run() {
-                token_store::store_user_token_and_refresh_token(
+                // Externally supplied tokens may already be aged, so omit receipt metadata and
+                // fall back to the token's `exp` claim.
+                token_store::store_user_token_and_refresh_token_with_receipt(
                     auth_url.as_str(),
                     user_info.id.as_str(),
                     token,
@@ -276,6 +243,7 @@ pub(crate) async fn with_token(
                     None,
                     0,
                     None,
+                    token_store::TokenReceipt::default(),
                 )
                 .await
                 .forward::<LoginError>("storing user token")?;
@@ -452,7 +420,7 @@ pub async fn interactive(
 
     lore_debug!("Auth successful");
     if !execution_context().globals().dry_run() {
-        token_store::store_user_token_and_refresh_token(
+        token_store::store_user_token_and_refresh_token_with_receipt(
             auth_url.as_str(),
             authn.user_id.as_str(),
             authn.token.as_str(),
@@ -460,6 +428,7 @@ pub async fn interactive(
             authn.refresh_token.as_deref(),
             authn.refresh_expires_ms,
             authn.scope.as_deref(),
+            token_store::TokenReceipt::now(authn.lifetime_ms),
         )
         .await
         .forward::<InteractiveLoginError>("storing authentication credentials")?;
@@ -507,7 +476,7 @@ async fn valid_stored_login(auth_url: &str, remote_domain: String) -> Option<Use
     )
     .await?;
     let refresh_expires = token_store::load_refresh_expires(auth_url, &identity).await;
-    session_valid(user_info.expires, refresh_expires).then_some(user_info)
+    token_session_valid(&user_info, refresh_expires).then_some(user_info)
 }
 
 /// Polls `session` until the user approves it, at the cadence the session

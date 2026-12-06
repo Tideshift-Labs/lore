@@ -5,12 +5,14 @@
 //!
 //! The call checks its arguments and the creator before any read. Before it creates anything, it
 //! reads at each location where the new branch starts ([`parent_at`]) and whether its name is
-//! unclaimed there ([`name_free_at`]). Each answers a [`PreCheck`]: a failed read fails the
-//! location, and a refusal stops the call before it starts work at any location. [`settle`] takes
-//! the branch point and the stack from what the locations answered. The call then creates the
-//! branch with a new id at the remote, through Lore Server's create, and in the local store, through
-//! [`branch::create_record`], and each location reports the record it created and ends with its
-//! location complete event. A failure at the remote stops the call before the local store.
+//! unclaimed there ([`name_free_at`]), and at the remote whether it holds live a scope the call
+//! names ([`live_scope_at`]). Each answers a [`PreCheck`]: a failed read fails the location, and a
+//! refusal stops the call before it starts work at any location. [`settle`] takes the branch point
+//! and the stack from what the locations answered, and a refusal it reports comes before the
+//! scope's. The call then creates the branch with a new id at the remote, through Lore Server's
+//! create, and in the local store, through [`branch::create_record`], and each location reports the
+//! record it created and ends with its location complete event. A failure at the remote stops the
+//! call before the local store.
 
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ use lore_base::types::BranchPoint;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_base::types::ScopeId;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch;
@@ -32,6 +35,7 @@ use lore_revision::lore::execution_context;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::scope;
 use lore_revision::util::time::timestamp;
 use lore_transport::BranchRecord;
 use lore_transport::ProtocolError;
@@ -65,7 +69,16 @@ use crate::storage::store::StoreInternal;
 
 /// Arguments for `lore_revision_graph_branch_create`.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(branch_create_impl)]
 pub struct LoreRevisionGraphBranchCreateArgs {
     /// Caller-chosen id echoed back in every event this surface defines for the call. Separate
@@ -83,6 +96,10 @@ pub struct LoreRevisionGraphBranchCreateArgs {
     /// The revision the new branch starts at. A hash makes the revision's own branch the parent,
     /// and a branch makes that branch the parent, at its latest or at the revision number given.
     pub from: LoreRevisionIdentifier,
+    /// The id of the scope the new branch is created in, which the remote must hold live. Zero
+    /// names none, and the remote has the branch inherit its scope. A call that names a scope must
+    /// create the branch at the remote.
+    pub scope: ScopeId,
 }
 
 /// Where a new branch starts at one location, as [`parent_at`] reads it.
@@ -481,8 +498,13 @@ fn branch_create_impl(
             let mut creator = call_creator(&store).await;
             check_creator(&creator)?;
             let locations = locations(&store, per_call)?;
+            if !args.scope.is_zero() && locations.remote().is_none() {
+                return Err(RevisionGraphError::invalid(
+                    "a scope can only be named where the call creates the branch at the remote",
+                ));
+            }
             let name = args.name.as_str();
-            let (remote, remote_checked) = match locations.remote() {
+            let (remote, remote_checked, live) = match locations.remote() {
                 Some(endpoint) => {
                     let reached = remote_revision_service(&store, args.repository, endpoint).await;
                     let (ctx, service) = ended_at(args.id, LoreBranchLocation::Remote, reached)?;
@@ -490,11 +512,15 @@ fn branch_create_impl(
                         creator = connection_identity(&ctx).await;
                         check_creator(&creator)?;
                     }
-                    let checked = check_at(&ctx, Some(&service), form, name).await;
+                    let (checked, live) = tokio::join!(
+                        check_at(&ctx, Some(&service), form, name),
+                        live_scope_at(&ctx, args.scope)
+                    );
                     let checked = ended_at(args.id, LoreBranchLocation::Remote, checked)?;
-                    (Some((ctx, service)), Some(checked))
+                    let live = ended_at(args.id, LoreBranchLocation::Remote, live)?;
+                    (Some((ctx, service)), Some(checked), live)
                 }
-                None => (None, None),
+                None => (None, None, Ok(())),
             };
             let local = if locations.local() {
                 let ctx = local_write_context(&store, args.repository);
@@ -506,6 +532,7 @@ fn branch_create_impl(
             };
             let (local, local_checked) = local.unzip();
             let settled = settle(form, remote_checked, local_checked)?;
+            live?;
             let category = match args.category.as_str() {
                 "" => branch::default_category(),
                 category => category,
@@ -518,12 +545,16 @@ fn branch_create_impl(
                 created: timestamp(),
                 branch_point: settled.branch_point,
                 stack: settled.stack,
+                scope: (!args.scope.is_zero()).then_some(args.scope),
             };
             let status = if let Some((_, service)) = &remote {
                 new.creator = creator;
                 let created = create_remote(service.as_ref(), &new).await;
                 let record = ended_at(args.id, LoreBranchLocation::Remote, created)?;
                 new.creator.clone_from(&record.creator);
+                if new.scope.is_none() {
+                    new.scope = record.scope;
+                }
                 let records = emit_branch(
                     args.id,
                     LoreBranchLocation::Remote,
@@ -563,6 +594,10 @@ struct NewBranch<'a> {
     created: u64,
     branch_point: Hash,
     stack: Vec<BranchPoint>,
+    /// The scope the call names, which the remote's create names, and otherwise the scope the
+    /// remote assigned the branch. The local record records it. `None` where the call names none
+    /// and the remote assigns none or isn't reached.
+    scope: Option<ScopeId>,
 }
 
 /// The revision `args` starts the new branch from, after checking the arguments, as a create does
@@ -647,15 +682,49 @@ async fn check_at(
     })
 }
 
+/// Whether the remote holds live `named`, the scope a create names, as its repository service
+/// answers through `ctx`, the remote's read context ([`scope::remote::get`]). A zero `named`, which
+/// names no scope, passes.
+///
+/// # Errors
+///
+/// A failed request fails the location. The refusal is `InvalidArguments` for a scope the remote
+/// doesn't hold, or holds archived.
+async fn live_scope_at(ctx: &RepositoryContext, named: ScopeId) -> PreCheck<()> {
+    if named.is_zero() {
+        return Ok(Ok(()));
+    }
+    let not_live = || {
+        RevisionGraphError::invalid(format!(
+            "the scope {named} is not a live scope of the repository"
+        ))
+    };
+    match scope::remote::get(ctx, named).await {
+        Ok(found) if !found.archived => Ok(Ok(())),
+        Ok(_) => Ok(Err(not_live())),
+        Err(err) if err.is_not_found() => Ok(Err(not_live())),
+        Err(err) => Err(err)
+            .forward_any::<RevisionGraphError>("looking up the scope the branch is created in"),
+    }
+}
+
 /// Creates `new` at the remote with `service`, its revision service, and answers the record the
-/// remote holds. A refusal is read with a query of the name, as [`classify_create_refusal`] reads
-/// it.
+/// remote holds. The create names the scope `new` holds, and where it holds none the remote has the
+/// branch inherit one. A refusal is read with a query of the name, as [`classify_create_refusal`]
+/// reads it.
 async fn create_remote(
     service: &dyn Revision,
     new: &NewBranch<'_>,
 ) -> Result<BranchRecord, RevisionGraphError> {
     let refusal = match service
-        .branch_create(new.id, new.name, new.category, &new.creator, &new.stack)
+        .branch_create(
+            new.id,
+            new.name,
+            new.category,
+            &new.creator,
+            &new.stack,
+            new.scope,
+        )
         .await
     {
         Ok(record) => return Ok(record),
@@ -725,6 +794,7 @@ async fn create_local(
         &new.creator,
         new.created,
         new.stack.clone(),
+        new.scope,
         new.branch_point,
         status,
         name_expected,

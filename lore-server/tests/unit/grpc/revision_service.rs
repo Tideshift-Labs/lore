@@ -41,6 +41,7 @@ fn service_with(
         enforce,
         None,
         None,
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
     )
 }
 

@@ -4,9 +4,8 @@ import os
 
 import pytest
 from error_types import LocalModificationsError
-from link_helpers import DEFAULT_PARENT_FILE, make_parent_with_link
-
-from lore import Lore
+from link_helpers import make_parent_with_link, mount_listing
+from test_utils import read_text, registered_links
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -14,7 +13,14 @@ pytestmark = pytest.mark.own_vfs(
 
 
 @pytest.mark.smoke
-def test_link_remove_keeps_uncommitted_local_edit(new_lore_repo):
+@pytest.mark.parametrize(
+    "staged, mount",
+    [(False, "libs/shared"), (True, "libs/shared"), (False, "libs/SHARED")],
+    ids=["unstaged", "staged", "case-differs"],
+)
+def test_link_remove_keeps_local_edit(new_lore_repo, staged, mount):
+    """`link remove` is refused while a file under the mount holds a local edit, staged or
+    not, however the mount's case is spelled: unlinking would take the edit with it."""
     link_path = "libs/shared"
     edited_file = f"{link_path}/deep/inner.txt"
     parent_repo, _link_repo = make_parent_with_link(
@@ -22,35 +28,16 @@ def test_link_remove_keeps_uncommitted_local_edit(new_lore_repo):
     )
 
     parent_repo.write_files({edited_file: "locally edited\n"})
+    if staged:
+        parent_repo.stage(edited_file)
 
     with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove(link_path)
+        parent_repo.link_remove(mount)
 
-    assert parent_repo.file_exists(edited_file)
-    with parent_repo.open_file(edited_file) as f:
-        assert f.read() == "locally edited\n"
-    assert link_path in parent_repo.link_list(), (
+    assert read_text(parent_repo, edited_file) == "locally edited\n"
+    assert link_path in registered_links(parent_repo), (
         "A refused remove must leave the link in place"
     )
-
-
-@pytest.mark.smoke
-def test_link_remove_keeps_staged_local_edit(new_lore_repo):
-    """A staged edit is still uncommitted, and unlinking would take it with it."""
-    link_path = "libs/shared"
-    edited_file = f"{link_path}/deep/inner.txt"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.write_files({edited_file: "locally edited\n"})
-    parent_repo.stage(edited_file)
-
-    with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove(link_path)
-
-    with parent_repo.open_file(edited_file) as f:
-        assert f.read() == "locally edited\n"
 
 
 @pytest.mark.smoke
@@ -69,26 +56,7 @@ def test_link_remove_keeps_untracked_file_under_mount(new_lore_repo):
 
     assert f"Kept 1 untracked entry in link mount {link_path}" in output
     assert not parent_repo.file_exists(f"{link_path}/deep/inner.txt")
-    with parent_repo.open_file(untracked_file) as f:
-        assert f.read() == "not tracked yet\n"
-
-
-@pytest.mark.smoke
-def test_link_remove_refuses_when_path_case_differs(new_lore_repo):
-    """Node lookup is case-insensitive, so the guard has to be too."""
-    link_path = "libs/shared"
-    edited_file = f"{link_path}/deep/inner.txt"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.write_files({edited_file: "locally edited\n"})
-
-    with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove("libs/SHARED")
-
-    with parent_repo.open_file(edited_file) as f:
-        assert f.read() == "locally edited\n"
+    assert read_text(parent_repo, untracked_file) == "not tracked yet\n"
 
 
 @pytest.mark.smoke
@@ -106,27 +74,14 @@ def test_link_remove_force_discards_local_edit(new_lore_repo):
     assert not parent_repo.file_exists(edited_file), (
         "A forced remove must discard the edited file with the mount"
     )
-    assert "No links found in this repository" in parent_repo.link_list()
+    assert registered_links(parent_repo) == {}
 
 
 @pytest.mark.smoke
-def test_link_remove_takes_a_case_variant_of_a_pinned_file(new_lore_repo):
-    """A file spelled in another case holding the pinned content is no local work."""
-    link_path = "libs/shared"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.move(f"{link_path}/deep/inner.txt", f"{link_path}/deep/Inner.txt")
-
-    parent_repo.link_remove(link_path)
-
-    assert "No links found in this repository" in parent_repo.link_list()
-
-
-@pytest.mark.smoke
-def test_link_remove_keeps_a_modified_case_variant_of_a_pinned_file(new_lore_repo):
-    """A file spelled in another case holding other content than the pinned file is local work."""
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "edited"])
+def test_link_remove_of_a_case_variant_of_a_pinned_file(new_lore_repo, edited):
+    """A file spelled in another case is local work only when it holds other content than the
+    pinned file."""
     link_path = "libs/shared"
     parent_repo, _link_repo = make_parent_with_link(
         new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
@@ -134,12 +89,14 @@ def test_link_remove_keeps_a_modified_case_variant_of_a_pinned_file(new_lore_rep
 
     variant = f"{link_path}/deep/Inner.txt"
     parent_repo.move(f"{link_path}/deep/inner.txt", variant)
-    parent_repo.write_files({variant: "locally edited\n"})
-    with pytest.raises(LocalModificationsError):
+    if edited:
+        parent_repo.write_files({variant: "locally edited\n"})
+        with pytest.raises(LocalModificationsError):
+            parent_repo.link_remove(link_path)
+        assert read_text(parent_repo, variant) == "locally edited\n"
+    else:
         parent_repo.link_remove(link_path)
-
-    with parent_repo.open_file(variant) as f:
-        assert f.read() == "locally edited\n"
+        assert registered_links(parent_repo) == {}
 
 
 @pytest.mark.smoke
@@ -159,7 +116,7 @@ def test_link_remove_ignores_changes_outside_the_mount(new_lore_repo):
 
     parent_repo.link_remove(link_path)
 
-    assert "No links found in this repository" in parent_repo.link_list()
+    assert registered_links(parent_repo) == {}
     assert parent_repo.file_exists("libs/shared-extra/sibling.txt")
 
 
@@ -190,8 +147,9 @@ def test_link_remove_keeps_ignored_file_under_mount(new_lore_repo):
     assert not parent_repo.file_exists(f"{link_path}/other"), (
         "A folder the removal leaves empty must go"
     )
-    with parent_repo.open_file(ignored_file) as f:
-        assert f.read() == "secret\n", "An ignored file must survive the remove"
+    assert read_text(parent_repo, ignored_file) == "secret\n", (
+        "An ignored file must survive the remove"
+    )
 
 
 @pytest.mark.smoke
@@ -202,15 +160,9 @@ def test_link_remove_of_staged_add_leaves_an_empty_mount_directory(new_lore_repo
     it rather than reporting a deletion of committed content.
     """
     link_path = "libs/shared"
-    parent_repo: Lore = new_lore_repo()
-    link_repo: Lore = new_lore_repo()
-
-    parent_repo.write_commit_push("Baseline", {DEFAULT_PARENT_FILE: "baseline\n"})
-    link_repo.write_commit_push(
-        "Initial linked content", {"deep/inner.txt": "linked content\n"}
+    parent_repo, _link_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"deep/inner.txt": "linked content\n"}, commit=False
     )
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/")
     assert parent_repo.file_exists(f"{link_path}/deep/inner.txt"), (
         "Precondition: linked content is mounted"
     )
@@ -221,7 +173,9 @@ def test_link_remove_of_staged_add_leaves_an_empty_mount_directory(new_lore_repo
     assert os.path.isdir(mount), (
         "Removing a link staged for add must leave the mount path as a directory"
     )
-    assert os.listdir(mount) == [], "The mount directory left behind must be empty"
+    assert mount_listing(parent_repo, link_path) == [], (
+        "The mount directory left behind must be empty"
+    )
 
 
 @pytest.mark.smoke
@@ -253,6 +207,7 @@ def test_link_remove_then_replace_at_the_mount_commits(new_lore_repo):
 
     clone = parent.clone()
     for path, content in replacement.items():
-        with clone.open_file(path) as f:
-            assert f.read() == content, f"{path} must hold the replacement content"
-    assert "No links found" in clone.link_list()
+        assert read_text(clone, path) == content, (
+            f"{path} must hold the replacement content"
+        )
+    assert registered_links(clone) == {}

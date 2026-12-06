@@ -40,6 +40,7 @@ fn v1_model_field_shapes() {
         metadata: _,
         stack: _,
         protected: _,
+        scope: _,
     } = Branch::default();
 
     let BranchPoint {

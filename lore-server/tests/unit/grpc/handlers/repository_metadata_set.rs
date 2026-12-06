@@ -80,10 +80,19 @@ impl lore_storage::MutableStore for PanicOnAnyCallMutableStore {
         panic!("admission must short-circuit before any mutable-store access")
     }
 
+    fn stored_typed_key(
+        &self,
+        _key: lore_base::types::Hash,
+        _key_type: KeyType,
+    ) -> lore_base::types::Hash {
+        panic!("admission must short-circuit before any mutable-store access")
+    }
+
     async fn list(
         self: Arc<Self>,
         _partition: lore_storage::Partition,
         _key_type: KeyType,
+        _consistency: lore_storage::ReadConsistency,
     ) -> Result<lore_storage::KeyValueStream, lore_storage::StoreError> {
         panic!("admission must short-circuit before any mutable-store access")
     }

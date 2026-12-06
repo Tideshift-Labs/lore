@@ -35,6 +35,7 @@ use super::branch_create;
 use super::branch_delete;
 use super::branch_get;
 use super::branch_list;
+use super::branch_list::BranchListReads;
 use super::branch_metadata_get;
 use super::branch_metadata_set;
 use super::branch_push;
@@ -61,7 +62,7 @@ pub struct RevisionListInstruments {
 /// namespace. Standalone so the constructor can mint histograms before
 /// `LoreRevisionV1Service` exists.
 #[derive(Clone)]
-struct RevisionServiceInstrumentProvider;
+pub struct RevisionServiceInstrumentProvider;
 
 impl InstrumentProvider for RevisionServiceInstrumentProvider {
     fn namespace(&self) -> &'static str {
@@ -92,6 +93,8 @@ pub struct LoreRevisionV1Service {
     /// see `LoreRevisionService::push_lock_enforcement`.
     push_lock_enforcement: Option<crate::grpc::handlers::push_lock_guard::PushLockEnforcement>,
     domain_context: Option<Arc<DomainContext>>,
+    branch_list_reads: Arc<BranchListReads>,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
 }
@@ -113,6 +116,8 @@ impl LoreRevisionV1Service {
         enforce_write_permission: bool,
         push_lock_enforcement: Option<crate::grpc::handlers::push_lock_guard::PushLockEnforcement>,
         domain_context: Option<Arc<DomainContext>>,
+        branch_list_reads: Arc<BranchListReads>,
+        max_fragment_lookups_in_flight: NonZeroUsize,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider;
         let seconds_in_one_day = 86400f64;
@@ -150,6 +155,8 @@ impl LoreRevisionV1Service {
             enforce_write_permission,
             push_lock_enforcement,
             domain_context,
+            branch_list_reads,
+            max_fragment_lookups_in_flight,
             instrument_provider,
             revision_list_instruments,
         }
@@ -263,6 +270,7 @@ impl RevisionService for LoreRevisionV1Service {
             self.mutable_store.clone(),
             &self.forwarded_requests,
             self.branch_list_concurrency,
+            &self.branch_list_reads,
         )
         .await
     }
@@ -290,6 +298,7 @@ impl RevisionService for LoreRevisionV1Service {
                 &self.hook_dispatcher,
                 self.history_step_size,
                 self.acceleration,
+                self.max_fragment_lookups_in_flight,
                 &self.instrument_provider,
                 self.push_lock_enforcement.as_ref(),
                 self.domain_context.as_ref(),

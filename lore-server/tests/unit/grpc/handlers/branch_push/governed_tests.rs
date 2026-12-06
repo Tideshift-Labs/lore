@@ -408,6 +408,7 @@ async fn push_revision(
         &mut lore_server::grpc::handlers::branch_push::PushReport::new(
             lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
             Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         ),
     )
     .await
@@ -1476,6 +1477,7 @@ async fn idempotent_no_op_branch_surfaces_a_lost_cas_as_aborted_with_no_retry() 
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await
@@ -1532,6 +1534,7 @@ async fn advancing_branch_surfaces_a_lost_cas_as_aborted_with_no_retry() {
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await
@@ -1572,6 +1575,7 @@ async fn ungoverned_push_is_unchanged_by_governance() {
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await;
@@ -1591,6 +1595,7 @@ async fn ungoverned_push_is_unchanged_by_governance() {
                 &mut lore_server::grpc::handlers::branch_push::PushReport::new(
                     lore_server::grpc::handlers::branch_push::PushHandler::Legacy,
                     Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 ),
             )
             .await;
@@ -1988,6 +1993,7 @@ async fn committed_governed_push_fires_exactly_one_lorehub_notify_hook_post_and_
         &hooks,
         branch::DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         &instruments,
         None,
         Some(&domain),
@@ -2055,6 +2061,7 @@ async fn committed_governed_push_fires_exactly_one_lorehub_notify_hook_post_and_
         &hooks,
         branch::DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         &instruments,
         None,
         Some(&domain),
@@ -2159,6 +2166,7 @@ async fn hint_sender_queue_exhaustion_does_not_change_a_committed_governed_pushs
         &HookDispatcher::empty(),
         branch::DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
+        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
         &instruments,
         None,
         Some(&domain),

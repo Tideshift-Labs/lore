@@ -9,10 +9,8 @@ use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_operation;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::node::NodeFlags;
 use crate::repository::RepositoryContext;
@@ -30,7 +28,7 @@ pub mod impact;
 
 /// Data for the event emitted when file content is obliterated.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileObliterateEventData {
     /// Address of the obliterated content.
@@ -43,6 +41,7 @@ pub struct LoreFileObliterateEventData {
 
 #[error_set]
 pub enum ObliterateError {
+    Cancelled,
     LinkPinsDiverge,
     InvalidArguments,
     InvalidPath,
@@ -96,23 +95,6 @@ pub enum ObliterateError {
     OutcomeUnknown,
 }
 
-impl EventError for ObliterateError {
-    fn translated(&self) -> LoreError {
-        match self {
-            ObliterateError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            ObliterateError::InvalidArguments(_)
-            | ObliterateError::InvalidPath(_)
-            | ObliterateError::InvalidAddress(_) => LoreError::InvalidArguments,
-            ObliterateError::FileNotFound(_) => LoreError::FileNotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 pub(crate) async fn obliterate_file(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -136,8 +118,8 @@ pub(crate) async fn obliterate_file(
             .await
             .forward::<ObliterateError>("Failed to deserialize state")?;
 
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let found = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
         .map_err(|err| {
             forward_refusal_or(err, "finding the node", |_err| {
@@ -147,7 +129,7 @@ pub(crate) async fn obliterate_file(
             })
         })?;
 
-    if !node_link.is_valid() {
+    if !found.is_valid() {
         return Err(FileNotFound {
             resource: relative_path.to_string(),
         }
@@ -155,7 +137,7 @@ pub(crate) async fn obliterate_file(
     }
 
     // TODO(vri): UCS-18010 - Implement obliterate for links
-    if node_link.crosses_link(&repository, &state) {
+    let Some(node_id) = found.own_node() else {
         return Err(NotSupported {
             operation: format!(
                 "obliterating {relative_path} inside a link - obliterate it by address in the linked \
@@ -163,10 +145,10 @@ pub(crate) async fn obliterate_file(
             ),
         }
         .into());
-    }
+    };
 
     let node = state
-        .node(repository.clone(), node_link.node)
+        .node(repository.clone(), node_id)
         .await
         .map_err(|err| {
             forward_refusal_or(err, "reading the node", |_err| {
@@ -199,7 +181,7 @@ pub(crate) async fn obliterate_file(
         repository.clone(),
         state.clone(),
         relative_path.clone(),
-        node_link.node,
+        node_id,
         NodeFlags::NoFlags,
         stage_stats,
         None,

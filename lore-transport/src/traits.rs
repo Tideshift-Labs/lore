@@ -18,6 +18,8 @@ use crate::domain_receipt::DomainReceipt;
 use crate::domain_receipt::DomainReceiptQuery;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
 use crate::outcome::AttemptId;
 use crate::quic::client::CongestionAlgorithm;
 use crate::replay::MutableOutcome;
@@ -546,7 +548,8 @@ pub trait Storage: Send + Sync {
 /// Revision protocol
 #[async_trait]
 pub trait Revision: Send + Sync {
-    /// Create a branch with the given identifier and name and parent branch stack.
+    /// Create a branch with the given identifier and name and parent branch stack, in `scope`
+    /// where it names one and otherwise in the scope the remote has it inherit.
     /// Returns the branch's record, whose latest revision tells a created branch from one that
     /// already existed.
     async fn branch_create(
@@ -556,6 +559,7 @@ pub trait Revision: Send + Sync {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError>;
 
     /// Destroy the given branch
@@ -635,6 +639,9 @@ pub trait Repository: Send + Sync {
     /// Delete a repository
     async fn delete(&self, id: RepositoryId) -> Result<(), ProtocolError>;
 
+    /// Rename the repository `id` to `name`. Its ID does not change.
+    async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError>;
+
     /// Get repository metadata from id or name
     async fn query(
         &self,
@@ -682,6 +689,38 @@ pub trait Repository: Send + Sync {
         expected: Hash,
         new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError>;
+
+    /// Create scope `id` named `name` in `repository`, or restore the archived scope `id` under
+    /// `name`, and return it. A server that predates scopes fails every scope request with
+    /// `NotSupported`.
+    async fn scope_create(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// The scope of `repository` that `query` names.
+    async fn scope_get(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Rename the live scope `id` of `repository` to `name`, and return it.
+    async fn scope_rename(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Archive scope `id` of `repository`, and return it archived.
+    async fn scope_archive(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError>;
 }
 
 /// Admin protocol

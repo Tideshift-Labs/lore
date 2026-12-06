@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lore_base::error::InvalidArguments;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::BranchId;
+use lore_base::types::Hash;
 use lore_base::types::LockResource;
 use lore_postgres::domain::locks::AcquireOrRenewInput;
 use lore_postgres::domain::locks::FencedLock;
@@ -23,6 +26,7 @@ use lore_proto::lock::AdminLockRequest;
 use lore_proto::lock::AdminLockResponse;
 use lore_proto::lock::ForceUnlockRequest;
 use lore_proto::lock::ForceUnlockResponse;
+use lore_proto::lock::ForwardedUnlockRequest;
 use lore_proto::lock::LockRequest;
 use lore_proto::lock::LockResponse;
 use lore_proto::lock::QueryRequest;
@@ -34,6 +38,7 @@ use lore_proto::lock::UnlockResponse;
 use lore_revision::lock::LockError;
 use lore_revision::lock::LockQuery;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::lore::RepositoryId;
 use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
@@ -53,6 +58,7 @@ use super::timeout_grpc;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::can_force_unlock;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::is_self_force_unlock;
@@ -63,8 +69,6 @@ use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookPoint;
 use crate::util::setup_execution;
-
-const STATUS_MAX_RESOURCE_LEN: usize = 100;
 
 #[derive(Clone)]
 struct LoreLockServiceInstrumentProvider {}
@@ -150,6 +154,261 @@ async fn forward_query(
     // the Error arm of this result is for the client
     let response = query_result?;
     Ok(response)
+}
+
+/// Refuse a request `lock_store` cannot apply as one operation.
+///
+/// **Too many resources.** A request naming more resources than [`store_lock_batch_size`] gives
+/// for the store is refused with `OUT_OF_RANGE`.
+///
+/// **The same resource twice.** A resource is keyed by its branch and hash as the store reads
+/// them; the description is not part of that key, so two resources differing only there name
+/// one lock. A request naming one key more than once is refused with `INVALID_ARGUMENT`.
+///
+/// The count is checked before the keys. A server forwarding a request checks it first, against
+/// the store whose limit it advertises, and the peer checks it again against its own store, whose
+/// limit may be lower.
+fn check_resources(
+    lock_store: &dyn LockStore,
+    resources: &[lore_proto::lock::Resource],
+) -> Result<(), Status> {
+    let limit = store_lock_batch_size(lock_store);
+
+    if resources.len() > limit {
+        return Err(Status::out_of_range(format!(
+            "Resource count {} exceeds limit {limit}",
+            resources.len()
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(resources.len());
+    if let Some(duplicate) = resources.iter().find(|resource| {
+        !seen.insert((
+            BranchId::from(resource.branch.as_ref()),
+            Hash::from(resource.hash.as_ref()),
+        ))
+    }) {
+        return Err(Status::invalid_argument(format!(
+            "Resource {} is named more than once",
+            duplicate.description
+        )));
+    }
+
+    Ok(())
+}
+
+/// Locks resources for the caller in this server's own lock store, and
+/// announces the new locks.
+pub async fn lock_implementation(
+    request: LockRequest,
+    caller_context: CallerContext,
+    lock_store: &dyn LockStore,
+    notification: &dyn NotificationSender,
+) -> Result<Response<LockResponse>, Status> {
+    if request.resources.is_empty() {
+        return Ok(Response::new(LockResponse { locks: vec![] }));
+    }
+
+    check_resources(lock_store, &request.resources)?;
+
+    let execution = setup_execution(
+        module_path!(),
+        caller_context.correlation_id,
+        caller_context.user_id.clone(),
+    );
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            lock_as_user(
+                lock_store,
+                notification,
+                caller_context.repository_id,
+                request.resources,
+                &caller_context.user_id,
+            )
+            .await
+            .map(|locks| Response::new(LockResponse { locks }))
+        })
+        .await
+}
+
+/// Has the peer named by `forwarded_requests` take the locks, and relays its
+/// answer to the client.
+async fn forward_lock(
+    request: LockRequest,
+    caller_context: CallerContext,
+    forwarded_requests: &Arc<dyn ForwardedRequests>,
+) -> Result<Response<LockResponse>, Status> {
+    let mut client = forwarded_requests.forwarded_lock_service();
+    let request = caller_context.to_forwarded_request(request)?;
+
+    let lock_result = client
+        .lock(request)
+        .await
+        .warn_map_err(|_err| Status::internal("Error making forwarded request"))?;
+
+    // the Error arm of this result is for the client
+    let response = lock_result?;
+    Ok(response)
+}
+
+/// Answers a lock status request from this server's own lock store.
+pub async fn status_implementation(
+    request: StatusRequest,
+    caller_context: CallerContext,
+    lock_store: &dyn LockStore,
+) -> Result<Response<StatusResponse>, Status> {
+    if request.resources.is_empty() {
+        return Ok(Response::new(StatusResponse { locks: vec![] }));
+    }
+
+    check_resources(lock_store, &request.resources)?;
+
+    info!(
+        num_items = request.resources.len(),
+        "Handling LockService::Status request"
+    );
+
+    let resources: Vec<LockResource> = request.resources.into_iter().map(Into::into).collect();
+
+    let execution = setup_execution(
+        module_path!(),
+        caller_context.correlation_id,
+        caller_context.user_id,
+    );
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let locks = lock_store
+                .check_locks_status(caller_context.repository_id, &resources)
+                .await
+                .map_err(handle_lock_error)?;
+
+            Ok(Response::new(StatusResponse {
+                locks: locks.into_iter().map(Into::into).collect(),
+            }))
+        })
+        .await
+}
+
+/// Has the peer named by `forwarded_requests` answer the status request, and
+/// relays its answer to the client.
+async fn forward_status(
+    request: StatusRequest,
+    caller_context: CallerContext,
+    forwarded_requests: &Arc<dyn ForwardedRequests>,
+) -> Result<Response<StatusResponse>, Status> {
+    let mut client = forwarded_requests.forwarded_lock_service();
+    let request = caller_context.to_forwarded_request(request)?;
+
+    let status_result = client
+        .status(request)
+        .await
+        .warn_map_err(|_err| Status::internal("Error making forwarded request"))?;
+
+    // the Error arm of this result is for the client
+    let response = status_result?;
+    Ok(response)
+}
+
+/// Releases locks in this server's own lock store, and announces the released
+/// resources. Unless `elevated_caller` is set, each lock must be held by the caller.
+pub async fn unlock_implementation(
+    resources: Vec<lore_proto::lock::Resource>,
+    elevated_caller: bool,
+    caller_context: CallerContext,
+    lock_store: &dyn LockStore,
+    notification: &dyn NotificationSender,
+) -> Result<Response<UnlockResponse>, Status> {
+    if resources.is_empty() {
+        return Ok(Response::new(UnlockResponse { resources: vec![] }));
+    }
+
+    check_resources(lock_store, &resources)?;
+
+    let resources: Vec<LockResource> = resources.iter().map(Into::into).collect();
+    let repository = caller_context.repository_id;
+    let user_id = caller_context.user_id;
+
+    let execution = setup_execution(
+        module_path!(),
+        caller_context.correlation_id,
+        user_id.clone(),
+    );
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            check_request_cancelled()?;
+            let resources = lock_store
+                .unlock_resources(user_id.as_str(), !elevated_caller, repository, &resources)
+                .await
+                .map_err(handle_lock_error)?;
+
+            // TODO: UCS-13626 move branch out of individual resources into the main message
+            // All resources are on the same branch and the lock call has to be made with at least 1 resource
+            if !resources.is_empty() {
+                notification
+                    .resource_unlocked(repository, resources[0].branch, &user_id, &resources)
+                    .await;
+            }
+
+            Ok(Response::new(UnlockResponse {
+                resources: resources.into_iter().map(Into::into).collect(),
+            }))
+        })
+        .await
+}
+
+/// Has the peer named by `forwarded_requests` release the locks, and relays
+/// its answer to the client.
+async fn forward_unlock(
+    request: ForwardedUnlockRequest,
+    caller_context: CallerContext,
+    forwarded_requests: &Arc<dyn ForwardedRequests>,
+) -> Result<Response<UnlockResponse>, Status> {
+    let mut client = forwarded_requests.forwarded_lock_service();
+    let request = caller_context.to_forwarded_request(request)?;
+
+    let unlock_result = client
+        .unlock(request)
+        .await
+        .warn_map_err(|_err| Status::internal("Error making forwarded request"))?;
+
+    // the Error arm of this result is for the client
+    let response = unlock_result?;
+    Ok(response)
+}
+
+async fn lock_as_user(
+    lock_store: &dyn LockStore,
+    notification: &dyn NotificationSender,
+    repository: RepositoryId,
+    resources: Vec<lore_proto::lock::Resource>,
+    owner_id: &str,
+) -> Result<Vec<lore_proto::lock::Lock>, Status> {
+    if resources.is_empty() {
+        return Err(Status::invalid_argument("At least one resource needed"));
+    }
+
+    let lock_resources: Vec<LockResource> = resources.into_iter().map(Into::into).collect();
+
+    check_request_cancelled()?;
+    let locks = lock_store
+        .lock_resources(owner_id, repository, &lock_resources)
+        .await
+        .map_err(handle_lock_error)?;
+
+    // TODO: UCS-13626 move branch out of individual resources into the main message
+    // All resources are on the same branch and the lock call has to be made with at least 1 resource
+    let branch = lock_resources[0].branch;
+    let locked_resources: Vec<LockResource> =
+        locks.iter().map(|lock| lock.resource.clone()).collect();
+
+    notification
+        .resource_locked(repository, branch, owner_id, &locked_resources)
+        .await;
+
+    Ok(locks.into_iter().map(Into::into).collect())
 }
 
 fn handle_lock_error(error: LockError) -> Status {
@@ -833,60 +1092,43 @@ fn released_resources(resources: &[lore_proto::lock::Resource]) -> Vec<lore_prot
 }
 
 impl LoreLockService {
-    async fn lock_as_user(
+    /// FORK-LOCAL (Tideshift, CR-015): fire the `lorehub_notify` post-commit
+    /// hook for a lock or unlock the legacy route applied, locally or through a
+    /// forwarding peer.
+    ///
+    /// Upstream v0.15.0 moved the legacy lock work into free functions that a
+    /// forwarding peer also calls, and those carry no hook dispatcher. The hook
+    /// fires here, on the server the client called, so a forwarded request
+    /// fires it once and the peer that applied it does not fire it again. One
+    /// event per RPC; `resource` is the batch's first resource, the event-id
+    /// discriminator. Caveat (accepted for partition-only liveness): two
+    /// distinct lock RPCs in the same second on the same repository whose first
+    /// resource matches collide on `event_id`, and the receiver drops one; the
+    /// next lock or unlock corrects the momentarily-missing row. `spawn_post` is
+    /// a no-op when no hook is registered.
+    fn spawn_lock_hook(
         &self,
-        repository: RepositoryId,
-        resources: Vec<lore_proto::lock::Resource>,
-        owner_id: &str,
+        point: HookPoint,
         correlation_id: &str,
-    ) -> Result<Vec<lore_proto::lock::Lock>, Status> {
-        if resources.is_empty() {
-            return Err(Status::invalid_argument("At least one resource needed"));
-        }
-
-        let lock_resources: Vec<LockResource> = resources.into_iter().map(Into::into).collect();
-
-        let locks = self
-            .lock_store
-            .lock_resources(owner_id, repository, &lock_resources)
-            .await
-            .map_err(handle_lock_error)?;
-
-        // TODO: UCS-13626 move branch out of individual resources into the main message
-        // All resources are on the same branch and the lock call has to be made with at least 1 resource
-        let branch = lock_resources[0].branch;
-        let locked_resources: Vec<LockResource> =
-            locks.iter().map(|lock| lock.resource.clone()).collect();
-
-        self.notification
-            .resource_locked(repository, branch, owner_id, &locked_resources)
-            .await;
-
-        // CR-015: also notify the Lorehub platform over the `lorehub_notify` HTTP hook
-        // (post-commit, fire-and-forget — never blocks or fails the lock). One event per
-        // RPC; the first request resource carries the batch's branch/hash for the
-        // event-id discriminator. `spawn_post` is a no-op when no hook is registered.
-        // Caveat (accepted for partition-only liveness): the discriminator is only the
-        // FIRST resource's hash, so two distinct lock RPCs in the same second on the same
-        // repo whose first resource matches would collide on `event_id` and the receiver
-        // would drop one — a momentarily-missing lock row the next lock/unlock corrects.
+        repository: RepositoryId,
+        owner: &str,
+        resource: Option<LockResource>,
+    ) {
+        let Some(resource) = resource else {
+            return;
+        };
         self.hook_dispatcher.spawn_post(
-            HookPoint::ResourceLock,
+            point,
             lock_hook_context(
                 correlation_id,
-                HookPoint::ResourceLock,
+                point,
                 repository,
-                branch,
-                owner_id,
-                &lock_resources[0],
+                resource.branch,
+                owner,
+                &resource,
             ),
         );
-
-        let locks = locks.into_iter().map(Into::into).collect();
-
-        Ok(locks)
     }
-
     /// `owner` or `admin` on `repository` waives the lock-ownership check.
     async fn is_elevated(
         &self,
@@ -934,11 +1176,11 @@ impl LoreLockService {
         request: Request<LockRequest>,
     ) -> Result<Response<LockResponse>, Status> {
         require_action(&self.authorizer, &request, Action::Write).await?;
-        let repository = get_repository(request.metadata())?;
-        let user_id = get_user_id(request.extensions());
-        let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+        let caller_context = CallerContext::from_original_request(&request)?;
+        let repository = caller_context.repository_id;
+        let user_id = caller_context.user_id.clone();
+        let correlation_id = caller_context.correlation_id.clone();
         let fenced = self.fenced_call(request.metadata(), request.extensions())?;
-
         let lock_request = request.into_inner();
 
         self.locking_histogram.record(
@@ -948,18 +1190,28 @@ impl LoreLockService {
                 .get_labels_for_operation_context("lock"),
         );
 
+        // Answered here so an empty request never waits on, or fails with, the peer.
         if lock_request.resources.is_empty() {
             return Ok(Response::new(LockResponse { locks: vec![] }));
         }
 
-        let resources = lock_request.resources;
+        // Upstream's batch cap (`OUT_OF_RANGE`) and duplicate-resource refusal
+        // (`INVALID_ARGUMENT`) apply on every route, the fenced one included,
+        // so a client sees one limit: the one this server advertises.
+        check_resources(self.lock_store.as_ref(), &lock_request.resources)?;
 
         let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
+        // FORK-LOCAL (Tideshift, WP-117/WP-120): in fenced mode the Postgres
+        // lock coordinator over the shared cell store is the lock authority for
+        // every replica, so the request is served here and never forwarded to a
+        // peer (upstream's lock forwarding) or applied to the legacy store.
+        //
         // The fenced arm runs inside the same execution scope as the legacy
         // one, so the post-commit hook tasks `lore_spawn!` starts inherit the
         // same `LORE_CONTEXT` and correlation id on both routes.
         if let Some(call) = fenced {
+            let resources = lock_request.resources;
             return LORE_CONTEXT
                 .scope(execution, async move {
                     let locks = self
@@ -970,11 +1222,30 @@ impl LoreLockService {
                 .await;
         }
 
+        let first_resource = lock_request.resources.first().map(LockResource::from);
         LORE_CONTEXT
             .scope(execution, async move {
-                self.lock_as_user(repository, resources, &user_id, &correlation_id)
-                    .await
-                    .map(|locks| Response::new(LockResponse { locks }))
+                let response = if let Some(forwarded_requests) = &self.forwarded_requests
+                    && forwarded_requests.rpc_flags().lock_lock
+                {
+                    forward_lock(lock_request, caller_context, forwarded_requests).await?
+                } else {
+                    lock_implementation(
+                        lock_request,
+                        caller_context,
+                        self.lock_store.as_ref(),
+                        self.notification.as_ref(),
+                    )
+                    .await?
+                };
+                self.spawn_lock_hook(
+                    HookPoint::ResourceLock,
+                    &correlation_id,
+                    repository,
+                    &user_id,
+                    first_resource,
+                );
+                Ok(response)
             })
             .await
     }
@@ -1048,19 +1319,14 @@ impl LoreLockService {
         &self,
         request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        let user_id = get_user_id(request.extensions());
-        let correlation_id = extract_correlation_id(&request).unwrap_or_default();
-        let repository = get_repository(request.metadata())?;
+        let caller_context = CallerContext::from_original_request(&request)?;
+        let repository = caller_context.repository_id;
         let fenced_authorization = if self.fenced_coordinator.is_some() {
             Some(get_authorization(request.extensions())?)
         } else {
             None
         };
         let status_request = request.into_inner();
-
-        if status_request.resources.len() > STATUS_MAX_RESOURCE_LEN {
-            return Err(Status::invalid_argument("Resource count exceeds limit"));
-        }
 
         self.status_histogram.record(
             status_request.resources.len() as u64,
@@ -1069,10 +1335,16 @@ impl LoreLockService {
                 .get_labels_for_operation_context("status"),
         );
 
+        // Answered here so an empty request never waits on, or fails with, the peer.
         if status_request.resources.is_empty() {
             return Ok(Response::new(StatusResponse { locks: vec![] }));
         }
 
+        // Same cap and duplicate refusal on every route; see `handle_lock`.
+        check_resources(self.lock_store.as_ref(), &status_request.resources)?;
+
+        // FORK-LOCAL (Tideshift, WP-117): the fenced coordinator answers ahead of
+        // upstream's forwarding and legacy-store paths.
         if let Some(coordinator) = &self.fenced_coordinator {
             let _authorization = fenced_authorization
                 .ok_or_else(|| Status::unauthenticated("Missing authorization"))?;
@@ -1094,43 +1366,22 @@ impl LoreLockService {
             return Ok(Response::new(StatusResponse { locks }));
         }
 
-        info!(
-            num_items = status_request.resources.len(),
-            "Handling LockService::Status request"
-        );
-
-        let resources: Vec<LockResource> = status_request
-            .resources
-            .into_iter()
-            .map(Into::into)
-            .collect();
-
-        let execution = setup_execution(module_path!(), correlation_id, user_id.clone());
-
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let locks = self
-                    .lock_store
-                    .check_locks_status(repository, &resources)
-                    .await
-                    .map_err(handle_lock_error)?;
-
-                Ok(Response::new(StatusResponse {
-                    locks: locks.into_iter().map(Into::into).collect(),
-                }))
-            })
-            .await
+        if let Some(forwarded_requests) = &self.forwarded_requests
+            && forwarded_requests.rpc_flags().lock_status
+        {
+            forward_status(status_request, caller_context, forwarded_requests).await
+        } else {
+            status_implementation(status_request, caller_context, self.lock_store.as_ref()).await
+        }
     }
 
     async fn handle_unlock(
         &self,
         request: Request<UnlockRequest>,
     ) -> Result<Response<UnlockResponse>, Status> {
-        let user_id = get_user_id(request.extensions());
-        let correlation_id = extract_correlation_id(&request).unwrap_or_default();
         let repository = get_repository(request.metadata())?;
-        let elevated = self.is_elevated(request.extensions(), repository).await?;
-        if !elevated
+        let elevated_caller = self.is_elevated(request.extensions(), repository).await?;
+        if !elevated_caller
             && !self
                 .authorizer
                 .permits(request.extensions(), repository, Action::Write)
@@ -1138,7 +1389,9 @@ impl LoreLockService {
         {
             return Err(no_repository_access_status());
         }
-        let validate_user = !elevated;
+        let caller_context = CallerContext::from_original_request(&request)?;
+        let user_id = caller_context.user_id.clone();
+        let correlation_id = caller_context.correlation_id.clone();
         let fenced = self.fenced_call(request.metadata(), request.extensions())?;
         let unlock_request = request.into_inner();
 
@@ -1149,14 +1402,20 @@ impl LoreLockService {
                 .get_labels_for_operation_context("unlock"),
         );
 
+        // Answered here so an empty request never waits on, or fails with, the peer.
         if unlock_request.resources.is_empty() {
             return Ok(Response::new(UnlockResponse { resources: vec![] }));
         }
 
+        // Same cap and duplicate refusal on every route; see `handle_lock`.
+        check_resources(self.lock_store.as_ref(), &unlock_request.resources)?;
+
         let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
+        // FORK-LOCAL (Tideshift, WP-120): fenced cells release through the
+        // coordinator and never forward to a peer; see `handle_lock`.
         if let Some(call) = fenced {
-            // Deliberately not routed by `validate_user`. On the legacy store an
+            // Deliberately not routed by `elevated_caller`. On the legacy store an
             // owner or admin could unlock anyone's row through this RPC; on a
             // fenced cell that is `ForceUnlock`'s job, and it is a different
             // transition with a different audit record. `Unlock` here always
@@ -1173,41 +1432,37 @@ impl LoreLockService {
                 .await;
         }
 
-        let resources: Vec<LockResource> =
-            unlock_request.resources.iter().map(Into::into).collect();
-
         LORE_CONTEXT
             .scope(execution, async move {
-                let resources = self
-                    .lock_store
-                    .unlock_resources(user_id.as_str(), validate_user, repository, &resources)
-                    .await
-                    .map_err(handle_lock_error)?;
-
-                // TODO: UCS-13626 move branch out of individual resources into the main message
-                // All resources are on the same branch and the lock call has to be made with at least 1 resource
-                if !resources.is_empty() {
-                    self.notification
-                        .resource_unlocked(repository, resources[0].branch, &user_id, &resources)
-                        .await;
-
-                    // CR-015: notify the Lorehub platform (post-commit, fire-and-forget).
-                    self.hook_dispatcher.spawn_post(
-                        HookPoint::ResourceUnlock,
-                        lock_hook_context(
-                            &correlation_id,
-                            HookPoint::ResourceUnlock,
-                            repository,
-                            resources[0].branch,
-                            &user_id,
-                            &resources[0],
-                        ),
-                    );
-                }
-
-                Ok(Response::new(UnlockResponse {
-                    resources: resources.into_iter().map(Into::into).collect(),
-                }))
+                let response = if let Some(forwarded_requests) = &self.forwarded_requests
+                    && forwarded_requests.rpc_flags().lock_unlock
+                {
+                    let request = ForwardedUnlockRequest {
+                        resources: unlock_request.resources,
+                        elevated_caller,
+                    };
+                    forward_unlock(request, caller_context, forwarded_requests).await?
+                } else {
+                    unlock_implementation(
+                        unlock_request.resources,
+                        elevated_caller,
+                        caller_context,
+                        self.lock_store.as_ref(),
+                        self.notification.as_ref(),
+                    )
+                    .await?
+                };
+                // CR-015: notify the Lorehub platform (post-commit, fire-and-forget)
+                // about what was actually released.
+                let first_released = response.get_ref().resources.first().map(LockResource::from);
+                self.spawn_lock_hook(
+                    HookPoint::ResourceUnlock,
+                    &correlation_id,
+                    repository,
+                    &user_id,
+                    first_released,
+                );
+                Ok(response)
             })
             .await
     }
@@ -1238,6 +1493,8 @@ impl LoreLockService {
                 .get_labels_for_operation_context("admin_lock"),
         );
 
+        check_resources(self.lock_store.as_ref(), &lock_request.resources)?;
+
         if lock_request.resources.is_empty() {
             return Ok(Response::new(AdminLockResponse { locks: vec![] }));
         }
@@ -1262,9 +1519,23 @@ impl LoreLockService {
                     return Ok(Response::new(AdminLockResponse { locks }));
                 }
 
-                self.lock_as_user(repository, resources, &owner, &correlation_id)
-                    .await
-                    .map(|locks| Response::new(AdminLockResponse { locks }))
+                let first_resource = resources.first().map(LockResource::from);
+                let locks = lock_as_user(
+                    self.lock_store.as_ref(),
+                    self.notification.as_ref(),
+                    repository,
+                    resources,
+                    &owner,
+                )
+                .await?;
+                self.spawn_lock_hook(
+                    HookPoint::ResourceLock,
+                    &correlation_id,
+                    repository,
+                    &owner,
+                    first_resource,
+                );
+                Ok(Response::new(AdminLockResponse { locks }))
             })
             .await
     }

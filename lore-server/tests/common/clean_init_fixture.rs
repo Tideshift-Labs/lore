@@ -3,12 +3,12 @@
 //! Shared owned PostgreSQL/MinIO operator fixture for integration and private construction tests.
 use std::time::Duration;
 
-use lore_aws::clients::AwsClientBuilder;
-use lore_aws::clients::HttpClientSettings;
-use lore_aws::clients::TimeoutConfig;
-use lore_aws::s3::S3Impl;
 use lore_postgres::domain::PostgresDomainStore;
 use lore_postgres::pool::TlsConfig;
+use lore_postgres::s3_sdk::clients::AwsClientBuilder;
+use lore_postgres::s3_sdk::clients::HttpClientSettings;
+use lore_postgres::s3_sdk::clients::TimeoutConfig;
+use lore_postgres::s3_sdk::s3::S3Impl;
 
 use super::AuthSettings;
 use super::DomainCommand;

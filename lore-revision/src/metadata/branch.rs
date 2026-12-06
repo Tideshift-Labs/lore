@@ -26,9 +26,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::event::EventError;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -52,15 +50,18 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     branch::STACK,
     branch::PARENT_DEPRECATED,
     branch::BRANCH_POINT_DEPRECATED,
+    branch::SCOPE,
 ];
 
-/// The read-only keys archives and restores write, which no metadata write may add either: they
-/// decide what a later archive or restore of the branch does.
-pub const ARCHIVE_KEYS: &[&str] = &[
+/// The read-only keys no metadata write may add either: those archives and restores write, which
+/// decide what a later archive or restore of the branch does, and the branch's scope, which only
+/// its creation and, in an instance's local metadata, its first push write.
+pub const NEVER_ADDED_KEYS: &[&str] = &[
     branch::RESTORED,
     branch::ARCHIVED,
     branch::RESTORING,
     branch::RELEASED,
+    branch::SCOPE,
 ];
 
 /// All built-in keys. These cannot be removed via clear, but `protect` can be overwritten
@@ -79,6 +80,7 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     branch::STACK,
     branch::PARENT_DEPRECATED,
     branch::BRANCH_POINT_DEPRECATED,
+    branch::SCOPE,
 ];
 
 #[error_set]
@@ -106,20 +108,6 @@ pub enum BranchMetadataError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for BranchMetadataError {
-    fn translated(&self) -> LoreError {
-        match self {
-            BranchMetadataError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            BranchMetadataError::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn is_read_only_key(key: &str) -> bool {

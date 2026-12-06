@@ -6,8 +6,9 @@
 //! Spaces or `MinIO`). Postgres holds associations, mutable lifecycle state, and a rebuildable
 //! metering projection.
 //!
-//! The byte path and object-metadata encoding reuse `lore-aws`; Postgres replaces only the
-//! coordination records that the AWS backend keeps in `DynamoDB`:
+//! The byte path is the AWS SDK S3 client in [`crate::s3_sdk`] (copied from `lore-aws` when
+//! upstream v0.15.0 dropped the SDK there), and the object-metadata encoding is `lore-aws`'s.
+//! Postgres replaces only the coordination records that the AWS backend keeps in `DynamoDB`:
 //!
 //! - `lore_fragments` — one row per `(hash, repository, context)` *association*.
 //!   Existence is a primary-key/prefix lookup (the three [`StoreMatch`] levels
@@ -41,16 +42,6 @@ use aws_smithy_types::retry::RetryConfig;
 use bytes::Bytes;
 use bytes::BytesMut;
 use deadpool_postgres::PoolError;
-use lore_aws::aws_error::AwsError;
-use lore_aws::aws_error::is_retryable_sdk_error;
-use lore_aws::clients::AwsClientBuilder;
-use lore_aws::clients::HttpClientSettings;
-use lore_aws::clients::TimeoutConfig;
-use lore_aws::s3::S3Impl;
-use lore_aws::store::object_metadata::ObjectMetadataError;
-use lore_aws::store::object_metadata::PAYLOAD_FLAGS;
-use lore_aws::store::object_metadata::from_object_metadata;
-use lore_aws::store::object_metadata::to_object_metadata;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -119,6 +110,16 @@ use crate::domain::fragments::coordinator::DirectWriteKind;
 use crate::domain::fragments::decodable_encoding;
 use crate::domain::fragments::read_fragment_write_capability;
 use crate::pool::Pool;
+use crate::s3_sdk::aws_error::AwsError;
+use crate::s3_sdk::aws_error::is_retryable_sdk_error;
+use crate::s3_sdk::clients::AwsClientBuilder;
+use crate::s3_sdk::clients::HttpClientSettings;
+use crate::s3_sdk::clients::TimeoutConfig;
+use crate::s3_sdk::object_metadata::ObjectMetadataError;
+use crate::s3_sdk::object_metadata::PAYLOAD_FLAGS;
+use crate::s3_sdk::object_metadata::from_object_metadata;
+use crate::s3_sdk::object_metadata::to_object_metadata;
+use crate::s3_sdk::s3::S3Impl;
 use crate::store::write_behind::AdmissionSnapshot;
 use crate::store::write_behind::StageAttempt;
 use crate::store::write_behind::StagedRead;

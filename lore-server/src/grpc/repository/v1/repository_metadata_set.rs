@@ -38,20 +38,25 @@ use crate::grpc::get_authorization_optional;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
+use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_unmergeable;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// `lore.repository.v1.RepositoryService.RepositoryMetadataSet` handler.
 ///
 /// Compare-and-swap update of the repository metadata pointer.
-/// Validates that the proposed metadata blob (a) preserves all read-only
-/// fields and (b) references only existing immutable blobs for any
-/// Address-typed entries, then performs a CAS on the mutable store.
+/// Refuses a caller without `write` before reading anything, then validates
+/// that the proposed metadata blob (a) preserves all read-only fields, that
+/// (b) where it changes the unmergeable key, the caller administers the
+/// repository and the key is held once and as text
+/// ([`authorize_unmergeable`]), and that (c) it references only existing
+/// immutable blobs for any Address-typed entries, then performs a CAS on the
+/// mutable store.
 ///
-/// CAS hit / miss is signalled in-band by comparing
-/// `response.metadata` to `request.updated`; the gRPC status is always
-/// `Ok` unless an internal failure prevents the CAS from being attempted
-/// at all.
+/// A refused write answers its own status. A CAS miss answers `Ok` with
+/// the stored pointer, so a caller tells a hit from a miss by comparing
+/// `response.metadata` to `request.updated`.
 #[tracing::instrument(name = "RepositoryMetadataSet::v1::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataSetRequest>,
@@ -162,6 +167,21 @@ pub async fn handler(
                 })?;
 
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+            // FORK-LOCAL (Tideshift): the governed path proved administration
+            // before its prepare, so it skips the auth-service call (CR-029:
+            // no auth check, or auth outage, after a prepare). See the v0 handler.
+            if governed.is_some() {
+                validate_unmergeable(&current_metadata, &proposed_metadata)?;
+            } else {
+                authorize_unmergeable(
+                    &authorizer,
+                    &extensions,
+                    repository_id.into(),
+                    &current_metadata,
+                    &proposed_metadata,
+                )
+                .await?;
+            }
             validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
 
             let metadata_key = hash::hash_function_arg(

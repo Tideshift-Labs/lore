@@ -284,32 +284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-dynamodb"
-version = "1.134.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0970e2aa17bb199c48f9f679a3fcea64a5153cebcc74884e7abd08dc61f4828b"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "bytes",
- "fastrand",
- "http",
- "regex-lite",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "aws-sdk-s3"
 version = "1.155.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1075,9 +1049,9 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "const-oid"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "constant_time_eq"
@@ -1139,12 +1113,6 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
-
-[[package]]
-name = "core_detect"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpufeatures"
@@ -1431,7 +1399,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
- "const-oid 0.10.2",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -1496,20 +1464,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "encoding_rs"
-version = "0.8.42"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679"
-dependencies = [
- "cfg-if",
- "core_detect",
- "multiversion_no_op",
- "rustversion",
- "scopeguard",
- "simdutf8",
 ]
 
 [[package]]
@@ -1687,9 +1641,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2515,21 +2469,16 @@ name = "lore-aws"
 version = "0.14.1-nightly"
 dependencies = [
  "async-trait",
- "aws-config",
- "aws-sdk-dynamodb",
- "aws-sdk-s3",
- "aws-smithy-http-client",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "aws-types",
+ "base64 0.22.1",
  "bytes",
+ "crc32fast",
  "dashmap",
  "hex",
+ "http",
  "lore-aws",
  "lore-base",
  "lore-error-set",
  "lore-macro",
- "lore-proto",
  "lore-revision",
  "lore-storage",
  "lore-telemetry",
@@ -2537,7 +2486,10 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
+ "parking_lot",
  "rand 0.9.5",
+ "reqwest",
+ "ring",
  "serde",
  "serde_bytes",
  "serde_dynamo",
@@ -2548,9 +2500,9 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
- "toml 0.9.12+spec-1.1.0",
+ "tokio-util",
  "tracing",
- "tracing-test",
+ "url",
  "uuid",
  "zerocopy",
 ]
@@ -2611,7 +2563,6 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2663,7 +2614,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "url",
@@ -2747,11 +2697,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "aws-sdk-dynamodb",
- "aws-sdk-s3",
  "axum",
  "bytes",
  "ctor",
+ "http",
  "jsonwebtoken",
  "libc",
  "lore",
@@ -2771,10 +2720,9 @@ dependencies = [
  "reqwest",
  "ring",
  "rs-consul",
- "rustls",
  "serde",
- "serde_dynamo",
  "serde_json",
+ "smallvec",
  "tokio",
  "tokio-postgres",
  "tokio-stream",
@@ -2782,6 +2730,7 @@ dependencies = [
  "tonic-prost",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "zerocopy",
 ]
@@ -2822,7 +2771,6 @@ dependencies = [
  "lore-notification",
  "lore-proto",
  "lore-revision",
- "lore-storage",
  "lore-transport",
  "tokio",
  "tokio-util",
@@ -2865,8 +2813,12 @@ name = "lore-postgres"
 version = "0.14.1-nightly"
 dependencies = [
  "async-trait",
+ "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "aws-types",
  "blake3",
  "bytes",
  "deadpool-postgres",
@@ -2886,6 +2838,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "serde",
  "serde_json",
  "serial_test",
  "subtle",
@@ -2896,12 +2849,13 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "tracing-test",
  "uuid",
 ]
 
 [[package]]
 name = "lore-proto"
-version = "0.1.69"
+version = "0.1.72"
 dependencies = [
  "lore-base",
  "prost",
@@ -2929,14 +2883,11 @@ dependencies = [
  "ctor",
  "dashmap",
  "diffy",
- "fastcdc",
  "futures",
  "glob-match",
  "governor",
  "hex",
- "http",
  "infer",
- "jsonwebtoken",
  "keyring-core",
  "libc",
  "lore-base",
@@ -2956,15 +2907,12 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "pin-project",
- "prost-types",
  "quinn",
  "rand 0.9.5",
  "ring",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
- "serde_with",
  "smallvec",
  "tempfile",
  "thiserror",
@@ -3010,11 +2958,13 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "jsonwebtoken",
+ "libc",
  "lore-aws",
  "lore-base",
  "lore-credential",
  "lore-error-set",
  "lore-hashicorp",
+ "lore-io",
  "lore-macro",
  "lore-notification",
  "lore-object-dispatch",
@@ -3032,6 +2982,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
  "parking_lot",
+ "percent-encoding",
  "pin-project",
  "prost",
  "prost-types",
@@ -3081,14 +3032,12 @@ version = "0.14.1-nightly"
 dependencies = [
  "async-trait",
  "bitcode",
- "bitflags 2.13.2",
  "blake3",
  "bytes",
  "crossbeam-queue",
  "dashmap",
  "fastcdc",
  "futures",
- "hex",
  "libc",
  "lore-base",
  "lore-error-set",
@@ -3104,7 +3053,6 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "smallvec",
- "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -3313,12 +3261,6 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
-
-[[package]]
-name = "multiversion_no_op"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nom"
@@ -3913,9 +3855,9 @@ dependencies = [
 
 [[package]]
 name = "pulldown-cmark"
-version = "0.13.6"
+version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+checksum = "278e9268c93b9e498a2da46c34d90ba93a3255eb99009646398f34bc73ab36eb"
 dependencies = [
  "bitflags 2.13.2",
  "memchr",
@@ -4148,7 +4090,6 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "encoding_rs",
  "futures-core",
  "h2",
  "http",
@@ -4159,7 +4100,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -4444,7 +4384,6 @@ version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "873a97c3f7a67dd042bceb47d056d288424b82d4c66b0a25e1a3b34675620951"
 dependencies = [
- "aws-sdk-dynamodb",
  "base64 0.21.7",
  "serde",
  "serde_core",
@@ -4601,12 +4540,6 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
-name = "simdutf8"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple_asn1"
@@ -4842,6 +4775,7 @@ version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96374855068f47402c3121c6eed88d29cb1de8f3ab27090e273e420bdabcf050"
 dependencies = [
+ "futures",
  "parking_lot",
 ]
 
@@ -5560,9 +5494,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

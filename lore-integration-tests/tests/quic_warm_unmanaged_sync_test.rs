@@ -149,7 +149,14 @@ mod tests {
             ));
             let _ = GrpcServerBuilder::new()
                 .with_environment(EnvironmentConfig::default())
-                .with_feature(FeatureSettings::default())
+                .with_feature(
+                    FeatureSettings::default(),
+                    lore_server::grpc::revision::v1::branch_list::BranchListReads::new(
+                        lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                        &lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider,
+                    )
+                    .expect("the default window is below the maximum"),
+                )
                 .with_immutable_store(immutable.clone(), immutable, None)
                 .with_mutable_store(mutable)
                 .with_lock_store(None)
@@ -175,6 +182,7 @@ mod tests {
                     false,
                     Arc::new(AllowAllRepositoryAuthorizer),
                     repository_catalog,
+                    lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                 )
                 .expect("jwt verifier")
                 .serve_with_listener(listener, async {
@@ -240,17 +248,17 @@ mod tests {
         }
     }
 
-    /// The `Error` and `Complete` events of one lore call, as text.
+    /// The error-level `Log` and `Complete` events of one lore call, as text.
     type Events = Arc<Mutex<Vec<String>>>;
 
     fn capture() -> (Events, LoreEventCallback) {
         let sink: Events = Arc::default();
         let s = sink.clone();
         let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::Error(data) => s
+            LoreEvent::Log(data) if data.level == lore_base::log::LoreLogLevel::Error => s
                 .lock()
                 .expect("events")
-                .push(format!("Error: {}", data.error_inner)),
+                .push(format!("Error: {}", data.message)),
             LoreEvent::Complete(data) => s.lock().expect("events").push(format!(
                 "Complete: code={} msg={}",
                 data.error.error_code, data.error.message

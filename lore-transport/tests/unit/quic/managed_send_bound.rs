@@ -996,6 +996,7 @@ impl Authentication for GrantingAuthentication {
         Ok(AuthorizationToken {
             token: unsigned_jwt(HEAL_IDENTITY),
             expires_ms: u64::MAX,
+            lifetime_ms: None,
             acceptable_root_domains: Vec::new(),
         })
     }

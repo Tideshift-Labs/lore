@@ -9,7 +9,6 @@ name = "lore_revision"
 test = false
 
 [dependencies]
-async-stream = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bitcode = { workspace = true }
@@ -21,41 +20,37 @@ crossbeam-queue = { workspace = true }
 crossbeam-utils = { workspace = true }
 dashmap = { workspace = true }
 diffy = { workspace = true }
-fastcdc = { workspace = true }
 futures = { workspace = true }
 glob-match = { workspace = true }
 governor = { workspace = true }
 hex = { workspace = true }
-http = { workspace = true }
 infer = { workspace = true }
-jsonwebtoken = { workspace = true }
 libc = { workspace = true }
 open = "5.3.2"
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
 pin-project = { workspace = true }
-prost-types = { workspace = true }
-quinn = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 # The attempt store's on-disk body (WP-120). JSON rather than TOML because the document is two
 # arrays of flat records, which TOML renders as a table-array wall, and because a self-describing
 # body keeps the format's compatibility rules in one place: unknown fields and a missing optional
 # both read the way serde already defines them.
 serde_json = { workspace = true }
-serde_with = { workspace = true }
 smallvec = { workspace = true }
+# FORK-LOCAL: `exact_selection` and `commit` derive their own `thiserror` errors, and
+# `exact_selection` checks payload MD5s. Upstream v0.15.0 dropped both from this crate.
 thiserror = { workspace = true }
 md-5 = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
+# FORK-LOCAL: the in-process gRPC server of `live_fixture` (WP-120). Upstream v0.15.0 dropped it
+# from this crate's dependencies.
 tonic = { workspace = true }
-tower = { workspace = true }
 url = { workspace = true }
 lore-base = { workspace = true }
 lore-error-set = { workspace = true }
@@ -131,7 +126,13 @@ serde = { workspace = true }
 tempfile = { workspace = true }
 # `start_paused` for the tests that drive a polling loop on a virtual clock.
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true }
 trybuild = { workspace = true }
+# FORK-LOCAL: the fork's put-fence and managed-scope tests drive a scripted QUIC peer and a local
+# gRPC fixture. Upstream v0.15.0 dropped these from the crate's normal dependencies.
+async-stream = { workspace = true }
+quinn = { workspace = true }
+tower = { workspace = true }
 
 [features]
 default = []
@@ -150,7 +151,7 @@ trace_log = ["lore-base/trace_log"]
 vfs = []
 test-util = ["lore-io/test-util"]
 # A build the instruction gate counts (`state-bench`, and lore's `revision-tree-bench`): the
-# test-only lock counters (`state::lock_counting`, `node::read_contention`) count nothing, so the
+# test-only read counters (`state::read_counting`, `node::read_contention`) count nothing, so the
 # count measures the paths that ship. Examples build with the dev-dependencies, which turn on
 # test-util.
 bench = []

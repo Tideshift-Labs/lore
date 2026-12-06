@@ -15,6 +15,7 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use lore_base::error::LoreErrorCode;
     use lore_base::runtime::LORE_CONTEXT;
     use lore_base::runtime::runtime;
     use lore_base::types::Hash;
@@ -34,7 +35,6 @@ mod tests {
     use lore_revision::file;
     use lore_revision::interface::ExecutionContext;
     use lore_revision::interface::LoreArray;
-    use lore_revision::interface::LoreError;
     use lore_revision::interface::LoreEvent;
     use lore_revision::interface::LoreGlobalArgs;
     use lore_revision::interface::LoreString;
@@ -364,7 +364,7 @@ mod tests {
         ];
 
         for error in errors {
-            assert_eq!(error.code(), LoreError::InvalidArguments as i32);
+            assert_eq!(error.code(), LoreErrorCode::InvalidArguments as i32);
         }
     }
 
@@ -386,7 +386,7 @@ mod tests {
                 ),
                 "publication failure lost anchors_restored={anchors_restored}: {error:?}"
             );
-            assert_eq!(error.code(), LoreError::Internal as i32);
+            assert_eq!(error.code(), LoreErrorCode::Internal as i32);
         }
     }
 
@@ -411,7 +411,7 @@ mod tests {
                     ),
                     "unexpected drive-relative path error: {error:?}"
                 );
-                assert_eq!(error.code(), LoreError::InvalidArguments as i32);
+                assert_eq!(error.code(), LoreErrorCode::InvalidArguments as i32);
             })
             .await;
     }
@@ -1043,7 +1043,7 @@ mod tests {
                     ),
                     "duplicate detection must precede binary metadata source I/O: {error:?}"
                 );
-                assert_eq!(error.code(), LoreError::InvalidArguments as i32);
+                assert_eq!(error.code(), LoreErrorCode::InvalidArguments as i32);
                 assert_eq!(fixture.anchors().await, before);
             })
             .await;

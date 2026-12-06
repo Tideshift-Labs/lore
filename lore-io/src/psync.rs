@@ -103,18 +103,7 @@ impl PsyncDriver {
     ) -> std::io::Result<B> {
         SyscallPool::global()
             .submit(move || {
-                let mut done = 0;
-                while done < len {
-                    let written =
-                        write_at_impl(&file, &buffer.as_ref()[done..len], offset + done as u64)?;
-                    if written == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "file refused further writes",
-                        ));
-                    }
-                    done += written;
-                }
+                write_all_at_impl(&file, &buffer.as_ref()[..len], offset)?;
                 Ok(buffer)
             })
             .await
@@ -175,27 +164,24 @@ impl PsyncDriver {
             .await
     }
 
+    /// Writes `data` as the whole contents of `path` in one job: through the file cache, or
+    /// with `unbuffered` as [`crate::unbuffered::write_file`] writes it, answering whether it
+    /// wrote it unbuffered.
     pub(crate) async fn write_file_bytes(
         &self,
         path: PathBuf,
         data: Bytes,
         durable: bool,
-    ) -> std::io::Result<std::fs::Metadata> {
+        unbuffered: bool,
+    ) -> std::io::Result<(std::fs::Metadata, bool)> {
         SyscallPool::global()
             .submit(move || {
-                use std::io::Write;
-                let mut file = crate::file::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .to_std_blocking()
-                    .open(path)?;
-                file.write_all(data.as_ref())?;
-                if durable {
-                    file.sync_data()?;
+                if unbuffered {
+                    crate::unbuffered::write_file(&path, &data, durable)
+                } else {
+                    crate::unbuffered::write_file_cached(&path, &data, durable)
+                        .map(|metadata| (metadata, false))
                 }
-                file.metadata()
             })
             .await
     }
@@ -312,6 +298,31 @@ impl PsyncDriver {
             .await
     }
 
+    /// Writes the concatenation of `buffers` and its padding at `offset` of `file` in one job, as
+    /// [`crate::unbuffered::write_padded_at`] writes it, answering `buffers` either way.
+    #[cfg(target_family = "windows")]
+    pub(crate) async fn write_padded_at<B: StableBufList>(
+        &self,
+        file: Arc<File>,
+        buffers: B,
+        offset: u64,
+    ) -> Result<B, (std::io::Error, B)> {
+        SyscallPool::global()
+            .submit(move || {
+                let len = buffers.byte_segments().map(<[u8]>::len).sum();
+                match crate::unbuffered::write_padded_at(
+                    &file,
+                    len,
+                    buffers.byte_segments(),
+                    offset,
+                ) {
+                    Ok(()) => Ok(buffers),
+                    Err(err) => Err((err, buffers)),
+                }
+            })
+            .await
+    }
+
     pub(crate) async fn metadata(&self, path: PathBuf) -> std::io::Result<std::fs::Metadata> {
         SyscallPool::global()
             .submit(move || std::fs::metadata(path))
@@ -345,6 +356,26 @@ impl PsyncDriver {
                     return Ok(None);
                 };
                 Ok(Some(entry_identity(&to)? == Some(from)))
+            })
+            .await
+    }
+
+    pub(crate) async fn compare_symlinks(
+        &self,
+        from: PathBuf,
+        to: PathBuf,
+    ) -> std::io::Result<crate::Symlinks> {
+        SyscallPool::global()
+            .submit(move || {
+                if unfollowed_identity(&from)? == unfollowed_identity(&to)? {
+                    return Ok(crate::Symlinks::OneEntry);
+                }
+                Ok(match (std::fs::read_link(&from), std::fs::read_link(&to)) {
+                    (Ok(from), Ok(to)) if from == to => crate::Symlinks::Alike,
+                    (Ok(_), Ok(_)) => crate::Symlinks::Unlike,
+                    (Err(_), Err(_)) => crate::Symlinks::Neither,
+                    _ => crate::Symlinks::Apart,
+                })
             })
             .await
     }
@@ -1149,6 +1180,15 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>>
     }
 }
 
+/// The device and inode numbers of the entry `path` names, a symbolic link as the link itself.
+#[cfg(target_family = "unix")]
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// The device and inode numbers of the file `file` has open.
 #[cfg(target_family = "unix")]
 fn handle_file_id(file: &File) -> std::io::Result<(u64, u64)> {
@@ -1181,6 +1221,23 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 1
         Err(err) => return Err(err),
     };
     handle_file_id(&file).map(Some)
+}
+
+/// The volume serial number and file ID of the entry `path` names, a symbolic link or junction as
+/// the reparse point itself, read as [`entry_identity`] reads them.
+#[cfg(target_family = "windows")]
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16])> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    handle_file_id(&file)
 }
 
 /// The volume serial number and file ID of the file `file` has open, read as [`entry_identity`]
@@ -1301,6 +1358,7 @@ fn symlink_stat_impl(path: &std::path::Path) -> std::io::Result<crate::Stat> {
     attribute_stat(path, false).unwrap_or_else(|| {
         std::fs::symlink_metadata(path).map(|metadata| crate::Stat {
             kind: crate::stat::attribute_kind(metadata.file_attributes()),
+            reparse_point: crate::stat::is_reparse_point(metadata.file_attributes()),
             ..crate::Stat::from(&metadata)
         })
     })
@@ -1376,6 +1434,22 @@ fn read_at_impl(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<
 #[cfg(target_family = "windows")]
 fn write_at_impl(file: &File, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
     crate::overlapped::write_at(file, buffer, offset)
+}
+
+/// Writes all of `data` at `offset` of `file`, looping over short writes.
+pub(crate) fn write_all_at_impl(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        let written = write_at_impl(file, &data[done..], offset + done as u64)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "file refused further writes",
+            ));
+        }
+        done += written;
+    }
+    Ok(())
 }
 
 /// Writes `buffers` to `file` from its start and, with `durable`, syncs it. The segments are

@@ -80,10 +80,15 @@ impl MutableStore for SlowListMutableStore {
             .await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn list(
         self: Arc<Self>,
         _partition: Partition,
         _key_type: KeyType,
+        _consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         Err(StoreError::from(SlowDown))
     }

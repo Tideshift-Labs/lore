@@ -26,8 +26,12 @@ use lore_base::lore_warn;
 use lore_base::types::RepositoryId;
 use lore_credential::get_domain_or_empty;
 use lore_credential::insecure_decode_token;
+use lore_credential::is_token_expired;
+use lore_credential::is_token_expired_at;
 use lore_credential::token_store;
 use lore_credential::token_store::Refreshed;
+use lore_credential::token_store::StoredToken;
+use lore_credential::token_store::TokenReceipt;
 use lore_credential::token_store::tokens_only_for_recipient_domain;
 use lore_credential::unsigned_identity_token;
 use lore_credential::verify_jwt_usage_for_remote;
@@ -88,7 +92,9 @@ type Flight = (Arc<Mutex<()>>, usize);
 #[lore_macro::test_pub]
 struct AuthzCache {
     epoch: tokio::sync::RwLock<()>,
-    tokens: parking_lot::Mutex<HashMap<AuthzKey, String>>,
+    /// Each token with its receipt (upstream v0.15.0 `e0a8ad76`), so its expiry is measured from
+    /// when it was received rather than against a local clock that may be skewed.
+    tokens: parking_lot::Mutex<HashMap<AuthzKey, StoredToken>>,
     flights: parking_lot::Mutex<HashMap<AuthzKey, Flight>>,
 }
 
@@ -243,7 +249,10 @@ pub(crate) async fn forget_refused_authorization(
     let _flight = ticket.flight.lock().await;
     {
         let mut tokens = authz.tokens.lock();
-        if tokens.get(&cache_key).is_some_and(|token| token == refused) {
+        if tokens
+            .get(&cache_key)
+            .is_some_and(|entry| entry.token == refused)
+        {
             tokens.remove(&cache_key);
         }
     }
@@ -275,37 +284,77 @@ pub fn authentication_refresh_due(expires_ms: u64, now_ms: u64) -> bool {
     expires_ms <= now_ms.saturating_add(AUTHENTICATION_REFRESH_LEAD_MS)
 }
 
-fn token_is_unexpired(token: &str, now_ms: u64) -> bool {
-    lore_credential::user_info_from_token(token.to_string())
-        .is_none_or(|info| info.expires > now_ms)
+/// Whether a token whose claims are `info`, received as `receipt` says, is due for refresh at
+/// `now_ms`: it expires within [`AUTHENTICATION_REFRESH_LEAD_MS`].
+///
+/// Upstream v0.15.0 (`e0a8ad76`) measures expiry from the receipt, so a skewed local clock does
+/// not move it. The fork keeps its lead window on top: the receipt-relative check is asked at
+/// `now_ms` plus the lead. Without a receipt it is exactly [`authentication_refresh_due`].
+#[lore_macro::test_pub]
+fn authentication_refresh_due_for(
+    info: &lore_credential::UserInfo,
+    receipt: TokenReceipt,
+    now_ms: u64,
+) -> bool {
+    is_token_expired_at(
+        info.issued_at,
+        info.expires,
+        receipt.received_at,
+        receipt.lifetime_ms,
+        now_ms.saturating_add(AUTHENTICATION_REFRESH_LEAD_MS),
+    )
+}
+
+/// Whether `stored` may still be sent at `now_ms`. An opaque token is. A JWT is unless it has
+/// expired, measured from its receipt where it has one (upstream v0.15.0 `e0a8ad76`), so a
+/// token just refreshed is usable on a client whose clock runs ahead of the issuer's. Without a
+/// receipt this is the JWT `exp` against `now_ms`.
+fn token_is_unexpired(stored: &StoredToken, now_ms: u64) -> bool {
+    lore_credential::user_info_from_token(stored.token.clone()).is_none_or(|info| {
+        !is_token_expired_at(
+            info.issued_at,
+            info.expires,
+            stored.receipt.received_at,
+            stored.receipt.lifetime_ms,
+            now_ms,
+        )
+    })
+}
+
+/// A token without receipt metadata, such as a supplied one, whose expiry is read from its claims.
+fn unreceipted(token: String) -> StoredToken {
+    StoredToken {
+        token,
+        receipt: TokenReceipt::default(),
+    }
 }
 
 /// `identity`'s authentication token to send to `remote_domain` once a refresh has run or been
 /// given up on: the one stored for that domain if it is unexpired, which is the refreshed token
-/// or one another caller stored meanwhile, else `current_token` if it is unexpired, else `None`.
+/// or one another caller stored meanwhile, else `current` if it is unexpired, else `None`.
 ///
 /// The stored token is read for `remote_domain`, so it is sent only where the issuer named in
-/// it allows. `current_token` came through the same filter before the refresh started.
+/// it allows. `current` came through the same filter before the refresh started.
 async fn usable_authentication_token(
     auth_url: &str,
     identity: &str,
     remote_domain: &str,
-    current_token: &str,
-) -> Option<String> {
+    current: &StoredToken,
+) -> Option<StoredToken> {
     let now_ms = current_time_ms();
-    let stored = token_store::load_user_token_from_store(
+    let stored = token_store::load_stored_token_from_store(
         auth_url,
         identity,
         tokens_only_for_recipient_domain(remote_domain.to_string()),
     )
     .await
     .ok()
-    .filter(|token| token_is_unexpired(token, now_ms));
+    .filter(|stored| token_is_unexpired(stored, now_ms));
     if stored.is_some() {
         return stored;
     }
-    if token_is_unexpired(current_token, now_ms) {
-        return Some(current_token.to_string());
+    if token_is_unexpired(current, now_ms) {
+        return Some(current.clone());
     }
     lore_debug!("Skipping identity {identity}, no unexpired authn token for {remote_domain}");
     None
@@ -349,25 +398,31 @@ async fn refresh_authentication_if_needed_with_timeouts(
             &auth_endpoint,
             remote_domain,
             identity,
-            current_token,
+            unreceipted(current_token),
             timeouts,
         )
         .await
-        .unwrap_or_default(),
+        .map_or_default(|stored| stored.token),
         Err(err) => {
             lore_debug!(
                 "No authentication implementation to refresh {identity} at {auth_url}: {err}"
             );
-            usable_authentication_token(auth_url, identity, remote_domain, &current_token)
-                .await
-                .unwrap_or_default()
+            usable_authentication_token(
+                auth_url,
+                identity,
+                remote_domain,
+                &unreceipted(current_token),
+            )
+            .await
+            .map_or_default(|stored| stored.token)
         }
     }
 }
 
-/// `current_token`, `identity`'s authentication token from the store, or the token that
-/// replaces it when its expiry is within [`AUTHENTICATION_REFRESH_LEAD_MS`]: one obtained with
-/// the stored refresh token, or one another caller has stored meanwhile.
+/// `current`, `identity`'s authentication token from the store with its receipt, or the token
+/// that replaces it when its expiry is within [`AUTHENTICATION_REFRESH_LEAD_MS`]
+/// ([`authentication_refresh_due_for`]): one obtained with the stored refresh token, or one
+/// another caller has stored meanwhile.
 ///
 /// When no usable token remains it fails as upstream's refresh does (v0.14, 822fa4a3): with
 /// `NotAuthenticated` when there is no refresh token or the issuer refused or failed the grant,
@@ -391,21 +446,21 @@ async fn refresh_authentication_if_due(
     auth_endpoint: &AuthEndpoint,
     remote_domain: &str,
     identity: &str,
-    current_token: String,
+    current: StoredToken,
     timeouts: AuthenticationRefreshTimeouts,
-) -> Result<String, ExchangeError> {
-    let Some(current_info) = lore_credential::user_info_from_token(current_token.clone()) else {
+) -> Result<StoredToken, ExchangeError> {
+    let Some(current_info) = lore_credential::user_info_from_token(current.token.clone()) else {
         // Preserve the historical behavior for opaque/non-JWT credentials.
-        return Ok(current_token);
+        return Ok(current);
     };
-    if !authentication_refresh_due(current_info.expires, current_time_ms()) {
-        return Ok(current_token);
+    if !authentication_refresh_due_for(&current_info, current.receipt, current_time_ms()) {
+        return Ok(current);
     }
 
     let (answer, refreshed) = tokio::sync::oneshot::channel();
     let endpoint = auth_endpoint.clone();
     let user = identity.to_owned();
-    let presented = current_token.clone();
+    let presented = current.token.clone();
     let lock_timeout = timeouts.lock;
     lore_spawn_guarded!(async move {
         let lease = tokio::time::timeout(
@@ -427,6 +482,7 @@ async fn refresh_authentication_if_due(
                             {
                                 Ok(authn) => Refreshed::Token {
                                     token: authn.token,
+                                    lifetime_ms: authn.lifetime_ms,
                                     refresh_token: authn.refresh_token,
                                     refresh_expires: authn.refresh_expires_ms,
                                     scope: authn.scope,
@@ -479,10 +535,9 @@ async fn refresh_authentication_if_due(
             Some(ExchangeError::from(Disconnected))
         }
     };
-    match usable_authentication_token(&auth_endpoint.url, identity, remote_domain, &current_token)
-        .await
+    match usable_authentication_token(&auth_endpoint.url, identity, remote_domain, &current).await
     {
-        Some(token) => Ok(token),
+        Some(stored) => Ok(stored),
         None => Err(failure.unwrap_or_else(|| {
             NotAuthenticated::new(format!(
                 "no unexpired authentication token is stored for identity {identity} for {remote_domain}; sign in again"
@@ -499,16 +554,16 @@ async fn login_token_for_auth_service(
     auth_endpoint: &AuthEndpoint,
     identity: &str,
     identity_token: &str,
-) -> Result<String, ExchangeError> {
+) -> Result<StoredToken, ExchangeError> {
     if !identity_token.is_empty() {
         return lore_credential::user_info_from_token(identity_token.to_owned())
-            .map(|info| info.token)
+            .map(|info| unreceipted(info.token))
             .ok_or_else(|| {
                 NotAuthenticated::new("the supplied identity token is not a readable token").into()
             });
     }
     let auth_domain = get_domain_or_empty(&auth_endpoint.url);
-    let token = token_store::load_user_token_from_store(
+    let stored = token_store::load_stored_token_from_store(
         &auth_endpoint.url,
         identity,
         tokens_only_for_recipient_domain(auth_domain.clone()),
@@ -531,7 +586,7 @@ async fn login_token_for_auth_service(
         auth_endpoint,
         &auth_domain,
         identity,
-        token,
+        stored,
         AUTHENTICATION_REFRESH_TIMEOUTS,
     )
     .await
@@ -649,10 +704,31 @@ pub async fn exchange_custom_resource(
     .await
 }
 
-/// True when `token` decodes and has not expired.
-fn authorization_is_current(token: &str) -> bool {
-    lore_credential::user_info_from_token(token.to_string())
-        .is_some_and(|user_info| !is_expired(user_info.expires))
+/// True when `entry`'s token decodes and has not expired, measured from its receipt where it has
+/// one (upstream v0.15.0 `e0a8ad76`).
+fn authorization_is_current(entry: &StoredToken) -> bool {
+    lore_credential::user_info_from_token(entry.token.clone()).is_some_and(|user_info| {
+        !is_token_expired(
+            user_info.issued_at,
+            user_info.expires,
+            entry.receipt.received_at,
+            entry.receipt.lifetime_ms,
+        )
+    })
+}
+
+/// Receipt metadata for an exchanged authorization token. On OIDC Tier 1 the exchange returns the
+/// login token itself, so inheriting its original receipt keeps its lifetime from resetting.
+fn exchanged_receipt(
+    authz_token: &str,
+    authz_lifetime_ms: Option<u64>,
+    authn: &StoredToken,
+) -> TokenReceipt {
+    if authz_token == authn.token {
+        authn.receipt
+    } else {
+        TokenReceipt::now(authz_lifetime_ms)
+    }
 }
 
 /// The cache, token-store and exchange steps shared by [`exchange`] and
@@ -692,40 +768,42 @@ async fn cached_authorization(
     let _epoch = authz.epoch.read().await;
 
     let cached = authz.tokens.lock().get(&cache_key).cloned();
-    if let Some(token) = cached
-        && authorization_is_current(&token)
+    if let Some(entry) = cached
+        && authorization_is_current(&entry)
     {
         lore_trace!("Using cached authz token for {cache_key:?}");
-        return Ok(token);
+        return Ok(entry.token);
     }
 
     // Declared before the guard, so the guard is released before the ticket.
     let ticket = FlightTicket::join(&cache_key);
     let _flight = ticket.flight.lock().await;
 
-    let cached = authz.tokens.lock().get(&cache_key).cloned();
+    let mut cached = authz.tokens.lock().get(&cache_key).cloned();
     lore_trace!("Check for cached authz token for {cache_key:?}");
-    let mut token = cached.unwrap_or_default();
 
-    if !token.is_empty() {
+    if cached.is_some() {
         lore_trace!("Found cached authz token for {cache_key:?}");
     } else if !supplied_credentials {
         lore_trace!("Check for token store authz token for {token_store_key:?}");
-        token = token_store::load_user_token_from_store(
+        if let Ok(stored) = token_store::load_stored_token_from_store(
             &token_store_key,
             identity,
             tokens_only_for_recipient_domain(recipient_domain.clone()),
         )
         .await
-        .unwrap_or_default();
+        {
+            cached = Some(stored);
+        }
     }
 
-    if !token.is_empty() {
+    if let Some(entry) = cached {
         lore_trace!("Validating token expiry");
-        if let Some(user_info) = lore_credential::user_info_from_token(token.clone()) {
-            if !is_expired(user_info.expires) {
+        if lore_credential::user_info_from_token(entry.token.clone()).is_some() {
+            if authorization_is_current(&entry) {
                 lore_trace!("Using authz token for {cache_key:?}");
-                authz.tokens.lock().insert(cache_key, token.clone());
+                let token = entry.token.clone();
+                authz.tokens.lock().insert(cache_key, entry);
                 return Ok(token);
             } else {
                 lore_debug!("Authz token for {cache_key:?} has expired");
@@ -737,7 +815,7 @@ async fn cached_authorization(
         lore_trace!("No stored authz token found for {cache_key:?}");
     }
 
-    let (token, acceptable_root_domains) = exchange_fresh(
+    let (token, acceptable_root_domains, receipt) = exchange_fresh(
         auth_endpoint,
         identity,
         resource,
@@ -747,14 +825,21 @@ async fn cached_authorization(
     .await?;
 
     lore_trace!("Cached authz token for {cache_key:?}");
-    authz.tokens.lock().insert(cache_key, token.clone());
+    authz.tokens.lock().insert(
+        cache_key,
+        StoredToken {
+            token: token.clone(),
+            receipt,
+        },
+    );
 
     if !supplied_credentials {
-        let _ = token_store::store_user_token(
+        let _ = token_store::store_user_token_with_receipt(
             &token_store_key,
             identity,
             &token,
             acceptable_root_domains,
+            receipt,
         )
         .await
         .map_err(|err| {
@@ -767,21 +852,21 @@ async fn cached_authorization(
 
 /// Loads the authentication token, runs the exchange with the registered
 /// `Authentication` implementation and checks the result. Returns the
-/// authorization token and the root domains it may be sent to.
+/// authorization token, the root domains it may be sent to, and its receipt.
 async fn exchange_fresh(
     auth_endpoint: &AuthEndpoint,
     identity: &str,
     resource: AuthzResource<'_>,
     recipient_domain: &str,
     identity_token: &str,
-) -> Result<(String, Vec<String>), ExchangeError> {
+) -> Result<(String, Vec<String>, TokenReceipt), ExchangeError> {
     // Load authn token for the auth service domain
     lore_trace!("Authorizing using authn identity: {identity}");
     let auth_url = auth_endpoint.url.as_str();
-    let auth_service_only_token =
-        login_token_for_auth_service(auth_endpoint, identity, identity_token)
-            .await
-            .inspect_err(|err| lore_debug!("Unable to perform authz exchange: {err}"))?;
+    let auth_service_only = login_token_for_auth_service(auth_endpoint, identity, identity_token)
+        .await
+        .inspect_err(|err| lore_debug!("Unable to perform authz exchange: {err}"))?;
+    let auth_service_only_token = auth_service_only.token.as_str();
     lore_trace!("Authorizing using endpoint: {auth_endpoint}");
 
     let time_start = Instant::now();
@@ -798,7 +883,7 @@ async fn exchange_fresh(
             auth_impl
                 .exchange_for_repository(
                     auth_url,
-                    &auth_service_only_token,
+                    auth_service_only_token,
                     repository,
                     &correlation_id,
                 )
@@ -808,7 +893,7 @@ async fn exchange_fresh(
             auth_impl
                 .exchange_for_custom_resources(
                     auth_url,
-                    &auth_service_only_token,
+                    auth_service_only_token,
                     &[resource_id],
                     &correlation_id,
                 )
@@ -854,7 +939,13 @@ async fn exchange_fresh(
         time_start.elapsed().as_millis()
     );
 
-    Ok((token, decoded_token.claims.acceptable_root_domains()))
+    let receipt = exchanged_receipt(&token, authz.lifetime_ms, &auth_service_only);
+
+    Ok((
+        token,
+        decoded_token.claims.acceptable_root_domains(),
+        receipt,
+    ))
 }
 
 /// The authentication and authorization tokens, and the identity, for a server that
@@ -988,7 +1079,7 @@ async fn auth_exchange_for_identity(
 ) -> ((String, String, String), Option<ExchangeError>) {
     let unresolved =
         |err: ExchangeError| ((String::new(), String::new(), String::new()), Some(err));
-    let authentication_token = match token_store::load_user_token(
+    let stored_authentication = match token_store::load_stored_token(
         &auth_endpoint.url,
         identity,
         tokens_only_for_recipient_domain(remote_domain.to_string()),
@@ -997,12 +1088,12 @@ async fn auth_exchange_for_identity(
     )
     .await
     {
-        Ok(token) => token,
+        Ok(stored) => stored,
         // A supplied access token authorizes on its own, so carry on without an
         // authentication token: the repository service is sent the access token
         // instead, any other service that needs an authentication token fails
         // where it uses it, and the ones that only need authorization still work.
-        Err(_) if !access_token.is_empty() => String::new(),
+        Err(_) if !access_token.is_empty() => unreceipted(String::new()),
         Err(err) if err.is_token_not_found() => {
             lore_debug!(
                 "Auth exchange failed, no authentication token stored for {identity} that may be sent to {remote_domain}"
@@ -1031,16 +1122,16 @@ async fn auth_exchange_for_identity(
             auth_endpoint,
             remote_domain,
             identity,
-            authentication_token,
+            stored_authentication,
             AUTHENTICATION_REFRESH_TIMEOUTS,
         )
         .await
         {
-            Ok(token) => token,
+            Ok(stored) => stored.token,
             Err(err) => return unresolved(err),
         }
     } else {
-        authentication_token
+        stored_authentication.token
     };
     if identity_token.is_empty() && access_token.is_empty() && authentication_token.is_empty() {
         lore_debug!("Skipping identity {identity}, authn token is expired");
@@ -1193,7 +1284,7 @@ async fn auth_exchange_custom_resource_for_identity(
     identity_token: &str,
     access_token: &str,
 ) -> (String, String, String) {
-    let authentication_token = token_store::load_user_token(
+    let stored_authentication = token_store::load_stored_token(
         &auth_endpoint.url,
         identity,
         tokens_only_for_recipient_domain(remote_domain.to_string()),
@@ -1201,12 +1292,12 @@ async fn auth_exchange_custom_resource_for_identity(
         access_token,
     )
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| unreceipted(String::new()));
 
     // A supplied access token authorizes on its own, so carry on without an
     // authentication token: the services that need one fail where they use it,
     // and the ones that only need authorization still work.
-    if authentication_token.is_empty() && access_token.is_empty() {
+    if stored_authentication.token.is_empty() && access_token.is_empty() {
         lore_debug!(
             "Auth exchange failed, no authentication token stored for {identity} that may be sent to {remote_domain}"
         );
@@ -1220,16 +1311,16 @@ async fn auth_exchange_custom_resource_for_identity(
             auth_endpoint,
             remote_domain,
             identity,
-            authentication_token,
+            stored_authentication,
             AUTHENTICATION_REFRESH_TIMEOUTS,
         )
         .await
         {
-            Ok(token) => token,
+            Ok(stored) => stored.token,
             Err(_) => return (String::new(), String::new(), String::new()),
         }
     } else {
-        authentication_token
+        stored_authentication.token
     };
     if identity_token.is_empty() && access_token.is_empty() && authentication_token.is_empty() {
         lore_debug!("Skipping identity {identity}, authn token is expired");

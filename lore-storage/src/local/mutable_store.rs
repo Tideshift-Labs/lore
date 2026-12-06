@@ -31,6 +31,7 @@ use crate::Address;
 use crate::FlushOptions;
 use crate::Hash;
 use crate::Partition;
+use crate::ReadConsistency;
 use crate::errors::AddressNotFound;
 use crate::immutable_store::ImmutableStore;
 use crate::immutable_store::StoreError;
@@ -74,6 +75,11 @@ pub struct MutableStoreSettings {
     /// Reuse the in-memory state across holds of the store's flock when its epoch is
     /// unchanged, rather than reloading at the first claim after a release. Default is `false`.
     pub reuse_state_across_holds: bool,
+    /// Most delayed group flushes in flight at once, or `None` for no cap. It limits only how
+    /// many groups write at once: delayed flushes run either way. A group past the cap waits for
+    /// its turn after its delay, in the order the groups became due. Explicit flushes are not
+    /// capped. The default is `None`.
+    pub max_parallel_background_flushes: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for MutableStoreSettings {
@@ -84,6 +90,7 @@ impl Default for MutableStoreSettings {
             fan_out_threshold: crate::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
             authoritative: false,
             reuse_state_across_holds: false,
+            max_parallel_background_flushes: None,
         }
     }
 }
@@ -346,6 +353,7 @@ pub struct LocalMutableStore {
     pub flush_delay_seconds: u64,
     pub needs_upgrade: AtomicBool,
     pub authoritative: bool,
+    background_flushes: crate::local::background_flush::BackgroundFlushes,
 
     /// This store's cross-process lock, or `None` for an in-memory store.
     ///
@@ -1339,6 +1347,10 @@ impl LocalMutableStore {
             flush_delay_seconds,
             needs_upgrade: AtomicBool::new(needs_upgrade),
             authoritative,
+            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
+                settings.max_parallel_background_flushes,
+                &crate::local::background_flush::MUTABLE,
+            ),
             version,
             settings,
         };
@@ -1373,6 +1385,10 @@ impl LocalMutableStore {
             // Authoritative: a corrupt bucket must fail the upgrade, not be
             // silently dropped.
             authoritative: true,
+            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
+                None,
+                &crate::local::background_flush::MUTABLE,
+            ),
             version: MutableStoreVersion::LazyFanOut,
             settings: MutableStoreSettings::default(),
         }
@@ -1498,7 +1514,8 @@ impl LocalMutableStore {
     }
 
     /// Writes out every dirty bucket in one group, after a delay, as the immutable store's
-    /// delayed flush does.
+    /// delayed flush does. Once the delay is up, a sweep with something to write waits for room
+    /// under [`MutableStoreSettings::max_parallel_background_flushes`].
     ///
     /// One sweep per group rather than a task per bucket — the shape the immutable
     /// store's delayed flush has. See [`MutableStoreGroup::flush`] for why the handle
@@ -1517,9 +1534,30 @@ impl LocalMutableStore {
     /// it was about to write had already been invalidated and must not reach disk.
     #[lore_macro::test_pub]
     async fn flush_delayed(weak_ref: Weak<LocalMutableStore>, group_index: usize, delay: u64) {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        // Even a zero sleep waits for the timer's next millisecond tick.
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
         #[cfg(feature = "test-util")]
         let _task = crate::test_util::store_task(crate::test_util::StoreTask::MutableDelayedFlush);
+        let Some(store) = weak_ref.upgrade().filter(|store| store.path.is_some()) else {
+            return;
+        };
+        // A sweep that is to write nothing takes no turn under the cap, and isn't counted as a
+        // flush. Changes made after this look are still written by the sweep, without a turn.
+        let flushes = store.group[group_index]
+            .dirty
+            .iter()
+            .any(|flag| flag.load(atomic::Ordering::Relaxed))
+            .then(|| store.background_flushes.clone());
+        // Waits without a strong reference, so that a store dropped meanwhile isn't kept alive by
+        // the flushes queued behind the cap. The group's `scheduled` flag stays set while this
+        // waits, so a change made meanwhile is written by this sweep rather than queueing another.
+        drop(store);
+        let _flush = match &flushes {
+            Some(flushes) => Some(flushes.begin(group_index).await),
+            None => None,
+        };
         if let Some(store) = weak_ref.upgrade()
             && let Some(path) = store.path.as_ref()
         {
@@ -2057,6 +2095,11 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         self.lock.as_ref()?.try_join(Intent::Read)
     }
 
+    /// Marks the key type in byte 2, as every key this store keeps.
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        Key::make_typed(key, key_type).hash()
+    }
+
     // Assumes that payload has been validated to match the given hash prior to
     // calling this function to store the content payload - no hash validation done
     async fn store(
@@ -2223,6 +2266,7 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        _consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         let (stream, sender) = KeyValueStream::new();
 

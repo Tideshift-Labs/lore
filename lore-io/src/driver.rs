@@ -18,9 +18,9 @@
 //!
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
-//! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`
-//! and `names_one_entry` run on the syscall pool, and `remove_dir_all_in_background` on a thread
-//! of its own.
+//! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`,
+//! `names_one_entry` and `compare_symlinks` run on the syscall pool, and
+//! `remove_dir_all_in_background` on a thread of its own.
 //!
 //! There is no trait, and none is needed to make that complete: adding a variant to
 //! [`DriverInner`] makes every match here non-exhaustive, and filling those arms in requires
@@ -58,9 +58,9 @@ use crate::uring::UringDriver;
 ///
 /// [`IoDriver::read_file_bytes`] and [`IoDriver::write_file_bytes`] exist to keep a scan over
 /// many small files at one dispatch each. Both hold a pool thread for the whole transfer and hold
-/// the whole file resident, so reaching for them with a large file would occupy one of at most
-/// `min(2 × cores, 16)` threads for its duration. A caller with a large file wants [`open`] plus
-/// [`read_exact_at`] or [`write_all_at`], which read and write a bounded length at a time.
+/// the whole file resident, so reaching for them with a large file would occupy one of the pool's
+/// threads for its duration. A caller with a large file wants [`open`] plus [`read_exact_at`] or
+/// [`write_all_at`], which read and write a bounded length at a time.
 ///
 /// [`open`]: IoDriver::open
 /// [`read_exact_at`]: crate::IoFile::read_exact_at
@@ -250,6 +250,8 @@ impl IoDriver {
     ) -> std::io::Result<IoFile> {
         let std_options = options.to_std();
         let path = path.as_ref().to_path_buf();
+        #[cfg(all(feature = "test-util", target_family = "windows"))]
+        let refused_writes = crate::unbuffered::test_util::refused_open(&path, options)?;
         let file = match &*self.inner {
             DriverInner::Psync(driver) => driver.open(std_options, path).await?,
             #[cfg(target_os = "linux")]
@@ -257,7 +259,10 @@ impl IoDriver {
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.open(std_options, path).await?,
         };
-        Ok(IoFile::new(self.clone(), Arc::new(file)))
+        let file = IoFile::new(self.clone(), Arc::new(file));
+        #[cfg(all(feature = "test-util", target_family = "windows"))]
+        let file = file.refusing_writes(refused_writes);
+        Ok(file)
     }
 
     /// Prepares `file`, which the caller opened, for this driver's operations as an open prepares
@@ -486,6 +491,27 @@ impl IoDriver {
         to: impl Into<PathBuf>,
     ) -> std::io::Result<Option<bool>> {
         PsyncDriver.names_one_entry(from.into(), to.into()).await
+    }
+
+    /// How `from` and `to` compare as symbolic links, neither followed: [`Symlinks::OneEntry`]
+    /// where the two name one entry, as two spellings of a name do on a file system that folds
+    /// case, [`Symlinks::Alike`] where they are two symbolic links holding the same target text,
+    /// [`Symlinks::Unlike`] where they are two holding other target text, [`Symlinks::Apart`] where
+    /// one is a symbolic link and the other is not, and [`Symlinks::Neither`] where neither is. An
+    /// error where either names nothing. Both paths are read in one job on the syscall pool, as
+    /// [`Self::names_one_entry`] reads them.
+    ///
+    /// [`Symlinks::OneEntry`]: crate::Symlinks::OneEntry
+    /// [`Symlinks::Alike`]: crate::Symlinks::Alike
+    /// [`Symlinks::Unlike`]: crate::Symlinks::Unlike
+    /// [`Symlinks::Apart`]: crate::Symlinks::Apart
+    /// [`Symlinks::Neither`]: crate::Symlinks::Neither
+    pub async fn compare_symlinks(
+        &self,
+        from: impl Into<PathBuf>,
+        to: impl Into<PathBuf>,
+    ) -> std::io::Result<crate::Symlinks> {
+        PsyncDriver.compare_symlinks(from.into(), to.into()).await
     }
 
     pub async fn rename(
@@ -794,12 +820,39 @@ impl IoDriver {
         check_whole_file_len(data.len())?;
         let path = path.as_ref().to_path_buf();
         match &*self.inner {
-            DriverInner::Psync(driver) => driver.write_file_bytes(path, data, durable).await,
+            DriverInner::Psync(driver) => driver
+                .write_file_bytes(path, data, durable, false)
+                .await
+                .map(|(metadata, _)| metadata),
             #[cfg(target_os = "linux")]
             DriverInner::Uring(driver) => driver.write_file_bytes(path, data, durable).await,
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.write_file_bytes(path, data, durable).await,
         }
+    }
+
+    /// Writes `data` as the entire contents of `path` as [`Self::write_file_bytes`] does, in one
+    /// job, unbuffered on Windows: the file is written past the file cache in one write of `data`
+    /// padded with zeros to a multiple of [`crate::UNBUFFERED_ALIGNMENT`], and its end then set to
+    /// the length of `data`, so it holds no cache pages afterwards and its first read comes from
+    /// the device. The copy into aligned memory goes to a buffer each pool thread keeps. A volume
+    /// that refuses the unbuffered open or write ([`crate::unbuffered_refused`]) has the file
+    /// written through the file cache, counted in [`crate::unbuffered_fallbacks`]. Elsewhere it
+    /// is [`Self::write_file_bytes`]. Answers the metadata and whether the file was written
+    /// unbuffered.
+    ///
+    /// Every backend runs this on the syscall pool, so it goes there directly, as
+    /// [`Self::write_file_segments_atomic`] does.
+    pub async fn write_file_bytes_unbuffered(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+        durable: bool,
+    ) -> std::io::Result<(std::fs::Metadata, bool)> {
+        check_whole_file_len(data.len())?;
+        PsyncDriver
+            .write_file_bytes(path.as_ref().to_path_buf(), data, durable, true)
+            .await
     }
 
     pub(crate) async fn read_at_raw(

@@ -3,10 +3,35 @@
 import os
 
 import pytest
-from error_types import LOCAL_MODIFICATIONS, LocalChanges
-from link_helpers import build_nested_link_repos_at, fail_unless_holds, link_pin
-from lore_parsers import parse_status_json
-from test_utils import to_posix, unstaged_entries, working_tree_files
+from error_types import (
+    INVALID_ARGUMENTS,
+    LOCAL_MODIFICATIONS,
+    ImproperArgumentsError,
+    LocalChanges,
+)
+from link_helpers import (
+    add_a_link,
+    build_nested_link_repos_at,
+    fail_unless_holds,
+    link_pin,
+    link_pin_at,
+    make_parent_with_link,
+    make_repo,
+    push_revision,
+    remote_branch_entries,
+    remote_branch_names,
+    scoped_link_commit,
+)
+from lore_parsers import parse_jsonl, parse_status_json
+from test_utils import (
+    read_text,
+    registered_links,
+    status_by_path,
+    to_posix,
+    unstaged_entries,
+    view_file,
+    working_tree_files,
+)
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -20,10 +45,9 @@ def test_link_scan_keeps_a_nested_mount_missing_from_the_working_tree(new_lore_r
         new_lore_repo, "b", "sub/c"
     )
     sibling = f"{b_mount}/sub/notes.txt"
-    repo_a.write_files({sibling: "sibling\n"})
-    repo_a.stage(sibling)
-    repo_a.commit("Add a file beside the nested mount")
-    repo_a.push()
+    repo_a.write_commit_push(
+        "Add a file beside the nested mount", {sibling: "sibling\n"}
+    )
 
     clone = repo_a.clone()
     clone.rmtree(f"{b_mount}/sub")
@@ -55,13 +79,13 @@ def test_link_info_reports_nested_link_with_full_path(new_lore_repo):
         new_lore_repo, "libs/vendor/b", "c"
     )
 
-    output = repo_a.link_info(nested_mount)
+    [info] = parse_jsonl(repo_a.link_info(nested_mount, json=True), "linkInfo")
 
-    assert f"Link path: {nested_mount}" in output, (
-        f"link info must report a nested link's full mount path.\nOutput:\n{output}"
+    assert info["entry"]["linkPath"] == nested_mount, (
+        f"link info must report a nested link's full mount path: {info}"
     )
-    assert repo_c.get_id() in output, (
-        f"link info must report the innermost linked repository.\nOutput:\n{output}"
+    assert info["entry"]["link"] == repo_c.get_id(), (
+        f"link info must report the innermost linked repository: {info}"
     )
 
 
@@ -74,37 +98,20 @@ def test_nested_link_probe(new_lore_repo):
     clones in, C appears in the link list, and the nesting survives a commit +
     fresh clone round-trip.
     """
-    # --- Repo C: the innermost target -------------------------------------
-    repo_c = new_lore_repo()
-    c_file = "c-data/inner.txt"
-    repo_c.make_dirs(os.path.dirname(c_file))
-    with repo_c.open_file(c_file, "w+") as f:
-        f.writelines(["content from repository C\n"])
-    repo_c.stage(scan=True)
-    repo_c.commit("C initial")
-    repo_c.push()
-
-    # --- Repo B: the middle repo that A will link ------------------------
-    repo_b = new_lore_repo()
-    b_file = "b-root.txt"
-    b_subdir_file = "b-dir/nested.txt"
-    with repo_b.open_file(b_file, "w+") as f:
-        f.writelines(["content from repository B\n"])
-    repo_b.make_dirs(os.path.dirname(b_subdir_file))
-    with repo_b.open_file(b_subdir_file, "w+") as f:
-        f.writelines(["nested content from repository B\n"])
-    repo_b.stage(scan=True)
-    repo_b.commit("B initial")
-    repo_b.push()
-
-    # --- Repo A: the outermost parent ------------------------------------
-    repo_a = new_lore_repo()
-    a_file = "a-root.txt"
-    with repo_a.open_file(a_file, "w+") as f:
-        f.writelines(["content from repository A\n"])
-    repo_a.stage(scan=True)
-    repo_a.commit("A initial")
-    repo_a.push()
+    repo_c = make_repo(
+        new_lore_repo, {"c-data/inner.txt": "content from repository C\n"}, "C initial"
+    )
+    repo_b = make_repo(
+        new_lore_repo,
+        {
+            "b-root.txt": "content from repository B\n",
+            "b-dir/nested.txt": "nested content from repository B\n",
+        },
+        "B initial",
+    )
+    repo_a = make_repo(
+        new_lore_repo, {"a-root.txt": "content from repository A\n"}, "A initial"
+    )
 
     # Step 1: link B into A. This is an ordinary (non-nested) link and must
     # succeed — establishes the mount we then try to nest inside.
@@ -125,9 +132,9 @@ def test_nested_link_probe(new_lore_repo):
 
     # Step 2: resolve/read machinery through the link works — confirm A can
     # still walk B's subtree via link list and status without error.
-    link_list = repo_a.link_list()
-    assert repo_b.get_id() in link_list, "B should appear in A's link list"
-    assert b_mount in link_list, "B's mount path should appear in A's link list"
+    assert registered_links(repo_a) == {b_mount: repo_b.get_id()}, (
+        "B should appear in A's link list at its mount"
+    )
 
     # Step 3: the nested link — add a link to C at a path inside B's mounted
     # subtree (vendor/b/vendor/c). `link add` resolves through B's link, stages
@@ -147,12 +154,8 @@ def test_nested_link_probe(new_lore_repo):
     )
 
     # C should appear in the link registry alongside B.
-    nested_link_list = repo_a.link_list()
-    assert repo_c.get_id() in nested_link_list, (
-        "C should appear in the link list once nested-linked"
-    )
-    assert nested_mount in nested_link_list, (
-        "Nested mount path should appear in the link list"
+    assert registered_links(repo_a)[nested_mount] == repo_c.get_id(), (
+        "C should appear in the link list at its nested mount"
     )
 
     # And it must survive a round-trip through commit + fresh clone, which
@@ -186,10 +189,12 @@ def test_nested_link_stage_unstage_reset(new_lore_repo):
     new_inner_file = f"{nested_mount}/c-data/added.txt"
 
     # --- stage a modification two levels deep -----------------------------
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["modified content two levels deep\n"])
-    with repo_a.open_file(new_inner_file, "w+") as f:
-        f.writelines(["a brand new file inside C\n"])
+    repo_a.write_files(
+        {
+            inner_file: "modified content two levels deep\n",
+            new_inner_file: "a brand new file inside C\n",
+        }
+    )
 
     repo_a.stage(scan=True)
 
@@ -231,11 +236,9 @@ def test_nested_link_stage_unstage_reset(new_lore_repo):
     )
 
     # reset a new deep modification back to committed content
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["TEMP deep modification to be reset\n"])
+    repo_a.write_files({inner_file: "TEMP deep modification to be reset\n"})
     repo_a.reset(inner_file)
-    with repo_a.open_file(inner_file, "r") as f:
-        content = f.read()
+    content = read_text(repo_a, inner_file)
     assert "TEMP deep modification" not in content, "reset should discard deep change"
     assert "modified content two levels deep" in content, (
         "reset should restore committed deep content"
@@ -253,10 +256,12 @@ def test_nested_link_change_staged_again_commits_on_the_pinned_revision(new_lore
 
     inner_file = f"{nested_mount}/c-data/inner.txt"
     new_inner_file = f"{nested_mount}/c-data/added.txt"
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["modified content two levels deep\n"])
-    with repo_a.open_file(new_inner_file, "w+") as f:
-        f.writelines(["a brand new file inside C\n"])
+    repo_a.write_files(
+        {
+            inner_file: "modified content two levels deep\n",
+            new_inner_file: "a brand new file inside C\n",
+        }
+    )
     repo_a.stage(scan=True)
     repo_a.unstage(new_inner_file)
     repo_a.stage(scan=True)
@@ -280,26 +285,24 @@ def test_nested_link_update(new_lore_repo):
         new_lore_repo, "vendor/b", "vendor/c"
     )
 
-    # Advance C with a new revision the nested link can be re-pinned to.
-    clone_c = repo_c.clone()
-    with clone_c.open_file("c-data/inner.txt", "w+") as f:
-        f.writelines(["C revision two\n"])
-    with clone_c.open_file("c-v2-only.txt", "w+") as f:
-        f.writelines(["only present in C v2\n"])
-    clone_c.stage(scan=True)
-    clone_c.commit("C v2")
-    clone_c.push()
-    c_v2 = clone_c.branch_info().local_latest
+    c_v2 = push_revision(
+        repo_c.clone(),
+        "C v2",
+        {
+            "c-data/inner.txt": "C revision two\n",
+            "c-v2-only.txt": "only present in C v2\n",
+        },
+    )
 
     # Re-pin the nested link to C's v2.
-    output = repo_a.link_update(nested_mount, pin=c_v2)
-    assert "updated" in output.lower(), "Nested link update should succeed"
+    repo_a.link_update(nested_mount, pin=c_v2)
 
     v2_only = f"{nested_mount}/c-v2-only.txt"
     assert repo_a.file_exists(v2_only), "C v2-only file should appear after re-pin"
 
-    link_list = repo_a.link_list()
-    assert c_v2 in link_list, "Nested link should show the new C v2 pin"
+    assert link_pin_at(repo_a, nested_mount) == c_v2, (
+        "Nested link should show the new C v2 pin"
+    )
 
     repo_a.commit("Re-pin nested link to C v2")
     repo_a.push()
@@ -322,8 +325,7 @@ def test_nested_link_update_refuses_only_a_local_change_it_would_overwrite(
         new_lore_repo, "vendor/b", "vendor/c"
     )
     c_v1 = repo_c.branch_info().local_latest
-    repo_c.write_commit_push("C v2", {"c-data/inner.txt": "C revision two\n"})
-    c_v2 = repo_c.branch_info().local_latest
+    c_v2 = push_revision(repo_c, "C v2", {"c-data/inner.txt": "C revision two\n"})
     inner = f"{nested_mount}/c-data/inner.txt"
     if edited:
         repo_a.write_files({inner: "locally edited\n"})
@@ -338,8 +340,9 @@ def test_nested_link_update_refuses_only_a_local_change_it_would_overwrite(
     else:
         repo_a.link_update(nested_mount, pin=c_v2)
 
-    with repo_a.open_file(inner) as f:
-        assert f.read() == ("locally edited\n" if edited else "C revision two\n")
+    assert read_text(repo_a, inner) == (
+        "locally edited\n" if edited else "C revision two\n"
+    )
     assert link_pin(repo_a, repo_c.get_id()) == (c_v1 if edited else c_v2)
 
 
@@ -350,22 +353,20 @@ def test_nested_link_remove(new_lore_repo):
     Removal must delete C's registry entry from B's registry, drop C's content
     from the mount, and propagate the new B revision up to A.
     """
-    repo_a, _repo_b, repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
+    repo_a, repo_b, _repo_c, b_mount, nested_mount = build_nested_link_repos_at(
         new_lore_repo, "vendor/b", "vendor/c"
     )
 
     inner_file = f"{nested_mount}/c-data/inner.txt"
     assert repo_a.file_exists(inner_file), "Precondition: nested content present"
 
-    output = repo_a.link_remove(nested_mount)
-    assert "Removed link" in output, "Nested link removal should succeed"
+    repo_a.link_remove(nested_mount)
 
     assert not repo_a.file_exists(inner_file), (
         "Nested linked content should be gone after removal"
     )
 
-    link_list = repo_a.link_list()
-    assert repo_c.get_id() not in link_list, (
+    assert registered_links(repo_a) == {b_mount: repo_b.get_id()}, (
         "C should no longer appear in link list after nested removal"
     )
 
@@ -377,8 +378,7 @@ def test_nested_link_remove(new_lore_repo):
     assert not fresh.file_exists(inner_file), (
         "Nested link removal should propagate to a fresh clone"
     )
-    fresh_link_list = fresh.link_list()
-    assert repo_c.get_id() not in fresh_link_list, (
+    assert registered_links(fresh) == {b_mount: repo_b.get_id()}, (
         "C should not appear in a fresh clone's link list after removal"
     )
 
@@ -394,23 +394,15 @@ def test_nested_link_list_shows_nesting(new_lore_repo):
         new_lore_repo, "vendor/b", "vendor/c"
     )
 
-    output = repo_a.link_list()
-
-    assert repo_b.get_id() in output, "B (top-level link) should be listed"
-    assert repo_c.get_id() in output, "C (nested link) should be listed"
-    assert b_mount in output, "B's mount path should be listed"
-    assert nested_mount in output, (
-        "C's full nested mount path (parent mount + inner path) should be listed"
+    nesting = {b_mount: repo_b.get_id(), nested_mount: repo_c.get_id()}
+    assert registered_links(repo_a) == nesting, (
+        "B and C should be listed, C at its full nested mount path"
     )
 
     # A fresh clone should list the same nesting.
     fresh = repo_a.clone()
-    fresh_output = fresh.link_list()
-    assert repo_c.get_id() in fresh_output, (
+    assert registered_links(fresh) == nesting, (
         "Nested link should be listed in a fresh clone too"
-    )
-    assert nested_mount in fresh_output, (
-        "Nested mount path should be listed in a fresh clone too"
     )
 
 
@@ -434,10 +426,12 @@ def test_nested_link_unstage_deep_outer_shallow_inner(new_lore_repo):
     inner_file = f"{nested_mount}/c-data/inner.txt"
     added_file = f"{nested_mount}/c-data/added.txt"
 
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["deep modification\n"])
-    with repo_a.open_file(added_file, "w+") as f:
-        f.writelines(["a new deep file\n"])
+    repo_a.write_files(
+        {
+            inner_file: "deep modification\n",
+            added_file: "a new deep file\n",
+        }
+    )
 
     repo_a.stage(scan=True)
     staged = repo_a.status()
@@ -455,8 +449,7 @@ def test_nested_link_unstage_deep_outer_shallow_inner(new_lore_repo):
 
     # Now re-stage and commit a real deep change; a fresh clone must reproduce
     # it, proving the intermediate B pin was folded correctly (not stale).
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["committed deep modification\n"])
+    repo_a.write_files({inner_file: "committed deep modification\n"})
     repo_a.stage(scan=True)
     repo_a.commit("Modify inner file two levels deep")
     repo_a.push()
@@ -479,8 +472,7 @@ def test_nested_link_list_staged_shows_nested(new_lore_repo):
     )
 
     inner_file = f"{nested_mount}/c-data/inner.txt"
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["staged deep change\n"])
+    repo_a.write_files({inner_file: "staged deep change\n"})
     repo_a.stage(scan=True)
 
     # `link list --staged` reports by mount path + staged file count (no repo
@@ -488,39 +480,6 @@ def test_nested_link_list_staged_shows_nested(new_lore_repo):
     staged_list = repo_a.link_list(staged=True)
     assert nested_mount in staged_list, (
         "Nested link's full mount path should appear in link list --staged"
-    )
-
-
-@pytest.mark.smoke
-def test_nested_link_commit_scoped(new_lore_repo):
-    """`commit --link <nested-path>` commits only the nested link's changes.
-
-    Scoped commit must resolve the nested path to the innermost repo (C),
-    commit C's staged change, and fold the pin up to A.
-    """
-    repo_a, _repo_b, _repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
-        new_lore_repo, "vendor/b", "vendor/c"
-    )
-
-    inner_file = f"{nested_mount}/c-data/inner.txt"
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["scoped commit change\n"])
-    repo_a.stage(scan=True)
-
-    output = repo_a.commit("Scoped nested commit", link=nested_mount)
-    assert "Commit succeeded" in output, (
-        f"Scoped commit of a nested link should succeed.\nOutput:\n{output}"
-    )
-
-    # The scoped commit advances C (and the intermediate B) to real revisions
-    # and stages the resulting pin change on the top-level parent. Committing
-    # the parent records it on A's branch; the change then survives a clone.
-    repo_a.commit("Record scoped nested commit on parent")
-    repo_a.push()
-
-    fresh = repo_a.clone()
-    assert fresh.compare_file(repo_a, inner_file), (
-        "Scoped-committed deep change should survive a fresh clone"
     )
 
 
@@ -536,18 +495,14 @@ def test_nested_link_commit_keeps_the_intermediate_links_directories(new_lore_re
     )
     removed = f"{b_mount}/b-data/removed.txt"
     kept = f"{b_mount}/b-data/kept.txt"
-    repo_a.write_files({removed: "removed\n", kept: "kept\n"})
-    repo_a.stage(scan=True)
-    repo_a.commit("Add B's data")
-    repo_a.push()
+    repo_a.write_commit_push("Add B's data", {removed: "removed\n", kept: "kept\n"})
 
     repo_a.remove_file(removed)
     repo_a.stage([removed])
     inner_file = f"{nested_mount}/c-data/inner.txt"
     repo_a.write_files({inner_file: "nested change\n"})
     repo_a.stage([inner_file])
-    output = repo_a.commit("Scoped nested commit", link=nested_mount)
-    assert "Commit succeeded" in output, output
+    scoped_link_commit(repo_a, "Scoped nested commit", nested_mount)
     repo_a.commit("Record the scoped nested commit on the parent")
     repo_a.push()
 
@@ -589,27 +544,6 @@ def test_nested_link_stage_delete_deep(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_nested_link_reset_deep(new_lore_repo):
-    """`reset` of a modified file two levels deep restores committed content."""
-    repo_a, _repo_b, _repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
-        new_lore_repo, "vendor/b", "vendor/c"
-    )
-
-    deep_file = f"{nested_mount}/c-data/inner.txt"
-    with repo_a.open_file(deep_file, "r") as f:
-        original = f.read()
-
-    with repo_a.open_file(deep_file, "w+") as f:
-        f.writelines(["temporary deep change to be reset\n"])
-
-    repo_a.reset(deep_file)
-    with repo_a.open_file(deep_file, "r") as f:
-        content = f.read()
-    assert "temporary deep change" not in content, "reset should discard deep change"
-    assert content == original, "reset should restore committed deep content exactly"
-
-
-@pytest.mark.smoke
 def test_nested_link_commit_message(new_lore_repo):
     """`--link-message <nested-path> <msg>` applies to the nested link's commit.
 
@@ -622,8 +556,7 @@ def test_nested_link_commit_message(new_lore_repo):
     )
 
     inner_file = f"{nested_mount}/c-data/inner.txt"
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["change for per-link message test\n"])
+    repo_a.write_files({inner_file: "change for per-link message test\n"})
     repo_a.stage(scan=True)
 
     nested_message = "Dedicated message for nested link C"
@@ -659,7 +592,7 @@ def test_link_branch_archive_include_links_reaches_nested_link(new_lore_repo):
         new_lore_repo, "vendor/b", "vendor/c"
     )
 
-    nested_before = sorted(repo_c.branch_list(remote=True).remote_branches)
+    nested_before = remote_branch_names(repo_c)
 
     repo_a.branch_create("feature")
     repo_a.push()
@@ -673,7 +606,7 @@ def test_link_branch_archive_include_links_reaches_nested_link(new_lore_repo):
     assert repo_c.get_id() in output, (
         f"Expected the cascade to reach nested link {repo_c.get_id()}, got: {output}"
     )
-    assert sorted(repo_c.branch_list(remote=True).remote_branches) == nested_before, (
+    assert remote_branch_names(repo_c) == nested_before, (
         f"Expected nested link branches {nested_before}, got: {repo_c.branch_list(remote=True)}"
     )
 
@@ -697,8 +630,9 @@ def test_merge_lands_an_edit_inside_a_nested_link(new_lore_repo):
     repo_a.push()
 
     fail_unless_holds(repo_a, outer_path, outer_edit)
-    with repo_a.open_file(nested_path) as f:
-        assert f.read() == nested_edit, "the merge must land the nested edit"
+    assert read_text(repo_a, nested_path) == nested_edit, (
+        "the merge must land the nested edit"
+    )
 
 
 @pytest.mark.smoke
@@ -711,9 +645,7 @@ def test_unstage_below_a_nested_link_leaves_what_a_forced_stage_staged_past_the_
     repo_a, _repo_b, repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
         new_lore_repo, "b", "c"
     )
-    view = os.path.join(scratch_dir("view", create=True), "view.txt")
-    with open(view, "w") as view_file:
-        view_file.write(f"/{nested_mount}/Hidden/\n")
+    view = view_file(scratch_dir, "view", [f"/{nested_mount}/Hidden/"])
     clone = repo_a.clone(view=view)
     hidden, content = f"{nested_mount}/Hidden/new.txt", "new below a nested link\n"
     clone.write_files({hidden: content})
@@ -730,5 +662,129 @@ def test_unstage_below_a_nested_link_leaves_what_a_forced_stage_staged_past_the_
     clone.commit("Past the view below a nested link")
     clone.push()
     repo_c.sync()
-    with repo_c.open_file("Hidden/new.txt") as committed:
-        assert committed.read() == content
+    assert read_text(repo_c, "Hidden/new.txt") == content
+
+
+@pytest.mark.smoke
+def test_nested_link_commit_of_two_files_named_in_a_new_directory(new_lore_repo):
+    """Two files named in a new directory of a link inside a link (A -> B -> C), staged by name,
+    commit into C, after which a scan finds nothing changed."""
+    repo_a, _repo_b, repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "vendor/b", "inner/c"
+    )
+    files = [f"{nested_mount}/new/a.txt", f"{nested_mount}/new/b.txt"]
+    repo_a.write_files(dict.fromkeys(files, "new\n"))
+
+    repo_a.stage(files)
+    repo_a.commit("Two files in C", non_interactive=True)
+    repo_a.push()
+
+    assert status_by_path(repo_a, scan=True) == {}
+    repo_c.sync()
+    for name in ("a.txt", "b.txt"):
+        assert os.path.isfile(os.path.join(repo_c.path, "new", name)), name
+
+
+def _refused_leaving_links_unchanged(repo, change):
+    staged = repo.link_list(staged=True)
+    with pytest.raises(ImproperArgumentsError) as refused:
+        change()
+    assert refused.value.returncode == INVALID_ARGUMENTS
+    assert repo.link_list(staged=True) == staged
+
+
+def _link_back(new_lore_repo, target, through):
+    """A repository whose latest revision links `target`, directly or through another one."""
+    holder = make_repo(new_lore_repo, {"held.txt": "held\n"})
+    add_a_link(holder, target, link_path="back", disable_branching=through == "fixed")
+    if through == "two_levels":
+        outer = make_repo(new_lore_repo, {"outer.txt": "outer\n"})
+        add_a_link(outer, holder, link_path="inner")
+        return outer
+    return holder
+
+
+@pytest.mark.smoke
+def test_link_add_refuses_a_link_inside_its_own_repository(new_lore_repo):
+    repo_a, repo_b = make_parent_with_link(
+        new_lore_repo, "libs/b", link_files={"b-data/data.txt": "data\n"}
+    )
+
+    _refused_leaving_links_unchanged(
+        repo_a, lambda: repo_a.link_add("own", repo_a.get_id(), "/")
+    )
+    _refused_leaving_links_unchanged(
+        repo_a,
+        lambda: repo_a.link_add("libs/b/inner", repo_b.get_id(), "/b-data"),
+    )
+    assert not repo_a.file_exists("own")
+    assert not repo_a.file_exists("libs/b/inner")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("through", "pin"),
+    [
+        ("following", None),
+        ("fixed", None),
+        ("two_levels", None),
+        ("following", "feature@latest"),
+    ],
+)
+def test_link_add_refuses_a_revision_linking_back(new_lore_repo, through, pin):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    repo_a.branch_create("feature")
+    repo_b = _link_back(new_lore_repo, repo_a, through)
+    branches = remote_branch_entries(repo_b)
+
+    _refused_leaving_links_unchanged(
+        repo_a, lambda: repo_a.link_add("libs/b", repo_b.get_id(), "/", pin=pin)
+    )
+    assert not repo_a.file_exists("libs/b")
+    assert remote_branch_entries(repo_b) == branches
+
+
+@pytest.mark.smoke
+def test_link_update_refuses_a_nested_revision_linking_back(new_lore_repo):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    unlinked = repo_a.branch_info().local_latest
+    repo_b = make_repo(new_lore_repo, {"b.txt": "b\n"})
+    repo_c = make_repo(new_lore_repo, {"c.txt": "c\n"})
+    add_a_link(repo_a, repo_b, link_path="libs/b")
+    add_a_link(repo_a, repo_c, link_path="libs/b/c")
+    pin = link_pin(repo_a, repo_c.get_id())
+    add_a_link(repo_c, repo_a, link_path="a", pin=unlinked)
+
+    _refused_leaving_links_unchanged(repo_a, lambda: repo_a.link_update("libs/b/c"))
+    assert link_pin(repo_a, repo_c.get_id()) == pin
+
+
+@pytest.mark.smoke
+def test_link_update_takes_a_revision_linking_elsewhere(new_lore_repo):
+    repo_a, repo_b = make_parent_with_link(new_lore_repo, "libs/b")
+    repo_c = make_repo(new_lore_repo, {"c.txt": "c\n"})
+    add_a_link(repo_b, repo_c, link_path="c")
+
+    repo_a.link_update("libs/b")
+
+    assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
+    fail_unless_holds(repo_a, "libs/b/c/c.txt", "c\n")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("named_by", ["name", "other_case", "id"])
+def test_link_add_pins_the_branch_it_creates(new_lore_repo, named_by):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    repo_a.branch_create("feature")
+    repo_b = make_repo(new_lore_repo, {"b.txt": "b\n"})
+    branch = {
+        "name": "feature",
+        "other_case": "FEATURE",
+        "id": repo_a.branch_info().id,
+    }[named_by]
+
+    repo_a.link_add("libs/b", repo_b.get_id(), "/", pin=f"{branch}@latest")
+
+    assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
+    assert "feature" in remote_branch_names(repo_b)
+    fail_unless_holds(repo_a, "libs/b/b.txt", "b\n")

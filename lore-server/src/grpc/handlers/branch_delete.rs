@@ -29,6 +29,7 @@ use crate::domain_intent::CanonicalIntent;
 use crate::domain_intent::canonical_intent_digest;
 use crate::grpc::BranchWriteFollowUp;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::delete_branch_detached;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_authorization_optional;
@@ -137,6 +138,10 @@ pub async fn handler(
                 }
                 return Ok(Response::new(BranchDeleteResponse {}));
             }
+            // Upstream b9bc6afa: an abandoned request stops before its first write.
+            // Ungoverned only: a governed delete already wrote its prepare record,
+            // so it runs to its decisive commit above.
+            check_request_cancelled()?;
             match delete_branch_detached(
                 repository,
                 branch,

@@ -23,6 +23,7 @@ use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 
@@ -36,6 +37,8 @@ use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::fetch_node_info;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_mode_bits;
+use crate::revision_tree::support::stored_mode;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
@@ -581,7 +584,7 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
                 planned,
             )
             .await;
-            emit_batch_complete(call_id, batch_error_code(&result));
+            emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
     )
@@ -594,8 +597,8 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
     let events = take_recorded(&sink);
     assert_eq!(
         modify_outcomes(&events),
-        vec![(10, INVALID_NODE, LoreErrorCode::Internal)],
-        "the entry must report internal rather than land"
+        vec![(10, INVALID_NODE, LoreErrorCode::InvalidArguments)],
+        "the entry must report the State's own code rather than land"
     );
     assert_eq!(
         batch_outcomes(&events),
@@ -606,7 +609,7 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
 }
 
 /// A target staged for deletion after validation is refused when the batch reaches it, under
-/// the lock its rewrite takes: the entry reports internal and the node stays staged for deletion,
+/// the lock its rewrite takes: the entry reports the State's refusal and the node stays staged for deletion,
 /// where a rewrite and its forced staged mark would have taken the deletion off it.
 #[tokio::test]
 async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_internal() {
@@ -660,7 +663,7 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
                 node.is_staged_delete(),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            emit_batch_complete(call_id, batch_error_code(&result));
+            emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
     )
@@ -670,8 +673,8 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
     let events = take_recorded(&sink);
     assert_eq!(
         modify_outcomes(&events),
-        vec![(10, INVALID_NODE, LoreErrorCode::Internal)],
-        "the entry must report internal rather than land"
+        vec![(10, INVALID_NODE, LoreErrorCode::InvalidArguments)],
+        "the entry must report the State's own code rather than land"
     );
     assert!(
         still_deleted.load(std::sync::atomic::Ordering::Relaxed),
@@ -694,5 +697,60 @@ async fn modify_reports_entries_then_the_batch_terminal_then_complete() {
     assert_entries_then_batch_then_complete(&events, |event| {
         matches!(event, LoreEvent::RevisionTreeModifyComplete(_))
     });
+    release(handle, store_handle_id);
+}
+
+/// A modify replaces bits 0 to 12 of the node's mode, the caller's, and the node keeps bits 13 to
+/// 15, which Lore reserves and node info leaves out. An entry setting any of bits 13 to 15 rejects
+/// the batch as an invalid argument, naming the entry and leaving the node as it was.
+#[tokio::test]
+async fn modify_keeps_the_bits_lore_reserves_and_refuses_them_in_an_entry() {
+    let partition = Partition::from([0x8au8; 16]);
+    let (handle, store_handle_id) = load_handle("modify-mode-bits", partition).await;
+    let node_id = seed(
+        handle,
+        "data.bin",
+        LoreNodeType::File,
+        address(1, file_id()),
+    )
+    .await;
+    set_mode_bits(handle, node_id, NodeFileMode::UNMERGEABLE).await;
+
+    let (status, events) = run_modify(handle, vec![entry(10, node_id)]).await;
+    assert_eq!(status, 0, "modifying the file must succeed, got {events:?}");
+    assert_eq!(
+        stored_mode(handle, node_id).await,
+        0o600 | NodeFileMode::UNMERGEABLE,
+        "the node must keep the bits Lore reserves"
+    );
+    assert_eq!(fetch_node_info(handle, node_id).await.mode, 0o600);
+
+    for (index, bit) in [0x2000u16, 0x4000, 0x8000].into_iter().enumerate() {
+        let id = 50 + index as u64;
+        let (status, events) = run_modify(
+            handle,
+            vec![LoreRevisionTreeModifyEntry {
+                mode: 0o644 | bit,
+                ..entry(id, node_id)
+            }],
+        )
+        .await;
+        assert_eq!(
+            status,
+            LoreErrorCode::InvalidArguments as i32,
+            "bit {bit:#06x} must be refused, got {events:?}"
+        );
+        assert_eq!(
+            modify_outcome(&events, id),
+            Some((INVALID_NODE, LoreErrorCode::InvalidArguments)),
+            "the refusal must name the entry, got {events:?}"
+        );
+        assert_eq!(
+            stored_mode(handle, node_id).await,
+            0o600 | NodeFileMode::UNMERGEABLE,
+            "a refused entry must leave the node as it was"
+        );
+    }
+
     release(handle, store_handle_id);
 }

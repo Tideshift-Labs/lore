@@ -355,10 +355,13 @@ impl ModifiedTree {
     /// it holds keeps marked. What lies below a directory stays.
     async fn forget(&self, state: &State, path: &RelativePath) -> Result<(), StateError> {
         let node = match state
-            .find_node_link(self.repository.clone(), path.as_str())
+            .locate_node(self.repository.clone(), path.as_str())
             .await
         {
-            Ok(found) => found.node,
+            Ok(found) => match found.own_node() {
+                Some(id) => id,
+                None => return Ok(()),
+            },
             Err(error) if error.is_node_not_found() => return Ok(()),
             Err(error) => return Err(error),
         };
@@ -482,11 +485,26 @@ impl ModifiedTree {
         }
     }
 
+    /// Whether the record holds no path at all. One that cannot be read is taken to hold something.
+    pub async fn holds_nothing(&self) -> bool {
+        self.root_is_empty(&self.state()).await.unwrap_or(false)
+    }
+
+    /// Whether the root of `state`, the record's, has no child.
+    async fn root_is_empty(&self, state: &State) -> Result<bool, StateError> {
+        let root = state.node(self.repository.clone(), ROOT_NODE).await?;
+        Ok(root.child().is_none())
+    }
+
     /// What the record says of `path`: it carries a modification itself, or lies below a directory
     /// that does, which was added or deleted whole. The first modification met on the way down
     /// decides, since what a directory is said to be is true of what is under it.
     pub async fn coverage(&self, path: &str) -> Result<Coverage, StateError> {
         let state = self.state();
+        // A record holding nothing says nothing of any path.
+        if self.root_is_empty(&state).await? {
+            return Ok(Coverage::Unchanged);
+        }
         let segments = path_segments(path);
         let mut node = ROOT_NODE;
         for segment in segments {

@@ -46,6 +46,8 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_base::types::Partition;
+use lore_base::types::Scope;
+use lore_base::types::ScopeId;
 use lore_error_set::FfiError;
 use lore_error_set::Internal;
 use lore_revision::branch;
@@ -60,6 +62,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::test_util::BranchStep;
 use lore_revision::test_util::step_branch_writes;
 use lore_revision::test_util::write_state_revision;
+use lore_storage::ReadConsistency;
 use lore_storage::local::store_lock::StoreHold;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
@@ -70,6 +73,8 @@ use lore_transport::ProtocolError;
 use lore_transport::Revision;
 use lore_transport::RevisionListResponse;
 use lore_transport::RevisionListStart;
+use lore_transport::test_util::ScopeAnswer;
+use lore_transport::test_util::ScopeService;
 use tokio::sync::Notify;
 
 use crate::call::test_support::recording_callback;
@@ -95,6 +100,7 @@ use crate::revision_graph::support::store_metadata;
 use crate::revision_graph::support::store_repository_metadata;
 use crate::revision_graph::support::store_with_remote;
 use crate::revision_graph::support::store_with_remote_as;
+use crate::revision_graph::support::store_with_scopes_as;
 use crate::revision_graph::support::write_line;
 
 /// A new in-memory store and a new repository id.
@@ -170,6 +176,7 @@ async fn create_in_category(
         "alice",
         CREATED,
         stack,
+        None,
         latest,
         BranchLatestStatus::Divergent,
         Context::default(),
@@ -689,6 +696,28 @@ async fn create_with(
     category: &str,
     from: LoreRevisionIdentifier,
 ) -> (i32, Vec<LoreEvent>) {
+    create_in_scope(
+        globals,
+        store,
+        repository,
+        name,
+        category,
+        from,
+        ScopeId::default(),
+    )
+    .await
+}
+
+/// [`create_with`] naming `scope`, zero for none.
+async fn create_in_scope(
+    globals: LoreGlobalArgs,
+    store: LoreStore,
+    repository: Partition,
+    name: &str,
+    category: &str,
+    from: LoreRevisionIdentifier,
+    scope: ScopeId,
+) -> (i32, Vec<LoreEvent>) {
     let (events, callback) = recording_callback();
     let status = branch_create(
         globals,
@@ -699,6 +728,7 @@ async fn create_with(
             name: LoreString::from(name),
             category: LoreString::from(category),
             from,
+            scope,
         },
         callback,
     )
@@ -1548,25 +1578,34 @@ fn settle_refuses_a_zero_branch_point_no_location_checked() {
 
 /// A remote revision service that holds `parent` live, at `latest` and in `category`, answers a
 /// query of any other branch or of a name `NotFound`, and creates each branch it's asked to with
-/// `creator` as its creator, recording the creator each create sent and each query. It serves no
-/// other request.
+/// `creator` as its creator and in `assigned`, recording the creator and the scope each create
+/// sent, and each query. It serves no other request.
 struct CreatingRevision {
     parent: BranchId,
     latest: Hash,
     category: &'static str,
     creator: &'static str,
+    assigned: Option<ScopeId>,
     sent: Mutex<Vec<String>>,
+    named: Mutex<Vec<Option<ScopeId>>>,
     queries: Mutex<usize>,
 }
 
 impl CreatingRevision {
-    fn new(parent: BranchId, latest: Hash, category: &'static str) -> Arc<Self> {
+    fn new(
+        parent: BranchId,
+        latest: Hash,
+        category: &'static str,
+        assigned: Option<ScopeId>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             parent,
             latest,
             category,
             creator: "remote-ana",
+            assigned,
             sent: Mutex::default(),
+            named: Mutex::default(),
             queries: Mutex::default(),
         })
     }
@@ -1581,8 +1620,10 @@ impl Revision for CreatingRevision {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         self.sent.lock().unwrap().push(creator.to_owned());
+        self.named.lock().unwrap().push(scope);
         Ok(BranchRecord {
             id: branch,
             name: name.to_owned(),
@@ -1591,6 +1632,7 @@ impl Revision for CreatingRevision {
             created: CREATED,
             latest: stack.first().map_or_default(|point| point.revision),
             stack: stack.to_vec(),
+            scope: self.assigned,
             ..Default::default()
         })
     }
@@ -1664,7 +1706,7 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
 {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), CATEGORY);
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
     let store = Arc::new(store_with_remote_as(repository, service.clone(), "conn-bob").await);
     let write = local_write_context(&store, repository);
     in_setup_context(create(
@@ -1707,6 +1749,299 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
     close_handle(handle).await;
 }
 
+/// The local store records the scope the remote assigned a branch it created, and none where the
+/// remote assigned none.
+#[tokio::test]
+async fn the_local_store_records_the_scope_the_remote_assigned() {
+    for assigned in [Some(ScopeId::from([7; 16])), None] {
+        let repository = new_repository();
+        let parent = new_branch();
+        let service = CreatingRevision::new(parent, hash(1), CATEGORY, assigned);
+        let store = Arc::new(store_with_remote_as(repository, service.clone(), "conn-bob").await);
+        let write = local_write_context(&store, repository);
+        in_setup_context(create(
+            &write,
+            parent,
+            "parent",
+            "alice",
+            Vec::new(),
+            hash(1),
+            BranchLatestStatus::Convergent,
+        ))
+        .await;
+        let handle = handle::register(store.clone());
+
+        let (status, events) =
+            create_branch(handle, repository, "feature", latest_of(parent)).await;
+
+        assert_eq!(status, 0, "assigned {assigned:?}");
+        let created = branch_records(&events)[1].branch;
+        let stored = in_setup_context(branch::local_metadata(
+            local_read_context(&store, repository),
+            created,
+        ))
+        .await
+        .expect("reads the metadata")
+        .expect("the branch has metadata")
+        .1;
+        assert_eq!(
+            (
+                branch::recorded_scope(&stored).ok(),
+                service.named.lock().unwrap().clone()
+            ),
+            (Some(assigned), vec![None]),
+            "assigned {assigned:?}"
+        );
+        close_handle(handle).await;
+    }
+}
+
+/// A remote repository service that holds the scopes `live` live and `archived` archived.
+fn holding(live: &[ScopeId], archived: &[ScopeId]) -> Arc<ScopeService> {
+    let scope = |id: ScopeId, archived: bool| Scope {
+        id,
+        name: id.to_string(),
+        creator: "ana".to_owned(),
+        created: CREATED,
+        archived,
+    };
+    ScopeService::new(ScopeAnswer::Scopes(
+        live.iter()
+            .map(|&id| scope(id, false))
+            .chain(archived.iter().map(|&id| scope(id, true)))
+            .collect(),
+    ))
+}
+
+/// A store whose remote's revision service is `service` and whose repository service is `scopes`,
+/// with `parent` created in its local store at `hash(1)`, and a handle on it.
+async fn scoped_store(
+    repository: Partition,
+    parent: BranchId,
+    service: Arc<CreatingRevision>,
+    scopes: Arc<ScopeService>,
+) -> (Arc<StoreInternal>, LoreStore) {
+    let store = Arc::new(store_with_scopes_as(repository, service, scopes, "conn-bob").await);
+    let write = local_write_context(&store, repository);
+    in_setup_context(create(
+        &write,
+        parent,
+        "parent",
+        "alice",
+        Vec::new(),
+        hash(1),
+        BranchLatestStatus::Convergent,
+    ))
+    .await;
+    let handle = handle::register(store.clone());
+    (store, handle)
+}
+
+/// A create that names a scope the remote holds live names it in the remote's create, and the local
+/// store records it, the default scope included, whatever scope the remote answers.
+#[tokio::test]
+async fn a_create_naming_a_live_scope_names_it_at_the_remote_and_records_it() {
+    let repository = new_repository();
+    let release = ScopeId::from([7; 16]);
+    let default = lore_revision::scope::default_scope_id(repository);
+    for (named, assigned) in [(release, Some(release)), (default, None)] {
+        let parent = new_branch();
+        let service = CreatingRevision::new(parent, hash(1), CATEGORY, assigned);
+        let scopes = holding(&[release, default], &[]);
+        let (store, handle) = scoped_store(repository, parent, service.clone(), scopes).await;
+
+        let (status, events) = create_in_scope(
+            LoreGlobalArgs::default(),
+            handle,
+            repository,
+            "feature",
+            CATEGORY,
+            latest_of(parent),
+            named,
+        )
+        .await;
+
+        assert_eq!(status, 0, "{named}");
+        let created = branch_records(&events)[1].branch;
+        let stored = in_setup_context(branch::local_metadata(
+            local_read_context(&store, repository),
+            created,
+        ))
+        .await
+        .expect("reads the metadata")
+        .expect("the branch has metadata")
+        .1;
+        assert_eq!(
+            (
+                service.named.lock().unwrap().clone(),
+                branch::recorded_scope(&stored).ok()
+            ),
+            (vec![Some(named)], Some(Some(named))),
+            "{named}"
+        );
+        close_handle(handle).await;
+    }
+}
+
+/// A create that names a scope the remote doesn't hold, or holds archived, fails with
+/// `InvalidArguments` before it creates anything: no create at the remote, no location complete
+/// event, and no branch in the local store.
+#[tokio::test]
+async fn a_create_naming_a_scope_the_remote_does_not_hold_live_creates_nothing() {
+    let repository = new_repository();
+    let unknown = ScopeId::from([7; 16]);
+    let archived = ScopeId::from([8; 16]);
+    for named in [unknown, archived] {
+        let parent = new_branch();
+        let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
+        let scopes = holding(&[], &[archived]);
+        let (store, handle) = scoped_store(repository, parent, service.clone(), scopes).await;
+
+        let (status, events) = create_in_scope(
+            LoreGlobalArgs::default(),
+            handle,
+            repository,
+            "feature",
+            CATEGORY,
+            latest_of(parent),
+            named,
+        )
+        .await;
+
+        assert_eq!(status, InvalidArguments::FFI_CODE, "{named}");
+        assert_terminal_only(&events);
+        assert!(service.sent.lock().unwrap().is_empty(), "{named}");
+        let local = in_setup_context(branch::load_name_to_id_local(
+            local_read_context(&store, repository),
+            "feature",
+        ))
+        .await;
+        assert!(local.is_err_and(|err| err.is_branch_not_found()), "{named}");
+        close_handle(handle).await;
+    }
+}
+
+/// A lookup of the named scope that fails ends the remote with its complete event and fails the
+/// call, and nothing is created: a lost connection with `Disconnected`, and a remote that predates
+/// scopes with `Internal`.
+#[tokio::test]
+async fn a_failed_lookup_of_the_named_scope_fails_the_remote() {
+    let repository = new_repository();
+    for (answer, code) in [
+        (ScopeAnswer::Disconnected, Disconnected::FFI_CODE),
+        (ScopeAnswer::Unimplemented, Internal::FFI_CODE),
+    ] {
+        let parent = new_branch();
+        let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
+        let (_store, handle) = scoped_store(
+            repository,
+            parent,
+            service.clone(),
+            ScopeService::new(answer),
+        )
+        .await;
+
+        let (status, events) = create_in_scope(
+            LoreGlobalArgs::default(),
+            handle,
+            repository,
+            "feature",
+            CATEGORY,
+            latest_of(parent),
+            ScopeId::from([7; 16]),
+        )
+        .await;
+
+        assert_eq!(status, code);
+        assert_eq!(
+            location_outcomes(&events, CALL_ID),
+            [(LoreBranchLocation::Remote, 0, code)]
+        );
+        assert!(service.sent.lock().unwrap().is_empty(), "{code}");
+        close_handle(handle).await;
+    }
+}
+
+/// A create that names a scope where the call doesn't create the branch at the remote fails with
+/// `InvalidArguments` before any read, so a parent no location holds goes unreported, and no
+/// location complete event is sent.
+#[tokio::test]
+async fn a_scope_named_without_the_remote_fails_before_any_read() {
+    let repository = new_repository();
+    let parent = new_branch();
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
+    let scopes = holding(&[ScopeId::from([7; 16])], &[]);
+    let (_store, handle) = scoped_store(repository, parent, service, scopes).await;
+    let local = LoreGlobalArgs {
+        local: 1,
+        ..Default::default()
+    };
+
+    let (status, events) = create_in_scope(
+        local,
+        handle,
+        repository,
+        "feature",
+        CATEGORY,
+        latest_of(new_branch()),
+        ScopeId::from([7; 16]),
+    )
+    .await;
+
+    assert_eq!(status, InvalidArguments::FFI_CODE);
+    assert_terminal_only(&events);
+    close_handle(handle).await;
+}
+
+/// A create from a parent no location holds that names a scope the remote doesn't hold reports the
+/// parent's refusal, which the call reports before the scope's, and creates nothing.
+#[tokio::test]
+async fn a_refusal_of_the_parent_is_reported_before_the_scopes() {
+    let repository = new_repository();
+    let parent = new_branch();
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
+    let scopes = holding(&[], &[]);
+    let (_store, handle) = scoped_store(repository, parent, service.clone(), scopes.clone()).await;
+
+    let (status, events) = create_in_scope(
+        LoreGlobalArgs::default(),
+        handle,
+        repository,
+        "feature",
+        CATEGORY,
+        latest_of(new_branch()),
+        ScopeId::from([7; 16]),
+    )
+    .await;
+
+    assert_eq!((status, scopes.lookups()), (BranchNotFound::FFI_CODE, 1));
+    assert_terminal_only(&events);
+    assert!(service.sent.lock().unwrap().is_empty());
+    close_handle(handle).await;
+}
+
+/// A create that names no scope looks no scope up, and the remote's create names none.
+#[tokio::test]
+async fn a_create_naming_no_scope_looks_none_up() {
+    let repository = new_repository();
+    let parent = new_branch();
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
+    let scopes = holding(&[], &[]);
+    let (_store, handle) = scoped_store(repository, parent, service.clone(), scopes.clone()).await;
+
+    let (status, _) = create_branch(handle, repository, "feature", latest_of(parent)).await;
+
+    assert_eq!(
+        (
+            status,
+            scopes.lookups(),
+            service.named.lock().unwrap().clone()
+        ),
+        (0, 0, vec![None])
+    );
+    close_handle(handle).await;
+}
+
 /// A creator the remote connection gives that is longer than 1000 bytes fails with
 /// `InvalidArguments` before any read at the remote: no query, no create, and no location complete
 /// event.
@@ -1714,7 +2049,7 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
 async fn a_connection_creator_over_the_limit_fails_before_any_read() {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), CATEGORY);
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
     let long = "c".repeat(1001);
     let handle = handle::register(Arc::new(
         store_with_remote_as(repository, service.clone(), &long).await,
@@ -1735,7 +2070,7 @@ async fn a_connection_creator_over_the_limit_fails_before_any_read() {
 async fn a_personal_parent_at_the_remote_fails_invalid_arguments() {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), branch::personal_category());
+    let service = CreatingRevision::new(parent, hash(1), branch::personal_category(), None);
     let handle = handle::register(Arc::new(
         store_with_remote_as(repository, service.clone(), "conn-bob").await,
     ));
@@ -1800,7 +2135,7 @@ async fn a_create_that_loses_its_name_claim_reports_it_at_the_local_store_and_ro
         let mut listed = store
             .mutable
             .clone()
-            .list(repository, KeyType::BranchMetadata)
+            .list(repository, KeyType::BranchMetadata, ReadConsistency::Strong)
             .await
             .expect("lists the metadata keys")
             .channel();

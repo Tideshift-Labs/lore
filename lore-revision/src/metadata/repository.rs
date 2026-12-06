@@ -24,9 +24,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::event::EventError;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -35,6 +33,11 @@ use crate::metadata::MetadataType;
 use crate::metadata::store_binary_payload;
 use crate::repository;
 use crate::repository::RepositoryContext;
+
+/// The key holding the extensions whose files are unmergeable, a comma-separated list that
+/// [`UnmergeableExtensions`](crate::unmergeable::UnmergeableExtensions) parses. Absent or empty,
+/// no extension is unmergeable.
+pub const UNMERGEABLE: &str = "unmergeable";
 
 /// Keys that cannot be modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
@@ -81,20 +84,6 @@ pub enum RepositoryMetadataError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for RepositoryMetadataError {
-    fn translated(&self) -> LoreError {
-        match self {
-            RepositoryMetadataError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            RepositoryMetadataError::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn is_read_only_key(key: &str) -> bool {

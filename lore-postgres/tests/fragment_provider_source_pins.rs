@@ -203,13 +203,19 @@ const PACKAGE_FILES: [&str; 18] = [
 /// client, and a dependency this package inherited rather than introduced.
 /// Forbidding the crate outright would fail on that line and invite the rule to
 /// be weakened wholesale, so the client surface is named instead.
-const PRIVATE_CLIENT_TOKENS: [&str; 9] = [
+///
+/// Since the 2026-12 upstream sync the client surface has two more homes:
+/// upstream's own S3/`DynamoDB` client (`lore_aws::aws`) and this package's copy
+/// of the AWS SDK client (`s3_sdk`). Both are named here for the same reason.
+const PRIVATE_CLIENT_TOKENS: [&str; 11] = [
     "aws_sdk_s3",
     "aws-sdk-s3",
     "aws_smithy",
     "aws_config",
+    "lore_aws::aws",
     "lore_aws::clients",
     "lore_aws::s3",
+    "s3_sdk",
     "S3Impl",
     "ObjectStoreSettings",
     "PostgresImmutableStore",

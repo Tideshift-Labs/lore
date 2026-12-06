@@ -175,6 +175,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore scope`↴](#lore-scope)
+* [`lore scope create`↴](#lore-scope-create)
+* [`lore scope info`↴](#lore-scope-info)
+* [`lore scope rename`↴](#lore-scope-rename)
+* [`lore scope archive`↴](#lore-scope-archive)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -220,6 +225,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `sync` — Synchronize to a repository state
 * `push` — Push commits to remote
 * `lock` — Lock file
+* `scope` — Manage the scopes of the repository
 * `service` — Manage the repository in a service process
 * `notification` — Notifications
 * `completions` — Generate terminal autocompletions
@@ -234,6 +240,8 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
+* `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
+  using it; retry later. Once the instance is open, the command runs as without it
 * `--remote` — Use remote data
 * `--local` — Use local data
 * `--identity <IDENTITY>` — Use given identity
@@ -245,7 +253,10 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--compress-limit <count>` — Set maximum number of parallel compress operations
 * `--search-limit <SEARCH_LIMIT>` — Set maximum number of revisions to search when matching or finding revisions
 * `--search-nearest` — Set to search for nearest match when matching revisions
-* `--no-gc` — Prevent automatic incremental garbage collection for this command; it otherwise runs in the background on writes. `lore repository gc` always runs a full pass regardless
+* `--no-gc` — Prevent automatic incremental garbage collection for this command; it otherwise runs in the background on
+  writes. `lore repository gc` always runs a full pass regardless
+* `--no-background-flush` — Leave the local stores' background index writes, eviction's included, until the command
+  ends. In the Lore service, the background writes of every other command on the same store wait as well
 * `--sync-data` — Force sync data to storage media during flush
 * `--fast-flush` — Have the command's flushes write the local stores' index in place rather than replacing each of its files through a temporary file. Faster where creating files is slow, but if the process stops or a write fails while a file is being written, the store drops every entry that file held, including those of revisions and branches not yet pushed
 * `--cache` — Cache fragment payloads fetched from remote in the local store
@@ -424,8 +435,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
   cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
   in it
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into
-  place
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
 * `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
@@ -459,6 +471,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
 
 
+
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
 
 ## `lore repository delete`
 
@@ -645,10 +660,11 @@ Instance management
 
 ###### **Subcommands:**
 
-* `list` — List all registered instances for this repository
-* `prune` — Remove stale instance entries: paths that no longer exist, paths that hold no revision, and paths that now
-  hold a different instance. An SWFS instance is kept while its `.lore` remains in the external root, even when it's not
-  mounted, and so is an instance whose external directory can't be checked, as while the external root is unavailable
+* `list` — List the registered instances of this repository that the local store can read
+* `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
+  hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
+  is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
+  external directory can't be checked, as while the external root is unavailable
 * `delete` — Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete
   associated directories
 * `move` — Move the current instance to a new path
@@ -664,7 +680,7 @@ Instance management
 
 ## `lore repository instance list`
 
-List all registered instances for this repository
+List the registered instances of this repository that the local store can read
 
 **Usage:** `lore repository instance list`
 
@@ -672,9 +688,10 @@ List all registered instances for this repository
 
 ## `lore repository instance prune`
 
-Remove stale instance entries: paths that no longer exist, paths that hold no revision, and paths that now hold a
-different instance. An SWFS instance is kept while its `.lore` remains in the external root, even when it's not mounted,
-and so is an instance whose external directory can't be checked, as while the external root is unavailable
+Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now hold a
+different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance is kept
+while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose external
+directory can't be checked, as while the external root is unavailable
 
 **Usage:** `lore repository instance prune`
 
@@ -819,6 +836,11 @@ Create a new branch
 ###### **Options:**
 
 * `--id <id>` — Optional explicit branch ID (hex-encoded 16-byte identifier)
+* `--scope <id|name>` — Scope to create the branch in, by ID or by the name of a live scope, which the remote is asked
+  for. Without it a new branch inherits the scope of its parent, and an archived branch that `--id` restores keeps its
+  scope. Push a branch created with `--scope` before the branches created off it: a branch the remote creates takes the
+  scope of the nearest branch of its stack the remote holds, and keeps it. A server that predates scopes fails the
+  create as unsupported, and puts a branch whose first push it receives in the default scope
 
 
 
@@ -1978,6 +2000,13 @@ Use when files were changed externally and you want to notify Lore of specific p
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
+
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 
 
@@ -2369,12 +2398,12 @@ Link commands
 
 Link to the given point in the repository and subpath from the given repository
 
-**Usage:** `lore link add [OPTIONS] <link_path> <link_url> <source_path>`
+**Usage:** `lore link add [OPTIONS] <link_path> <repository> <source_path>`
 
 ###### **Arguments:**
 
 * `<link_path>` — Path in the current repository where the repository should be linked in
-* `<link_url>` — Repository URL
+* `<repository>` — Name, ID or URL of a repository on this repository's remote
 * `<source_path>` — Path in the link repository that should be linked in
 
 ###### **Options:**
@@ -2492,8 +2521,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
   cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
   in it
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into
-  place
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
 * `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
@@ -2527,6 +2557,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--allow-non-empty` — Clone into a folder that already holds files. Without it, a clone that would write the repository's files into a non-empty folder is refused before anything changes. Files the repository does not track stay in place; with --force, files it does track are replaced
 
 
+
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
 
 ## `lore stage`
 
@@ -2622,6 +2655,13 @@ Use this when your editor or build tool has modified files and you want to infor
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
+
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 
 
@@ -2879,6 +2919,68 @@ With --force and no paths, releases every lock on the branch that you hold, or t
 
 
 
+## `lore scope`
+
+Manage the scopes of the repository
+
+**Usage:** `lore scope <COMMAND>`
+
+###### **Subcommands:**
+
+* `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
+  restore that scope under the name
+* `info` — Show a scope, named by its ID or by the name of a live scope
+* `rename` — Rename a live scope. The default scope can't be renamed
+* `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
+  archived
+
+## `lore scope create`
+
+Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope, restore
+that scope under the name
+
+**Usage:** `lore scope create [OPTIONS] <name>`
+
+###### **Arguments:**
+
+* `<name>` — Name of the scope
+
+###### **Options:**
+
+* `--id <id>` — Optional explicit scope ID (hex-encoded 16-byte identifier). The ID of an archived scope restores
+  that scope under the name
+
+## `lore scope info`
+
+Show a scope, named by its ID or by the name of a live scope
+
+**Usage:** `lore scope info <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
+
+## `lore scope rename`
+
+Rename a live scope. The default scope can't be renamed
+
+**Usage:** `lore scope rename <id> <name>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+* `<name>` — New name of the scope
+
+## `lore scope archive`
+
+Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be archived
+
+**Usage:** `lore scope archive <id>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+
 ## `lore service`
 
 Manage the repository in a service process
@@ -3071,7 +3173,8 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up all instances each shared store is used by
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
+  still holds after a 3-second wait is listed without them, with a warning
 
   Possible values: `true`, `false`
 

@@ -90,6 +90,44 @@ def test_dirty_modify(new_lore_repo):
     assert entry["flagStaged"] is False, "file.txt should not be flagStaged"
 
 
+@pytest.mark.own_vfs("reads the marks a dirty walk leaves from a plain status, where a status on a virtual instance always scans")
+@pytest.mark.smoke
+def test_dirty_check_dirty_leaves_files_a_sync_wrote_unmarked(new_lore_repo):
+    """--check-dirty leaves a file a sync wrote unmarked and clears the mark it carried, and
+    marks a file written after the sync at its committed size. A dry run clears nothing."""
+    repo: Lore = new_lore_repo()
+
+    repo.write_files({"synced.txt": "first\n", "edited.txt": "first\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+    repo.write_files({"synced.txt": "second\n", "edited.txt": "second\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.sync(revision="@1", offline=True)
+    repo.dirty("synced.txt", offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should be marked before the check"
+    )
+    repo.write_files({"edited.txt": "third\n"})
+
+    repo.check_dirty("synced.txt", dry_run=True, offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should stay marked after a dry run"
+    )
+
+    repo.check_dirty(["synced.txt", "edited.txt"], offline=True)
+
+    entries = get_status_files(repo)
+    assert find_status_entry(entries, "synced.txt") is None, (
+        f"synced.txt matches its modified-time record and should be unmarked, got: {entries}"
+    )
+    edited = find_status_entry(entries, "edited.txt")
+    assert edited is not None and edited["flagDirty"] is True, (
+        f"edited.txt was written after the sync and should be marked, got: {entries}"
+    )
+
+
 @pytest.mark.smoke
 def test_dirty_add(new_lore_repo):
     """Mark a new file as dirty (add) and verify status."""
@@ -1192,6 +1230,27 @@ def test_dirty_add_in_new_directory(new_lore_repo):
     entry = find_status_entry(entries, "new_dir/sub_dir/new_file.txt")
     assert entry is not None, "new file in new dir should be dirty"
     assert entry["flagDirty"] is True
+
+
+@pytest.mark.smoke
+def test_commit_of_a_directory_replacing_a_file_marked_deleted(new_lore_repo):
+    """A file replaced by a directory holding a file, the path marked dirty and staged by name,
+    commits as the directory with its file, after which status is clean."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"existing.txt": "base\n", "replaced.txt": "file\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.remove_file("replaced.txt")
+    repo.make_dirs("replaced.txt")
+    repo.write_files({"replaced.txt/x.txt": b"below\n"})
+    repo.dirty("replaced.txt", offline=True)
+    repo.stage("replaced.txt", offline=True)
+    repo.commit(offline=True)
+
+    assert get_status_files(repo) == []
+    assert get_status_files_twice(repo, scan=True) == []
+    assert repo.file_info("replaced.txt/x.txt", offline=True)
 
 
 @pytest.mark.smoke

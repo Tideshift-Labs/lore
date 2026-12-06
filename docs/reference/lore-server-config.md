@@ -123,6 +123,21 @@ user_url = "ucs-auth://directory.example.com"
 
 A client connected over `lores://` refuses to connect if the server advertises a `storage_url`, `repository_url`, `revision_url`, `lock_url`, or `notification_url` whose scheme doesn't authenticate the server, such as `lore://`. Give these endpoints a scheme that does, such as `lores://`.
 
+### Advertised client settings
+
+`[environment.config]` defines settings the environment service hands to clients with the endpoints. Every field is optional. Where a store limits a batch, the server narrows the advertised value to that limit.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `max_query_batch` | none | The most addresses a client puts in one storage query. When the immutable store has a limit, `0` or unset advertises that limit, and any other value advertises the smaller of the two. Otherwise the value is advertised as set, and a client told `0` uses its own default. |
+| `max_lock_batch` | none | The most resources a client puts in one lock, unlock or lock status request. A client splits a larger request into batches of this size. `0` or unset advertises the lock store's limit, and any other value advertises the smaller of the two. The limit is 100 for both the `local` and the `aws` lock stores. The lock service refuses a request with more resources than the limit. |
+| `compression_mode` | none | The codec the server asks clients to compress new payloads with: `NoCompression`, `Lz4` or `Zstd`. `Oodle` is advertised as `Zstd`. A client that already has a mode selected keeps it. Unset leaves the choice to the client. |
+
+```toml
+[environment.config]
+max_lock_batch = 50
+```
+
 ### Local store disk space
 
 `[server.local_store_monitor]` configures the periodic check of the disk space left to the local stores (see [Store settings](#store-settings)). Only stores the server writes at are watched, so a `[local]` block left in a remote deployment's configuration is ignored, as is a composite immutable tier that names a path other than the first local tier's — every local tier is handed the store the first one creates.
@@ -385,9 +400,17 @@ absent by default, and no RPC is forwarded until it is named under `enabled_rpcs
 per forwardable RPC, all `false` by default. Releases add to the set; an unknown
 key here is ignored, so a name that is not yet forwardable forwards nothing.
 
-`lock_query` forwards the lock service's `Query`. The peer answers it only if
+`lock_query`, `lock_lock`, `lock_status` and `lock_unlock` forward the lock
+service's `Query`, `Lock`, `Status` and `Unlock`. The peer answers them only if
 its own `[lock_store]` is at a mode other than `none`; otherwise it answers
-`UNIMPLEMENTED`, which the forwarding server relays to its client.
+`UNIMPLEMENTED`, which the forwarding server relays to its client. The
+forwarding server authorizes the caller before it forwards, including whether
+an `Unlock` may release other users' locks, and the peer sends the lock and
+unlock notifications. The peer trusts that authorization, as it does for every
+forwarded RPC, so only Lore servers should hold a client certificate its
+internal endpoint accepts. A peer running a release without one of
+these RPCs answers it `UNIMPLEMENTED` as well, so upgrade the peer before
+turning a flag on.
 
 `[server.grpc_public_services.forwarded_requests.client]` configures the channel to
 the peer. The defaults suit a long-lived connection that sits idle between
@@ -418,7 +441,7 @@ repository_get = true
 
 ### Authentication
 
-`[server.auth]` configures JWT verification for the gRPC API. When `[server.auth]` is defined, JWT verification is enabled. If it is absent, the services accept unauthenticated requests, and every caller holds `read`, `write`, `obliterate` and `presign` on every partition. Repository delete and branch protection, which otherwise need `owner` or `admin`, or `write` for the repository's creator, need only `write` there, since an unauthenticated caller has no identity to compare with the creator. With `[server.auth]`, `set-protected` also permits branch protection; `lore branch protect` and `lore branch unprotect` also need `write`. If `[server.auth.jwk].endpoint` is set, it will be used as the JWKS endpoint. If not, the validation keys will be discovered from JWT issuer OIDC discovery document.
+`[server.auth]` configures JWT verification for the gRPC API. When `[server.auth]` is defined, JWT verification is enabled. If it is absent, the services accept unauthenticated requests, and every caller holds `read`, `write`, `obliterate` and `presign` on every partition. Repository delete and branch protection, which otherwise need `owner` or `admin`, or `write` for the repository's creator, need only `write` there, since an unauthenticated caller has no identity to compare with the creator. So does a change of the repository metadata key `unmergeable`, which otherwise needs `owner` or `admin`, beside `write`, whoever created the repository. With `[server.auth]`, `set-protected` also permits branch protection; `lore branch protect` and `lore branch unprotect` also need `write`. If `[server.auth.jwk].endpoint` is set, it will be used as the JWKS endpoint. If not, the validation keys will be discovered from JWT issuer OIDC discovery document.
 
 When `[server.auth]` is present, `jwt_issuer` and `jwt_audience` are both mandatory and the server refuses to start without them: A deployment that verifies tokens without pinning issuer would accept tokens from any issuer. And a deployment that doesn't pin the audience would accept tokens minted for any service.
 
@@ -489,6 +512,35 @@ resource_template = "https://lore.example.com/partitions/{id}"
 Without `[server.auth]`, the server records every caller as `<unknown>`, so a lock or a notification can't tell one user from another. With `server.trust_unsigned_identity = true`, the server reads the identity from a bearer token without checking its signature or the values of `iss`, `aud` and `exp`. The token must still carry `iss`, `sub`, `aud`, `iat` and `exp`. It takes the `identity` claim, or `sub` when there is none, as other deployments do. A client sends such a token when the server advertises no authentication and the call has an identity, from `--identity` or the repository or global configuration. A request without a token is still accepted as `<unknown>`. A token that doesn't decode or names no identity is refused: with `UNAUTHENTICATED` on gRPC, with `401` on HTTP, and as an authorization failure on QUIC.
 
 The identity names the caller and grants nothing: permissions stay as described above for a server without `[server.auth]`. Any caller can claim any identity, and hooks receive the token's `is_service_account` claim as given. No caller holds `owner` or `admin`, so only a caller naming the lock's owner can release it: `lore --identity <owner> lock release <path>`. A lock that a client without an identity took is owned by `<unknown>`.
+
+#### Auth service client
+
+Permission checks, the repository catalog and the repository registry each keep one channel to the
+service they call: the URL `[environment.endpoint]` names in `auth_url` or `user_url`, or the
+catalog's `repository_catalog_url`. Every call each of them makes shares its channel, so the server
+looks a service's name up and makes a connection only when it first needs one or a connection drops.
+A server therefore holds at most three connections to these services. A malformed URL stops it at
+startup if a component it selected uses that URL; one no selected component uses is never read.
+Calls to these services have no deadline. A call sent on a connection that died without closing
+waits for the next keep-alive PING to go unanswered, up to the interval plus the timeout, and then
+fails. A call made while its channel redials waits for the redial. Its TCP connect
+is bounded by the connect timeout, but its name lookup and TLS handshake have no limit of their own.
+
+`[server.auth_service_client]` tunes how a connection is made and kept open. Each duration is a
+whole number of seconds from 1 to 86400 (one day).
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `connect_timeout_seconds` | `5` | How long the TCP connect may take, split evenly across the service's addresses of each IP family, with the two families racing. It covers neither the name lookup nor the TLS handshake. Calls made while a channel redials wait on the connect, so it bounds how long an address that answers nothing holds them. |
+| `tcp_keepalive_seconds` | `30` | Idle time before TCP keep-alive probes start. Holds open any NAT or proxy flow state on the path while the channel is idle between calls. |
+| `http2_keepalive_interval_seconds` | `20` | HTTP/2 keep-alive PING interval while a call is open. Keep below the idle timeout of anything on the path that reaps idle connections, and above the shortest PING interval the service allows: a gRPC server may close a connection that PINGs more often than it permits. |
+| `http2_keepalive_timeout_seconds` | `10` | How long a keep-alive PING may go unanswered before the connection is dropped and redialed. |
+| `http2_keepalive_while_idle` | `false` | Also send PINGs while no call is open. A gRPC server may close a connection that PINGs often with no call open, so turn this on only where the service allows it. |
+
+```toml
+[server.auth_service_client]
+http2_keepalive_interval_seconds = 30
+```
 
 ### Container sockets
 
@@ -568,12 +620,13 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 
 ### Local store mode
 
-`[immutable_store.local]` and `[mutable_store.local]` configure the on-disk local stores. The mutable store accepts only `path` and `flush_delay_seconds`; the immutable store accepts the full set below.
+`[immutable_store.local]` and `[mutable_store.local]` configure the on-disk local stores. The mutable store accepts only `path`, `flush_delay_seconds` and `max_parallel_background_flushes`; the immutable store accepts the full set below.
 
 | Field | Default | Applies to | Description |
 | --- | --- | --- | --- |
 | `path` | derived `<temp>/lore-server` | both | Filesystem location for the store. When empty, the server derives a path under the system temporary directory at startup (ephemeral — see [Zero-config defaults](#zero-config-defaults)). |
 | `flush_delay_seconds` | `10` | both | Seconds between background flushes to disk. In the immutable store, index writes pending after a capacity eviction pass are also spread across this interval, group by group, except in maintenance mode, where they are written as the pass ends. If the server stops before a group's writes reach disk, the entries evicted from that group are back when it restarts. |
+| `max_parallel_background_flushes` | `16` | both | Most background flushes of the store's index groups written at once. A group past the limit waits its turn once its flush delay is up, in the order the groups became due, so that a push or read touching every group does not queue all their index writes at once. `0` sets no limit. No value turns background flushes off. Flushes the server waits for, such as at shutdown, are not limited. A group waiting its turn keeps its changes unwritten past `flush_delay_seconds`, and a server that stops meanwhile loses them as it would within the delay. |
 | `max_capacity` | none | immutable | Maximum number of entries before eviction. |
 | `max_size` | none | immutable | Maximum total store size in bytes before background compaction reclaims space. Compaction rewrites a group's packfiles only once at least 10% of their bytes are no longer referenced. |
 | `eviction_delay` | none | immutable | Interval in milliseconds between eviction passes. Defaults to 10 s when unset. |
@@ -720,7 +773,7 @@ When a selector names a plugin rather than a built-in, the server hands that plu
 
 This repository ships two reference plugin implementations as source. Both require a derived server binary that registers them; neither is compiled into `loreserver`.
 
-- **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. AWS credentials come from the SDK's default credential chain (environment, profile, instance role), not from the config file.
+- **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. AWS credentials do not come from the config file. They resolve from, in order: the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, container credentials (ECS and EKS Pod Identity), web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, as EKS IRSA sets them), the EC2 instance metadata service, and static keys in `~/.aws/credentials`, or `AWS_SHARED_CREDENTIALS_FILE`, for the profile `AWS_PROFILE` names (`default` when unset). `~/.aws/config` is not read, and a profile that takes its credentials from `role_arn`, SSO or `credential_process` does not resolve. Each store takes its region from its region setting, `AWS_REGION` or `AWS_DEFAULT_REGION`, and otherwise from the EC2 instance metadata service, unless `AWS_EC2_METADATA_DISABLED` is `true`. A store that finds no region fails to start.
 - **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval.
 
 > [!NOTE]

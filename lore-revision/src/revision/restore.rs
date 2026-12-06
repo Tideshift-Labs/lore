@@ -16,10 +16,8 @@ use crate::branch::push::refusal_as_internal;
 use crate::change;
 use crate::commit;
 use crate::errors::*;
-use crate::event::EventError;
 use crate::filter::FilterMode;
 use crate::find;
-use crate::interface::LoreError;
 use crate::interface::LoreEvent;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
@@ -42,7 +40,9 @@ use crate::util::serde::u8_as_bool;
 
 /// Event data reported at the start of the file phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFileBeginEventData {
     /// Number of files to process.
@@ -51,7 +51,9 @@ pub struct LoreRevisionRestoreFileBeginEventData {
 
 /// Event data reported for a single file during a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFileEventData {
     /// Path of the file.
@@ -73,7 +75,9 @@ pub struct LoreRevisionRestoreFileEventData {
 
 /// Event data reported at the end of the file phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFileEndEventData {
     /// Number of files processed.
@@ -82,7 +86,7 @@ pub struct LoreRevisionRestoreFileEndEventData {
 
 /// Event data reported at the start of the fragment phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFragmentBeginEventData {
     /// Number of fragments to transfer.
@@ -91,7 +95,7 @@ pub struct LoreRevisionRestoreFragmentBeginEventData {
 
 /// Event data reported on progress of the fragment phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFragmentProgressEventData {
     /// Number of fragments completed.
@@ -102,7 +106,7 @@ pub struct LoreRevisionRestoreFragmentProgressEventData {
 
 /// Event data reported at the end of the fragment phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreFragmentEndEventData {
     /// Number of fragments transferred.
@@ -111,7 +115,9 @@ pub struct LoreRevisionRestoreFragmentEndEventData {
 
 /// Event data reported with the resulting revision of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreRevisionEventData {
     /// Resulting revision hash signature.
@@ -122,7 +128,9 @@ pub struct LoreRevisionRestoreRevisionEventData {
 
 /// Event data reported at the start of the sync phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreSyncBeginEventData {
     /// Number of changes to apply.
@@ -131,7 +139,9 @@ pub struct LoreRevisionRestoreSyncBeginEventData {
 
 /// Event data reported at the end of the sync phase of a restore.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionRestoreSyncEndEventData {
     /// Number of changes applied.
@@ -140,6 +150,7 @@ pub struct LoreRevisionRestoreSyncEndEventData {
 
 #[error_set]
 pub enum RestoreError {
+    Cancelled,
     LinkPinsDiverge,
     NodeNotFound,
     LinkNotFound,
@@ -190,31 +201,6 @@ pub enum RestoreError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for RestoreError {
-    fn translated(&self) -> LoreError {
-        match self {
-            RestoreError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            RestoreError::Disconnected(_) => LoreError::Connection,
-            RestoreError::SlowDown(_) => LoreError::SlowDown,
-            RestoreError::Oversized(_) => LoreError::Oversized,
-            RestoreError::FileNotFound(_) => LoreError::FileNotFound,
-            RestoreError::NotFound(_)
-            | RestoreError::LayerNotFound(_)
-            | RestoreError::RevisionNotFound(_) => LoreError::NotFound,
-            RestoreError::AddressNotFound(_) => LoreError::AddressNotFound,
-            RestoreError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            RestoreError::InvalidPath(_) | RestoreError::InvalidArguments(_) => {
-                LoreError::InvalidArguments
-            }
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]

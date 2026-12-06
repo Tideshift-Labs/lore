@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-FileCopyrightText: 2026 Tideshift Labs
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +72,7 @@ pub struct LoreRevisionService {
     /// present, and behaves as stock Lore (no enforcement) when `None`.
     push_lock_enforcement: Option<crate::grpc::handlers::push_lock_guard::PushLockEnforcement>,
     domain_context: Option<Arc<DomainContext>>,
+    max_fragment_lookups_in_flight: NonZeroUsize,
 
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
@@ -91,6 +93,7 @@ impl LoreRevisionService {
         enforce_write_permission: bool,
         push_lock_enforcement: Option<crate::grpc::handlers::push_lock_guard::PushLockEnforcement>,
         domain_context: Option<Arc<DomainContext>>,
+        max_fragment_lookups_in_flight: NonZeroUsize,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider {};
         let seconds_in_one_day = 86400f64;
@@ -126,6 +129,7 @@ impl LoreRevisionService {
             enforce_write_permission,
             push_lock_enforcement,
             domain_context,
+            max_fragment_lookups_in_flight,
             instrument_provider,
             revision_list_instruments,
         }
@@ -255,6 +259,7 @@ impl RevisionService for LoreRevisionService {
                 &self.hook_dispatcher,
                 self.history_step_size,
                 self.acceleration,
+                self.max_fragment_lookups_in_flight,
                 &self.instrument_provider,
                 self.push_lock_enforcement.as_ref(),
                 self.domain_context.as_ref(),

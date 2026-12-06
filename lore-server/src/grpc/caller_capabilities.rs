@@ -209,6 +209,28 @@ pub const RPC_INVENTORY: &[(&str, RpcClass)] = &[
         "/lore.repository.v1.RepositoryService/RepositoryStorageStats",
         RpcClass::Read,
     ),
+    // Upstream v0.15.0 (8c410f7f scopes, fc6a26e7 rename). Classified so the
+    // inventory stays complete; see the merge log for the CR-029 question.
+    (
+        "/lore.repository.v1.RepositoryService/RepositoryRename",
+        RpcClass::Mutation,
+    ),
+    (
+        "/lore.repository.v1.RepositoryService/ScopeCreate",
+        RpcClass::Mutation,
+    ),
+    (
+        "/lore.repository.v1.RepositoryService/ScopeGet",
+        RpcClass::Read,
+    ),
+    (
+        "/lore.repository.v1.RepositoryService/ScopeRename",
+        RpcClass::Mutation,
+    ),
+    (
+        "/lore.repository.v1.RepositoryService/ScopeArchive",
+        RpcClass::Mutation,
+    ),
     (
         "/lore.environment.v1.EnvironmentService/EnvironmentGet",
         RpcClass::Read,

@@ -440,10 +440,15 @@ mod replicated_store_tests {
             Err(Self::unknown("mutable_compare_and_swap"))
         }
 
+        fn stored_typed_key(&self, key: Hash, _key_type: KeyType) -> Hash {
+            key
+        }
+
         async fn list(
             self: Arc<Self>,
             _partition: Partition,
             _key_type: KeyType,
+            _consistency: lore_storage::ReadConsistency,
         ) -> Result<KeyValueStream, StoreError> {
             unreachable!("the outcome-unknown fixture only drives mutable writes")
         }

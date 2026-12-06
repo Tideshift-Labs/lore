@@ -127,6 +127,7 @@ mod tests {
                 branch: branch.into(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             };
             assert_eq!(
                 lore::branch::create(self.globals.clone(), args, None).await,

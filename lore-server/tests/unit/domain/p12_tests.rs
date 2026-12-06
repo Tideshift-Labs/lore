@@ -3179,6 +3179,7 @@ async fn governed_create_fixture(
             metadata: vec![3; 32].into(),
             stack: Vec::new(),
             protected: false,
+            scope: None,
         }),
     };
     let mut public_result = vec![1];
@@ -3321,4 +3322,257 @@ async fn a_replayed_governed_branch_create_enters_no_notification() {
             );
         })
         .await;
+}
+
+/// FORK-LOCAL (Tideshift, 2026-12 sync): upstream v0.15.0 scopes are not governed. A governed
+/// create that names a scope is refused `UNIMPLEMENTED` after admission and before the canonical
+/// intent, the governed prepare and any coordinator write, so no branch is created in the default
+/// scope instead. The control is the unscoped create of the same shape, which does commit.
+#[tokio::test]
+async fn a_governed_branch_create_naming_a_scope_is_refused_before_any_prepare() {
+    let (domain, script, immutable, mutable, execution) = governed_create_fixture(false).await;
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let authorizer = crate::util::test_support::allow_all_authorizer();
+            let mut request = governed_create_request();
+            request.get_mut().scope = Some(bytes::Bytes::from_static(&[0x42; 16]));
+
+            let error = lore_server::grpc::revision::v1::branch_create::handler_with_domain(
+                request,
+                &authorizer,
+                immutable.clone(),
+                mutable.clone(),
+                Arc::new(crate::notification::testing::MockNotificationSender::new()),
+                &None,
+                &Arc::new(lore_server::hooks::HookDispatcher::empty()),
+                &DeleteTestInstruments,
+                Some(&domain),
+            )
+            .await
+            .expect_err("a governed create naming a scope must be refused");
+
+            assert_eq!(error.code(), tonic::Code::Unimplemented, "{error:?}");
+            assert!(
+                script.branch_create_calls.lock().unwrap().is_empty(),
+                "the refusal must precede every coordinator write"
+            );
+            assert!(
+                script.refusal_calls.lock().unwrap().is_empty(),
+                "a refusal before prepare leaves no governed record"
+            );
+
+            // Control: the same request without a scope reaches the coordinator, so the refusal
+            // above is the scope guard and not a fixture that refuses everything.
+            let mut notification = crate::notification::testing::MockNotificationSender::new();
+            notification.expect_branch_created().returning(|_, _| ());
+            lore_server::grpc::revision::v1::branch_create::handler_with_domain(
+                governed_create_request(),
+                &authorizer,
+                immutable,
+                mutable,
+                Arc::new(notification),
+                &None,
+                &Arc::new(lore_server::hooks::HookDispatcher::empty()),
+                &DeleteTestInstruments,
+                Some(&domain),
+            )
+            .await
+            .expect("the unscoped governed create commits");
+            assert_eq!(script.branch_create_calls.lock().unwrap().len(), 1);
+        })
+        .await;
+}
+
+/// FORK-LOCAL (Tideshift, CR-029, 2026-12 sync): on a governed repository metadata set, upstream
+/// v0.15.0's `authorize_unmergeable` would call the auth service after the governed prepare, so an
+/// outage there would leave a prepare record. The governed path keeps only the shape checks.
+mod governed_unmergeable_after_prepare {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use async_trait::async_trait;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::metadata::MetadataType;
+    use lore_revision::metadata::repository::UNMERGEABLE;
+    use lore_revision::repository::RepositoryContext;
+    use lore_server::authnz::repository_authorizer::Action;
+    use lore_server::authnz::repository_authorizer::Grants;
+    use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
+    use lore_server::authnz::repository_authorizer::VerifiedToken;
+
+    use super::*;
+
+    /// Answers the questions of the pre-prepare admin check (`require_action`: three questions) and fails every later one, as an auth service that goes
+    /// down right after it does. Counts every question.
+    struct OutageAfterTheFirstCheck {
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RepositoryAuthorizer for OutageAfterTheFirstCheck {
+        async fn check_repository_access(
+            &self,
+            _token: Option<&VerifiedToken<'_>>,
+            _repository_id: lore_revision::lore::RepositoryId,
+            _action: Action,
+        ) -> Result<(), Status> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) < PRE_PREPARE_QUESTIONS {
+                Ok(())
+            } else {
+                Err(Status::resource_exhausted("the auth service is down"))
+            }
+        }
+
+        async fn granted_actions(
+            &self,
+            _token: Option<&VerifiedToken<'_>>,
+            _repository_id: lore_revision::lore::RepositoryId,
+        ) -> Result<Option<Grants>, Status> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) < PRE_PREPARE_QUESTIONS {
+                Ok(None)
+            } else {
+                Err(Status::resource_exhausted("the auth service is down"))
+            }
+        }
+    }
+
+    /// What the fork admin check before the governed prepare asks (`require_action`: a read check
+    /// and the enumerated grants, which this authorizer does not give, then the `admin` action).
+    const PRE_PREPARE_QUESTIONS: usize = 3;
+
+    fn metadata(list: Option<&str>) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata
+            .set_string(lore_revision::repository::NAME, "repo")
+            .unwrap();
+        if let Some(list) = list {
+            metadata.set_string(UNMERGEABLE, list).unwrap();
+        }
+        metadata
+    }
+
+    /// `metadata` with a second entry under the unmergeable key, a blob no setter writes.
+    fn held_twice(mut metadata: Metadata) -> Metadata {
+        for field in [UNMERGEABLE.len() as u32, 3u32, MetadataType::String as u32] {
+            metadata.buffer.extend_from_slice(&field.to_ne_bytes());
+        }
+        metadata.buffer.extend_from_slice(UNMERGEABLE.as_bytes());
+        metadata.buffer.extend_from_slice(b"fbx");
+        metadata
+    }
+
+    /// Runs one governed (carried-admission) metadata set that moves the stored metadata to
+    /// `proposed`, on `surface` (`false` = v0, `true` = v1), through an authorizer that fails after
+    /// its first answer. Answers the handler's result (`None` where it panicked at the unreachable
+    /// coordinator, which a handler past every check does) and how many auth questions it asked.
+    async fn governed_set(v1: bool, proposed: fn() -> Metadata) -> (Option<Status>, usize) {
+        use futures::FutureExt;
+
+        let repository_id = rand::random::<lore_revision::lore::RepositoryId>();
+        let (immutable, mutable, execution) = crate::store::test_support::test_store_create()
+            .await
+            .unwrap();
+        let authorizer = Arc::new(OutageAfterTheFirstCheck {
+            asked: AtomicUsize::new(0),
+        });
+        let domain = Arc::new(lore_server::domain::test_support::context(true));
+        let asked = authorizer.clone();
+        let outcome = LORE_CONTEXT
+            .scope(execution, async move {
+                let context = Arc::new(RepositoryContext::new_server_context(
+                    immutable.clone(),
+                    mutable.clone(),
+                    repository_id,
+                    lore_revision::state::allow_all_repositories(),
+                ));
+                let expected = metadata(None).serialize(context.clone()).await.unwrap();
+                let updated = proposed().serialize(context).await.unwrap();
+                let authorizer: Arc<dyn RepositoryAuthorizer> = authorizer;
+                let call = async {
+                    if v1 {
+                        let request = control_plane_request(
+                            lore_proto::lore::repository::v1::RepositoryMetadataSetRequest {
+                                id: repository_id.data().to_vec().into(),
+                                expected: expected.into(),
+                                updated: updated.into(),
+                            },
+                        );
+                        lore_server::grpc::repository::v1::repository_metadata_set::handler(
+                            request,
+                            authorizer,
+                            immutable,
+                            mutable,
+                            Some(&domain),
+                        )
+                        .await
+                        .err()
+                    } else {
+                        let request =
+                            control_plane_request(lore_proto::RepositoryMetadataSetRequest {
+                                repository_id: repository_id.data().to_vec().into(),
+                                expected_hash: expected.into(),
+                                new_hash: updated.into(),
+                            });
+                        lore_server::grpc::handlers::repository_metadata_set::handler(
+                            request,
+                            authorizer,
+                            immutable,
+                            mutable,
+                            Some(&domain),
+                        )
+                        .await
+                        .err()
+                    }
+                };
+                std::panic::AssertUnwindSafe(call).catch_unwind().await.ok()
+            })
+            .await;
+        (outcome.flatten(), asked.asked.load(Ordering::SeqCst))
+    }
+
+    /// A governed change of the unmergeable key asks the auth service nothing after the
+    /// pre-prepare check: with the service down from the second question on, the request still
+    /// reaches the coordinator (the unreachable test store panics there), and no question was asked.
+    #[tokio::test]
+    async fn a_governed_change_of_the_list_asks_the_auth_service_nothing_after_prepare() {
+        for v1 in [false, true] {
+            let (answered, asked) = governed_set(v1, || metadata(Some("psd"))).await;
+            assert_eq!(
+                asked, PRE_PREPARE_QUESTIONS,
+                "v1={v1}: only the pre-prepare check may ask"
+            );
+            assert!(
+                answered.is_none(),
+                "v1={v1}: the request must reach the coordinator, not fail on auth: {answered:?}"
+            );
+        }
+    }
+
+    /// The shape checks stay on the governed path: a list that is not text, or is held twice, is
+    /// refused as an invalid argument, again with no question to the auth service after the
+    /// pre-prepare check.
+    #[tokio::test]
+    async fn a_governed_malformed_list_is_an_invalid_argument() {
+        fn binary() -> Metadata {
+            let mut metadata = metadata(None);
+            metadata
+                .set_typed(UNMERGEABLE, b"psd", MetadataType::Binary)
+                .unwrap();
+            metadata
+        }
+        fn twice() -> Metadata {
+            held_twice(metadata(Some("psd")))
+        }
+        for v1 in [false, true] {
+            for proposed in [binary as fn() -> Metadata, twice] {
+                let (answered, asked) = governed_set(v1, proposed).await;
+                assert_eq!(asked, PRE_PREPARE_QUESTIONS, "v1={v1}");
+                assert_eq!(
+                    answered.map(|status| status.code()),
+                    Some(Code::InvalidArgument),
+                    "v1={v1}"
+                );
+            }
+        }
+    }
 }

@@ -16,10 +16,19 @@ use lore_proto::lore::repository::v1::RepositoryMetadataGetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataGetResponse;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
+use lore_proto::lore::repository::v1::RepositoryRenameRequest;
+use lore_proto::lore::repository::v1::RepositoryRenameResponse;
 use lore_proto::lore::repository::v1::RepositoryStorageStatsRequest;
 use lore_proto::lore::repository::v1::RepositoryStorageStatsResponse;
+use lore_proto::lore::repository::v1::ScopeArchiveRequest;
+use lore_proto::lore::repository::v1::ScopeArchiveResponse;
+use lore_proto::lore::repository::v1::ScopeCreateRequest;
+use lore_proto::lore::repository::v1::ScopeCreateResponse;
+use lore_proto::lore::repository::v1::ScopeGetRequest;
+use lore_proto::lore::repository::v1::ScopeGetResponse;
+use lore_proto::lore::repository::v1::ScopeRenameRequest;
+use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
-use lore_revision::environment::EnvironmentConfig;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -33,6 +42,10 @@ use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
 use super::repository_storage_stats;
+use super::scope_archive;
+use super::scope_create;
+use super::scope_get;
+use super::scope_rename;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
 use crate::authnz::repository_registry::RepositoryRegistry;
@@ -78,7 +91,7 @@ pub struct LoreRepositoryV1Service {
 impl LoreRepositoryV1Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
@@ -89,7 +102,7 @@ impl LoreRepositoryV1Service {
         domain_context: Option<Arc<DomainContext>>,
     ) -> Self {
         Self {
-            registry: RepositoryRegistry::of(&environment),
+            registry,
             authorizer,
             repository_catalog,
             immutable_store,
@@ -100,6 +113,27 @@ impl LoreRepositoryV1Service {
             instrument_provider: RepositoryServiceInstrumentProvider,
             domain_context,
         }
+    }
+
+    /// FORK-LOCAL (Tideshift, CR-029, 2026-12 sync): refuses an upstream write the domain
+    /// coordinator does not govern on a cell whose enforcement is armed. Upstream v0.15.0 scope
+    /// writes reach the mutable store directly, outside the governed admission, receipts and
+    /// tables, so an armed cell fails them closed. Unarmed cells keep upstream's behavior.
+    fn refuse_ungoverned_write_on_armed_cell(&self, method: &str) -> Result<(), Status> {
+        if self
+            .domain_context
+            .as_ref()
+            .is_some_and(|domain| domain.enforcement_enabled())
+        {
+            tracing::warn!(
+                method,
+                "Refused an ungoverned write on a cell whose domain enforcement is armed"
+            );
+            return Err(Status::unimplemented(format!(
+                "{method} is not yet available on a cell whose domain enforcement is armed"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -142,6 +176,15 @@ impl RepositoryService for LoreRepositoryV1Service {
             ),
         )
         .await
+    }
+
+    async fn repository_rename(
+        &self,
+        _request: Request<RepositoryRenameRequest>,
+    ) -> Result<Response<RepositoryRenameResponse>, Status> {
+        Err(Status::unimplemented(
+            "lore.repository.v1.RepositoryService.RepositoryRename not yet implemented",
+        ))
     }
 
     async fn repository_get(
@@ -221,6 +264,76 @@ impl RepositoryService for LoreRepositoryV1Service {
                 request,
                 self.authorizer.clone(),
                 self.immutable_store.clone(),
+            ),
+        )
+        .await
+    }
+
+    async fn scope_create(
+        &self,
+        request: Request<ScopeCreateRequest>,
+    ) -> Result<Response<ScopeCreateResponse>, Status> {
+        self.refuse_ungoverned_write_on_armed_cell("ScopeCreate")?;
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_create::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_get(
+        &self,
+        request: Request<ScopeGetRequest>,
+    ) -> Result<Response<ScopeGetResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_get::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+            ),
+        )
+        .await
+    }
+
+    async fn scope_rename(
+        &self,
+        request: Request<ScopeRenameRequest>,
+    ) -> Result<Response<ScopeRenameResponse>, Status> {
+        self.refuse_ungoverned_write_on_armed_cell("ScopeRename")?;
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_rename::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_archive(
+        &self,
+        request: Request<ScopeArchiveRequest>,
+    ) -> Result<Response<ScopeArchiveResponse>, Status> {
+        self.refuse_ungoverned_write_on_armed_cell("ScopeArchive")?;
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_archive::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
             ),
         )
         .await

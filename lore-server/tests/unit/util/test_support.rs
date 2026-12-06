@@ -105,7 +105,11 @@ pub async fn create_test_branch(
         false,
         branch::DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut branch_push::PushReport::new(branch_push::PushHandler::Legacy, Default::default()),
+        &mut branch_push::PushReport::new(
+            branch_push::PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push latest revision")
@@ -215,4 +219,15 @@ pub async fn wait_for_message<T: PartialEq + std::fmt::Debug>(
 ) {
     let next = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
     assert_eq!(next.ok().flatten(), Some(message), "{expected}");
+}
+
+/// A channel to the service at `url`, with the default client settings. It
+/// dials on its first call, so building it makes no connection.
+pub(crate) fn auth_channel(url: &str) -> tonic::transport::Channel {
+    lore_server::authnz::auth::auth_service_channel(
+        url,
+        "auth service",
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .expect("a channel to a well-formed URL")
 }

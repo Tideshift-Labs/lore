@@ -11,14 +11,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::errors::*;
-use crate::event::EventError;
 use crate::event::LoreEvent;
 use crate::global::GlobalConfig;
 use crate::global::GlobalConfigError;
 use crate::global::get_global_data_dir;
 use crate::instance::InstanceId;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -56,20 +54,6 @@ pub enum SharedStoreError {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for SharedStoreError {
-    fn translated(&self) -> LoreError {
-        match self {
-            SharedStoreError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            SharedStoreError::InvalidPath(_) => LoreError::InvalidArguments,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
@@ -166,7 +150,7 @@ pub fn find_existing_shared_store_in_dir(
 
 /// Data for an event reporting that a shared store was created.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreSharedStoreCreateEventData {
     /// Filesystem path of the created shared store.
@@ -571,7 +555,9 @@ async fn load_shared_store_config(
 
 /// Data for an event describing the configured shared stores.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreSharedStoreInfoEventData {
     /// Nonzero when a shared store is used automatically for the repository.
@@ -586,7 +572,9 @@ pub struct LoreSharedStoreInfoEventData {
 
 /// Data for an event describing all shared stores.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreSharedStoreListEventData {
     /// All stores from the registry.
@@ -595,15 +583,17 @@ pub struct LoreSharedStoreListEventData {
 
 /// Shared store array list item.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreSharedStoreListItem {
     /// Remote URL the shared store is for.
     pub remote_url: LoreString,
     /// Path to the shared store on disk.
     pub store_path: LoreString,
-    /// Paths to instances using the shared store
+    /// Paths to instances using the shared store, empty for a store listed without its instances.
     pub instance_paths: LoreArray<LoreString>,
-    /// Ids of instances using the shared store
+    /// Ids of instances using the shared store, empty for a store listed without its instances.
     pub instance_ids: LoreArray<InstanceId>,
 }

@@ -17,7 +17,6 @@ use crate::branch::merge;
 use crate::branch::merge::MergeType;
 use crate::change::NodeChange;
 use crate::errors::*;
-use crate::event::EventError;
 use crate::event::LoreEvent;
 use crate::filter;
 use crate::filter::FilterInstance;
@@ -32,7 +31,6 @@ use crate::fs::hold;
 use crate::fs::realize::realize_state;
 use crate::history;
 use crate::interface::LoreBranchLocation;
-use crate::interface::LoreError;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::layer;
@@ -60,7 +58,9 @@ use crate::util::serde::u8_as_bool;
 
 /// Source and target revisions selected for a sync.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionSyncTargetEventData {
     /// Remote URL
@@ -94,7 +94,9 @@ pub struct LoreRevisionSyncTargetEventData {
 
 /// Progress counters reported while a sync updates the working files.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionSyncProgressEventData {
     /// Number of files updated so far.
@@ -120,7 +122,9 @@ pub struct LoreRevisionSyncProgressEventData {
 
 /// The revision that resulted from a sync.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionSyncRevisionEventData {
     /// Branch (if any)
@@ -139,6 +143,7 @@ pub struct LoreRevisionSyncRevisionEventData {
 
 #[error_set]
 pub enum SyncError {
+    Cancelled,
     InvalidArguments,
     WriteRequired,
     NoRemote,
@@ -191,23 +196,6 @@ pub enum SyncError {
     OutcomeUnknown,
 }
 
-impl EventError for SyncError {
-    fn translated(&self) -> LoreError {
-        match self {
-            // An unresolved attempt keeps its own code all the way to the FFI
-            // boundary (WP-120). Reported as `Internal` it is indistinguishable
-            // from an operation that provably did not happen, which is the one
-            // reading a caller must never be given.
-            SyncError::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 impl From<FsError> for SyncError {
     fn from(value: FsError) -> Self {
         Err::<(), _>(value)
@@ -218,7 +206,9 @@ impl From<FsError> for SyncError {
 
 /// Details of a single file changed by a sync.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionSyncFileEventData {
     /// Path of the file, relative to the root of the working tree.
@@ -239,7 +229,9 @@ pub struct SyncOptions {
     /// is a safe remote target on the current branch. This updates branch
     /// bookkeeping without changing explicit sync's local-target merge semantics.
     pub revision_is_remote: bool,
-    /// Keep local changes
+    /// Keep local changes: a change that would replace local work is left undone and the local
+    /// work kept as it is. A move or a rename in case alone that meets local work leaves the
+    /// entries it moves under their old path, while the tree spells them as the revision does.
     pub forward_changes: bool,
     /// Reset local modified files to match incoming revision
     pub reset: bool,
@@ -1714,7 +1706,8 @@ pub async fn realize_changes(
             state_stage,
             dry_run,
             merge_current.map(crate::fs::realize::MergeCurrent::new),
-            None, /* No view change */
+            Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+            false,
             stats,
         )
         .await

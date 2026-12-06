@@ -9,8 +9,6 @@ use lore_base::types::Hash;
 use lore_base::types::LockData;
 use lore_base::types::LockResource;
 use lore_error_set::FfiError;
-use lore_revision::event::EventError;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreString;
 use lore_revision::lock::file::acquire::*;
 use lore_revision::lock::util::BatchSetError;
@@ -179,8 +177,8 @@ async fn a_mixed_batch_records_only_the_tokened_resources() {
 mod lost_batch_task_mapping {
     use super::*;
 
-    /// `Some(id)` becomes `AcquireError::OutcomeUnknown`, translating to
-    /// `LoreError::OutcomeUnknown`, with the attempt id and the RPC's wire name both present in
+    /// `Some(id)` becomes `AcquireError::OutcomeUnknown`, whose status code is
+    /// `OutcomeUnknown` (248), with the attempt id and the RPC's wire name both present in
     /// the rendered message -- the two facts a reconciler reads out of the error.
     #[test]
     fn a_surviving_attempt_id_becomes_outcome_unknown_naming_the_attempt_and_the_rpc() {
@@ -191,11 +189,11 @@ mod lost_batch_task_mapping {
             matches!(error, AcquireError::OutcomeUnknown(_)),
             "a surviving attempt id must map to the OutcomeUnknown variant: {error:?}"
         );
-        assert!(
-            error.translated() == LoreError::OutcomeUnknown,
-            "the public translation must carry the unknown outcome through, not collapse it \
-             to Internal: {:?}",
-            error.translated() as i32
+        assert_eq!(
+            error.ffi_code(),
+            lore_base::error::OutcomeUnknown::FFI_CODE,
+            "the status code must carry the unknown outcome through, not collapse it to \
+             Internal"
         );
 
         let rendered = error.to_string();
@@ -230,11 +228,11 @@ mod lost_batch_task_mapping {
             "no surviving attempt id must not be reported as OutcomeUnknown -- that variant \
              is reserved for a real attempt a reconciler can look up: {error:?}"
         );
-        assert!(
-            error.translated() == LoreError::Internal,
-            "the public translation must stay Internal, not claim an unresolved outcome for \
-             an attempt nothing can name: {:?}",
-            error.translated() as i32
+        assert_eq!(
+            error.ffi_code(),
+            lore_error_set::Internal::FFI_CODE,
+            "the status code must stay Internal, not claim an unresolved outcome for an \
+             attempt nothing can name"
         );
     }
 }
@@ -378,8 +376,7 @@ mod rollback_set_tests {
 }
 
 /// `AcquireError::UnnameableResource` itself: the guard on someone deleting its entry from
-/// the single `matches!` in `BatchSetError::is_decisive`, plus its public translation and its
-/// FFI code. Allocated from the Outcome block (248-254, `lore-base/src/error.rs`), so its code
+/// the single `matches!` in `BatchSetError::is_decisive`, plus its FFI code. Allocated from the Outcome block (248-254, `lore-base/src/error.rs`), so its code
 /// must sit beside `OutcomeUnknown`'s 248 without colliding with it or with `Internal`'s -1.
 mod unnameable_resource_tests {
     use lore_base::error::UnnameableResource;
@@ -406,25 +403,9 @@ mod unnameable_resource_tests {
         );
     }
 
-    /// Translates to `LoreError::OutcomeUnknown`, the same coarse reading `OutcomeUnknown`
-    /// itself gets: at the FFI boundary both say "do not retry, read authoritative state",
-    /// even though the underlying reasons differ (a lost answer vs. a granted lock this call
-    /// cannot name).
-    #[test]
-    fn unnameable_resource_translates_to_outcome_unknown() {
-        let error = unnameable();
-
-        assert!(
-            error.translated() == LoreError::OutcomeUnknown,
-            "an unnameable resource must translate the same way an unresolved attempt does: \
-             {:?}",
-            error.translated() as i32
-        );
-    }
-
     /// `ffi_code()` is 249, distinct from both `Internal` (-1) and `OutcomeUnknown` (248) --
-    /// the terminal status a C caller actually reads, independent of `translated()`'s coarser
-    /// `LoreError` bucket.
+    /// the terminal status a C caller reads. (Upstream v0.15.0 removed the coarser
+    /// `EventError::translated()` bucket this used to be compared with.)
     #[test]
     fn unnameable_resource_ffi_code_is_249_and_distinct() {
         let error = unnameable();
@@ -812,4 +793,28 @@ async fn a_lock_on_a_staged_file_the_ignore_file_names_is_asked_for() {
         );
     })
     .await;
+}
+
+/// FORK-LOCAL (Tideshift, 2026-12 sync): upstream v0.15.0's `Cancelled` is non-decisive. A
+/// cancellation after dispatch leaves the outcome unknown, so it must never read as a settled
+/// refusal. Guards the `Cancelled` arm of the single `matches!` in `BatchSetError::is_decisive`.
+mod cancelled_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_is_not_decisive() {
+        let error = AcquireError::from(lore_base::error::Cancelled);
+
+        assert!(
+            !error.is_decisive(),
+            "a cancelled acquire must never be reported decisive: {error:?}"
+        );
+    }
+
+    /// Control: an ordinary refusal stays decisive, so the test above cannot pass by making
+    /// every error non-decisive.
+    #[test]
+    fn an_ordinary_refusal_stays_decisive() {
+        assert!(denied_batch_error().is_decisive());
+    }
 }

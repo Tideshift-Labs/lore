@@ -1104,8 +1104,9 @@ async fn the_dirty_paths_collected_at_a_link_are_those_of_the_state_it_pins() {
                     .map(|path| path.as_str().to_string())
                     .collect::<Vec<_>>()
             };
-            assert_eq!(spelled(&at_link), ["lib/d", "lib/d/f.txt"]);
-            assert_eq!(spelled(&at_root), spelled(&at_link));
+            assert_eq!(spelled(&at_link.paths), ["lib/d", "lib/d/f.txt"]);
+            assert_eq!(spelled(&at_root.paths), spelled(&at_link.paths));
+            assert_eq!(spelled(&at_root.directories), spelled(&at_link.directories));
         })
         .await;
 }
@@ -1303,6 +1304,96 @@ async fn a_link_walk_stops_at_the_depth_limit() {
         .await;
 }
 
+/// Whether mounting `pin` of `link` below `holders` is refused as a link cycle.
+async fn closes_a_cycle(
+    root: &Arc<RepositoryContext>,
+    link: RepositoryId,
+    pin: Hash,
+    holders: &[RepositoryId],
+) -> bool {
+    let context = root.to_link_context(link).await;
+    let state = State::deserialize(context.clone(), pin)
+        .await
+        .expect("reading the pinned revision");
+    let mount = RelativePath::from_str("mount").expect("a valid path");
+    match refuse_link_cycle(&context, &state, holders, &mount).await {
+        Ok(()) => false,
+        Err(err) => {
+            assert!(err.is_invalid_arguments(), "{err:?}");
+            true
+        }
+    }
+}
+
+/// A revision linking any repository holding the mount, the outermost or the innermost, is
+/// refused, and one linking back only to itself is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_through_any_holder_of_the_mount() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [outer, inner, linked, other] =
+                [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+            let holders = [outer, inner];
+            let outer_pin = revision_linking(&root, outer, &[]).await;
+            let inner_pin = revision_linking(&root, inner, &[]).await;
+            let linking_outer = revision_linking(&root, linked, &[("o", outer, outer_pin)]).await;
+            let linking_inner = revision_linking(&root, linked, &[("i", inner, inner_pin)]).await;
+            let linked_unlinked = revision_linking(&root, linked, &[]).await;
+            let other_pin = revision_linking(&root, other, &[("l", linked, linked_unlinked)]).await;
+            let linking_a_cycle = revision_linking(&root, linked, &[("o", other, other_pin)]).await;
+
+            assert!(closes_a_cycle(&root, linked, linking_outer, &holders).await);
+            assert!(closes_a_cycle(&root, linked, linking_inner, &holders).await);
+            assert!(!closes_a_cycle(&root, linked, linking_a_cycle, &holders).await);
+        })
+        .await;
+}
+
+/// A holder linked `MAX_LINK_DEPTH` links below the mount is refused, and one a link deeper is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_up_to_the_depth_limit() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let holder = RepositoryId::from([99; 16]);
+            let holder_pin = revision_linking(&root, holder, &[]).await;
+            // The chain of revisions down to the one linking the holder, the deepest last.
+            let chain_to_holder = async |links: usize| {
+                let chain: Vec<RepositoryId> = (1..=links as u8)
+                    .map(|byte| RepositoryId::from([byte; 16]))
+                    .collect();
+                let mut next = (holder, holder_pin);
+                for &repository in chain.iter().rev() {
+                    next = (
+                        repository,
+                        revision_linking(&root, repository, &[("next", next.0, next.1)]).await,
+                    );
+                }
+                next
+            };
+            let limit = lore_revision::state::MAX_LINK_DEPTH;
+
+            let (link, pin) = chain_to_holder(limit).await;
+            assert!(closes_a_cycle(&root, link, pin, &[holder]).await);
+            let (link, pin) = chain_to_holder(limit + 1).await;
+            assert!(!closes_a_cycle(&root, link, pin, &[holder]).await);
+        })
+        .await;
+}
+
 /// A revision of `linked` holding a directory for each of `names`, added in that order.
 async fn revision_with_directories(linked: &Arc<RepositoryContext>, names: &[&str]) -> Hash {
     let state = State::new();
@@ -1319,10 +1410,29 @@ async fn mounting_foo_and_bar(
     linked: &Arc<RepositoryContext>,
     pin: Hash,
 ) -> (Arc<State>, NodeID, NodeID) {
+    mounting(
+        repository,
+        linked,
+        pin,
+        [("a", "foo"), ("b", "bar")],
+        LinkFlags::NoFlags,
+    )
+    .await
+}
+
+/// A State linking `linked` at each of `mounts`, a link's name and the folder it exposes, all of
+/// the revision `pin` with `flags`, with the nodes of the two mounts.
+async fn mounting(
+    repository: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    pin: Hash,
+    mounts: [(&str, &str); 2],
+    flags: LinkFlags,
+) -> (Arc<State>, NodeID, NodeID) {
     let pinned = in_memory::revision_state(linked, pin).await;
     let state = State::new();
-    let mut mounts = Vec::new();
-    for (name, source) in [("a", "foo"), ("b", "bar")] {
+    let mut nodes = Vec::new();
+    for (name, source) in mounts {
         let child = node_at(linked, &pinned, source).await;
         let node = add(
             &state,
@@ -1342,13 +1452,139 @@ async fn mounting_foo_and_bar(
                 BranchId::default(),
                 pin,
                 node,
-                LinkFlags::NoFlags,
+                flags,
             )
             .await
             .expect("registering the mount");
-        mounts.push(node);
+        nodes.push(node);
     }
-    (state, mounts[0], mounts[1])
+    (state, nodes[0], nodes[1])
+}
+
+/// One row of a repository left to the user leaves every row of it to the user: the merged branch
+/// moves the pin of both mounts, and this branch remounts `a` at a folder the new pin lacks, so
+/// `a` conflicts, and `b`, which only the merged branch changed, conflicts with it rather than
+/// take a pin `a` does not.
+#[tokio::test]
+async fn a_conflicting_row_leaves_its_sibling_rows_to_the_user() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let old = revision_with_directories(&linked, &["foo", "bar", "qux"]).await;
+            let new = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let fixed = LinkFlags::DisableAutoFollow;
+            let (base, _, _) = mounting(
+                &repository,
+                &linked,
+                old,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+            let (current, a, b) = mounting(
+                &repository,
+                &linked,
+                old,
+                [("a", "qux"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+            let (incoming, _, _) = mounting(
+                &repository,
+                &linked,
+                new,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+
+            let LinkPinClassification { planned, conflicts } = classify_link_pins(
+                repository.clone(),
+                &current,
+                BranchId::default(),
+                &incoming,
+                LinkPinResolution::ThreeWay(base),
+                &[],
+            )
+            .await
+            .expect("classifying the rows");
+
+            assert!(planned.is_empty());
+            let mut rows: Vec<_> = conflicts
+                .iter()
+                .map(|conflict| {
+                    (
+                        conflict.target.local_node,
+                        conflict.target.signature,
+                        conflict.source.signature,
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(rows, [(a, old, new), (b, old, new)]);
+        })
+        .await;
+}
+
+/// `a` conflicts, and `b`, which only this branch holds, conflicts with it rather than keep a pin
+/// `a` may leave.
+#[tokio::test]
+async fn a_conflicting_row_leaves_a_sibling_row_only_this_branch_holds_to_the_user() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let old = revision_with_directories(&linked, &["foo", "bar", "old"]).await;
+            let mine = revision_with_directories(&linked, &["foo", "bar", "mine"]).await;
+            let theirs = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let fixed = LinkFlags::DisableAutoFollow;
+            let shared = [("a", "foo"), ("c", "bar")];
+            let (base, _, _) = mounting(&repository, &linked, old, shared, fixed).await;
+            let (incoming, _, _) = mounting(&repository, &linked, theirs, shared, fixed).await;
+            let (current, a, b) = mounting(
+                &repository,
+                &linked,
+                mine,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+
+            let LinkPinClassification { planned, conflicts } = classify_link_pins(
+                repository.clone(),
+                &current,
+                BranchId::default(),
+                &incoming,
+                LinkPinResolution::ThreeWay(base),
+                &[],
+            )
+            .await
+            .expect("classifying the rows");
+
+            assert!(planned.is_empty());
+            let mut rows: Vec<_> = conflicts
+                .iter()
+                .map(|conflict| {
+                    (
+                        conflict.target.local_node,
+                        conflict.target.signature,
+                        conflict.source.signature,
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(rows, [(a, mine, theirs), (b, mine, theirs)]);
+        })
+        .await;
 }
 
 /// Repinning a repository rewrites the row and the node of every mount: a mount whose folder keeps
@@ -1478,6 +1714,218 @@ async fn repinning_a_repository_refuses_mounts_with_different_flags() {
         .await;
 }
 
+/// A revision of `linked` staged on `pin`, which no commit holds, with a directory `name` added.
+async fn staged_on(linked: &Arc<RepositoryContext>, pin: Hash, name: &str) -> Hash {
+    let staged = in_memory::revision_state(linked, pin).await;
+    staged.reparent_onto(pin);
+    add(&staged, linked.clone(), ROOT_NODE, directory(name), name).await;
+    staged
+        .serialize(linked.clone(), &in_memory::token())
+        .await
+        .expect("serializing the staged revision")
+}
+
+/// The mounts of one repository in one parent stage into one state, and a mount of it in another
+/// parent into another.
+#[tokio::test]
+async fn tracking_shares_one_linked_state_per_parent_and_repository() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let other_parent = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let pin = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let (state, a, b) = mounting_foo_and_bar(&repository, &linked, pin).await;
+            let (other_state, other_a, _) = mounting_foo_and_bar(&other_parent, &linked, pin).await;
+            let tracker = LinkTracker::new();
+
+            let mut tracked = Vec::new();
+            for (parent, mount) in [
+                ((&repository, &state), a),
+                ((&repository, &state), b),
+                ((&other_parent, &other_state), other_a),
+            ] {
+                tracked.push(
+                    tracker
+                        .track(parent, mount, linked.id, pin)
+                        .await
+                        .expect("tracking the mount"),
+                );
+            }
+
+            assert!(Arc::ptr_eq(&tracked[0], &tracked[1]));
+            assert!(!Arc::ptr_eq(&tracked[0], &tracked[2]));
+            assert_eq!(tracker.all_links().len(), 3);
+        })
+        .await;
+}
+
+/// A mount at the committed pin, tracked first, stages into the uncommitted revision another
+/// mount of its repository pins.
+#[tokio::test]
+async fn tracking_a_mount_at_the_committed_pin_shares_the_uncommitted_revision() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let pin = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let staged = staged_on(&linked, pin, "baz").await;
+            let (state, a, b) = mounting_foo_and_bar(&repository, &linked, pin).await;
+            state
+                .link_update(
+                    repository.clone(),
+                    linked.id,
+                    BranchId::default(),
+                    staged,
+                    a,
+                )
+                .await
+                .expect("pinning one mount at the staged revision");
+
+            let tracked = LinkTracker::new()
+                .track((&repository, &state), b, linked.id, pin)
+                .await
+                .expect("tracking the mount at the committed pin");
+
+            assert_eq!(tracked.revision(), staged);
+        })
+        .await;
+}
+
+/// A change to a shared state moves the mounts holding it and those pinning the uncommitted
+/// revision it was opened at, each keeping the node it exposes, and leaves a mount at the
+/// committed pin there.
+#[tokio::test]
+async fn repinning_staged_mounts_moves_the_mounts_sharing_the_change() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let pin = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let staged = staged_on(&linked, pin, "baz").await;
+            let restaged = staged_on(&linked, pin, "qux").await;
+            let (state, a, b) = mounting_foo_and_bar(&repository, &linked, pin).await;
+            state
+                .link_update(
+                    repository.clone(),
+                    linked.id,
+                    BranchId::default(),
+                    staged,
+                    a,
+                )
+                .await
+                .expect("pinning one mount at the staged revision");
+            let opened = in_memory::revision_state(&linked, staged).await;
+            let children = [a, b].map(async |mount| {
+                state
+                    .node(repository.clone(), mount)
+                    .await
+                    .expect("reading the mount")
+                    .child
+            });
+            let children = futures::future::join_all(children).await;
+
+            let moved = repin_staged_mounts(
+                &state,
+                &repository,
+                linked.id,
+                BranchId::default(),
+                restaged,
+                sharing_mounts(&opened, &[]),
+            )
+            .await
+            .expect("repinning the mounts sharing the state");
+            assert_eq!(moved, [a]);
+            let held = repin_staged_mounts(
+                &state,
+                &repository,
+                linked.id,
+                BranchId::default(),
+                restaged,
+                sharing_mounts(&opened, &[b]),
+            )
+            .await
+            .expect("repinning the mount holding the change");
+            assert_eq!(held, [b]);
+
+            for (mount, child) in [a, b].into_iter().zip(children) {
+                let node = state
+                    .node(repository.clone(), mount)
+                    .await
+                    .expect("reading the mount");
+                assert_eq!((node.address.hash, node.child), (restaged, child));
+            }
+        })
+        .await;
+}
+
+/// Mounts pinning two uncommitted revisions, as staging wrote before every mount shared one, each
+/// stage into the state of their own revision, which every task tracking that mount shares.
+#[tokio::test]
+async fn tracking_mounts_on_unrelated_revisions_keeps_a_state_for_each() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let pin = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let (state, a, b) = mounting_foo_and_bar(&repository, &linked, pin).await;
+            let mut staged = Vec::new();
+            for (mount, name) in [(a, "baz"), (b, "qux")] {
+                let revision = staged_on(&linked, pin, name).await;
+                state
+                    .link_update(
+                        repository.clone(),
+                        linked.id,
+                        BranchId::default(),
+                        revision,
+                        mount,
+                    )
+                    .await
+                    .expect("pinning the mount at its staged revision");
+                staged.push(revision);
+            }
+            let tracker = LinkTracker::new();
+
+            let mut tracked = Vec::new();
+            for (mount, revision) in [(a, staged[0]), (b, staged[1]), (b, staged[1])] {
+                tracked.push(
+                    tracker
+                        .track((&repository, &state), mount, linked.id, revision)
+                        .await
+                        .expect("tracking the mount"),
+                );
+            }
+
+            assert_eq!(
+                tracked
+                    .iter()
+                    .map(|state| state.revision())
+                    .collect::<Vec<_>>(),
+                [staged[0], staged[1], staged[1]]
+            );
+            assert!(Arc::ptr_eq(&tracked[1], &tracked[2]));
+        })
+        .await;
+}
+
 /// A State of `repository` mounting `linked` at `a`, exposing `foo`, staged at a revision lacking
 /// `bar`, and at `b`, exposing `bar`, pinned at the revision before, as mounts that disagree from
 /// before every mount shared one pin can hold.
@@ -1564,7 +2012,7 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
 
             for state in [top_level, nested] {
                 let refused =
-                    lore_revision::commit::reject_unmovable_link_mounts(&repository, &state)
+                    lore_revision::commit::reject_unmovable_link_mounts(&repository, &state, None)
                         .await
                         .expect_err("bar is gone from the staged revision");
                 assert!(refused.is_invalid_arguments(), "{refused:?}");

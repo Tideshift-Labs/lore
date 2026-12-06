@@ -34,12 +34,10 @@ use thiserror::Error;
 
 use crate::change::FileAction;
 use crate::commit;
-use crate::event::EventError;
 use crate::file::stage::stage_state;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreMetadataType;
 use crate::interface::LoreString;
 use crate::lore::Address;
@@ -431,9 +429,9 @@ impl FfiError for ExactSelectionError {
             | ExactSelectionErrorKind::UnexpectedContentDigest { .. }
             | ExactSelectionErrorKind::SourceHashMismatch { .. }
             | ExactSelectionErrorKind::UnsupportedTopology { .. } => {
-                LoreError::InvalidArguments as i32
+                lore_base::error::InvalidArguments::FFI_CODE
             }
-            _ => LoreError::Internal as i32,
+            _ => lore_error_set::Internal::FFI_CODE,
         }
     }
 }
@@ -441,32 +439,6 @@ impl FfiError for ExactSelectionError {
 impl HasTrace for ExactSelectionError {
     fn trace(&self) -> &Trace {
         &self.trace
-    }
-}
-
-impl EventError for ExactSelectionError {
-    fn translated(&self) -> LoreError {
-        match self.kind() {
-            ExactSelectionErrorKind::InvalidInput { .. }
-            | ExactSelectionErrorKind::PathNormalization { .. }
-            | ExactSelectionErrorKind::GeneratedSelectionMismatch { .. }
-            | ExactSelectionErrorKind::SemanticSelectionMismatch { .. }
-            | ExactSelectionErrorKind::UnselectedFileMetadata { .. }
-            | ExactSelectionErrorKind::DuplicateMetadataKey { .. }
-            | ExactSelectionErrorKind::StagedMetadataHashMismatch { .. }
-            | ExactSelectionErrorKind::MalformedSourceHash { .. }
-            | ExactSelectionErrorKind::UnexpectedContentDigest { .. }
-            | ExactSelectionErrorKind::SourceHashMismatch { .. }
-            | ExactSelectionErrorKind::UnsupportedTopology { .. }
-            // `LoreError` has no `LockNotOwned` member; the status (`code()`) is 45. A refusal of
-            // the caller's selection is closest to invalid arguments, never internal.
-            | ExactSelectionErrorKind::LockNotOwned { .. } => LoreError::InvalidArguments,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
     }
 }
 
@@ -1736,6 +1708,9 @@ pub async fn commit_exact_selection(
     // The commit reads the working tree through one filesystem operation, opened and finalized
     // around it the way commit() does (upstream v0.10.1 routes working-tree reads through the
     // filesystem provider).
+    // Upstream v0.15.0 (2af98098): the linked branches a commit moves, rolled back where the
+    // revision pinning them is not published.
+    let link_commits: Arc<commit::LinkCommits> = Arc::default();
     let committed = with_operation(repository.file_system(), async |operation| {
         commit::commit_staged_revision(
             &operation,
@@ -1744,8 +1719,7 @@ pub async fn commit_exact_selection(
             state_current.clone(),
             state_staged.clone(),
             state_staged.committed_revision(),
-            RelativePath::new(),
-            crate::node::ROOT_NODE,
+            vec![(RelativePath::new(), crate::node::ROOT_NODE)],
             metadata.clone(),
             Arc::new(HashMap::new()),
             current_branch,
@@ -1756,6 +1730,7 @@ pub async fn commit_exact_selection(
             Vec::new(),
             None,
             Some(admission.clone()),
+            &link_commits,
         )
         .await
     })
@@ -1778,7 +1753,7 @@ pub async fn commit_exact_selection(
         .ok_or_else(|| ExactSelectionError::internal("exact admission", "missing result"))??;
     result.revision = signature;
 
-    commit::finalize_exact_commit(
+    if let Err(err) = commit::finalize_exact_commit(
         repository.clone(),
         &state_staged,
         signature,
@@ -1790,7 +1765,12 @@ pub async fn commit_exact_selection(
         },
     )
     .await
-    .map_err(map_exact_finalize_error)?;
+    {
+        link_commits
+            .roll_back_unpublished((&repository, current_branch, signature))
+            .await;
+        return Err(map_exact_finalize_error(err));
+    }
 
     // This path composes commit's pieces directly instead of going through
     // `commit()`, so the modified-time cache that `commit()` writes has to be

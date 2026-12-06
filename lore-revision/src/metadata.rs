@@ -12,6 +12,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use bytes::BytesMut;
 use futures::FutureExt;
 use futures::future::Either;
@@ -22,11 +23,9 @@ use lore_storage::ReadOptions;
 use zerocopy::IntoBytes;
 
 use crate::errors::*;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -50,6 +49,7 @@ pub const METADATA_MAX_SIZE: usize = 1024 * 1024;
 
 #[error_set]
 pub enum MetadataErrors {
+    Cancelled,
     LinkPinsDiverge,
     InvalidArguments,
     FileNotFound,
@@ -100,22 +100,6 @@ pub enum MetadataErrors {
     /// Declared so the ambiguity survives this layer. Collapsing it into a
     /// connectivity error here would tell the caller the write did not happen.
     OutcomeUnknown,
-}
-
-impl EventError for MetadataErrors {
-    fn translated(&self) -> LoreError {
-        match self {
-            MetadataErrors::OutcomeUnknown(_) => LoreError::OutcomeUnknown,
-            MetadataErrors::FileNotFound(_) => LoreError::NotFound,
-            MetadataErrors::Oversized(_) => LoreError::Oversized,
-            MetadataErrors::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 /// Commit message ([`MetadataType::String`])
@@ -234,8 +218,8 @@ pub(crate) async fn file_node_outside_links(
 ) -> Result<NodeID, MetadataErrors> {
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
         .forward_any::<MetadataErrors>("resolving user path")?;
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let found = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
         .map_matched_err("finding node", |m| match m {
             MatchedStateErrors::NodeNotFound(traced) => MetadataErrors::FileNotFound(
@@ -246,19 +230,18 @@ pub(crate) async fn file_node_outside_links(
             ),
             other => other.forward::<MetadataErrors>("finding node"),
         })?;
-    if !node_link.is_valid() {
+    if !found.is_valid() {
         return Err(FileNotFound {
             resource: path.to_string(),
         }
         .into());
     }
-    if node_link.crosses_link(repository, state) {
-        return Err(NotSupported {
+    found.own_node().ok_or_else(|| {
+        NotSupported {
             operation: format!("file metadata on `{relative_path}`, which is inside a link"),
         }
-        .into());
-    }
-    Ok(node_link.node)
+        .into()
+    })
 }
 
 /// Which of a source revision's keys a merge or cherry-pick carries onto the
@@ -475,13 +458,7 @@ impl Metadata {
     }
 
     /// Read a stored metadata blob with `options`, refusing one larger than
-    /// [`METADATA_MAX_SIZE`].
-    ///
-    /// This is the only way bytes this process did not write become a
-    /// [`Metadata`], so it is the one place the entry chain has to be checked —
-    /// a buffer built by [`Self::set`] is correct by construction and pays
-    /// nothing. The check is one pass of integer arithmetic over the entries,
-    /// against a fetch that dominates it.
+    /// [`METADATA_MAX_SIZE`] and checking it with [`Self::from_stored`].
     ///
     /// Returns the read's future, built at the call, with the check mapped onto its output, so it
     /// holds nothing beside the read.
@@ -491,6 +468,33 @@ impl Metadata {
         hash: Hash,
         options: ReadOptions,
     ) -> impl Future<Output = Result<Self, MetadataError>> {
+        Self::read_stored(repository, hash, options).map(|read| -> Result<Self, MetadataError> {
+            Self::from_stored(read.forward::<MetadataError>("reading metadata")?)
+        })
+    }
+
+    /// [`Self::deserialize_with`], keeping a failed read apart from bytes that aren't metadata:
+    /// the outer result is the read's, and the inner one the check of [`Self::from_stored`].
+    ///
+    /// Returns the read's future with the check mapped onto its output, as
+    /// [`Self::deserialize_with`] does.
+    #[inline]
+    pub(crate) fn read_with(
+        repository: Arc<RepositoryContext>,
+        hash: Hash,
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Result<Self, MetadataError>, immutable::ImmutableError>> {
+        Self::read_stored(repository, hash, options).map(|read| read.map(Self::from_stored))
+    }
+
+    /// The read of the stored blob `hash` names, with `options`, refusing one larger than
+    /// [`METADATA_MAX_SIZE`].
+    #[inline]
+    fn read_stored(
+        repository: Arc<RepositoryContext>,
+        hash: Hash,
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Bytes, immutable::ImmutableError>> {
         let address = Address {
             hash,
             context: Context::default(),
@@ -501,12 +505,19 @@ impl Metadata {
             None, /* No range, read all */
             options.with_max_content_size(METADATA_MAX_SIZE as u64),
         )
-        .map(|read| -> Result<Self, MetadataError> {
-            let buffer = read.forward::<MetadataError>("reading metadata")?;
-            let metadata = Metadata::new_with_buffer(BytesMut::from(buffer));
-            metadata.check_buffer()?;
-            Ok(metadata)
-        })
+    }
+
+    /// The metadata that the stored blob `buffer` holds, refusing a buffer whose entry chain
+    /// [`Self::check_buffer`] doesn't accept.
+    ///
+    /// This is the only way bytes this process did not write become a [`Metadata`], so it is the
+    /// one place the entry chain has to be checked: a buffer built by [`Self::set`] is correct by
+    /// construction and pays nothing. The check is one pass of integer arithmetic over the entries,
+    /// against a fetch that dominates it.
+    fn from_stored(buffer: Bytes) -> Result<Self, MetadataError> {
+        let metadata = Metadata::new_with_buffer(BytesMut::from(buffer));
+        metadata.check_buffer()?;
+        Ok(metadata)
     }
 
     pub async fn serialize(
@@ -691,7 +702,45 @@ impl Metadata {
 
     /// Returns the raw value bytes and the [`MetadataType`] for the given key.
     pub fn get_typed(&self, key: &str) -> Result<(&[u8], MetadataType), MetadataError> {
-        self.get_with_type(key.as_bytes())
+        self.find_typed(key)?.ok_or_else(|| {
+            FileNotFound {
+                resource: "metadata key".into(),
+            }
+            .into()
+        })
+    }
+
+    /// The raw value bytes and the [`MetadataType`] for the given key, `None` where the metadata
+    /// doesn't hold the key.
+    pub fn find_typed(&self, key: &str) -> Result<Option<(&[u8], MetadataType)>, MetadataError> {
+        let key = key.as_bytes();
+        let header_size = std::mem::size_of::<u32>() * 2;
+        let item_size = std::mem::size_of::<u32>() * 3;
+
+        let mut offset = header_size;
+        let buffer = self.buffer.as_ref();
+        while offset < self.buffer.len() {
+            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
+            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
+
+            let key_length = item.key_length as usize;
+            let value_length = item.value_length as usize;
+            let value_type = item.value_type;
+            offset += item_size;
+
+            let key_data = unsafe { buffer.as_ptr().add(offset) };
+            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
+            offset += key_length;
+
+            if key_slice == key {
+                let value_data = unsafe { buffer.as_ptr().add(offset) };
+                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
+                return Ok(Some((value_slice, MetadataType::try_from(value_type)?)));
+            }
+
+            offset += value_length;
+        }
+        Ok(None)
     }
 
     pub fn to_string(value: &[u8]) -> Result<&str, MetadataError> {
@@ -823,46 +872,6 @@ impl Metadata {
             if key_slice == key {
                 let value_data = unsafe { buffer.as_ptr().add(offset) };
                 return Ok(unsafe { std::slice::from_raw_parts(value_data, value_length) });
-            }
-
-            offset += value_length;
-        }
-        Err(FileNotFound {
-            resource: "metadata key".into(),
-        }
-        .into())
-    }
-
-    fn get_with_type<'a>(&'a self, key: &[u8]) -> Result<(&'a [u8], MetadataType), MetadataError> {
-        if self.is_empty() {
-            return Err(FileNotFound {
-                resource: "metadata key".into(),
-            }
-            .into());
-        }
-
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        let buffer = self.buffer.as_ref();
-        while offset < self.buffer.len() {
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            let value_type = item.value_type;
-            offset += item_size;
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            if key_slice == key {
-                let value_data = unsafe { buffer.as_ptr().add(offset) };
-                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-                return Ok((value_slice, MetadataType::try_from(value_type)?));
             }
 
             offset += value_length;
@@ -1201,7 +1210,8 @@ impl Metadata {
     }
 
     /// Establish that the buffer is a metadata blob this build can read, and
-    /// that its entry chain stays inside it.
+    /// that its entry chain stays inside it. A blob of a version this build
+    /// doesn't read fails as not supported.
     ///
     /// Every accessor walks the chain with raw pointers and takes the stored
     /// lengths at their word, which is only sound because a buffer that reached
@@ -1230,7 +1240,10 @@ impl Metadata {
         }
         if header.version != VERSION {
             // Handle version change when modifying VERSION.
-            return Err(MetadataError::internal("bad metadata header"));
+            return Err(NotSupported {
+                operation: format!("reading metadata of version {}", header.version),
+            }
+            .into());
         }
 
         // Each bound is checked against the room left before it is consumed, so
@@ -1270,52 +1283,52 @@ impl Metadata {
     /// readable, and a kind that cannot be named here is not one a caller could
     /// have acted on. A caller that must know a specific key was unreadable
     /// asks for it by name through [`Self::get_typed`], which refuses it, and
-    /// one that must count such entries walks them with [`Self::walk_tags`].
+    /// one that must count such entries reads them with [`Self::entries`].
     pub fn walk<F>(&self, mut work: F)
     where
         F: FnMut(&[u8], &[u8], MetadataType),
     {
-        self.walk_tags(|key, value, tag| {
+        for (key, value, tag) in self.entries() {
             if let Ok(value_type) = MetadataType::try_from(tag) {
                 work(key, value, value_type);
             }
-        });
+        }
     }
 
-    /// Visit every entry in stored order, with the type tag it is stored under,
+    /// Every entry in stored order as its key, its value and the type tag it is stored under,
     /// whether or not [`MetadataType`] defines it.
     ///
     /// Cannot fail: a buffer read from the store was checked on the way in and
     /// one built here is written entry by entry, so there is nothing left for
-    /// the walk itself to reject.
-    pub fn walk_tags(&self, mut work: impl FnMut(&[u8], &[u8], u32)) {
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        while offset + item_size <= self.buffer.len() {
-            let buffer = self.buffer.as_ref();
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            offset += item_size;
-
-            if offset + key_length + value_length > buffer.len() {
-                break;
+    /// the walk itself to reject. An entry whose lengths reach past the buffer ends it.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], u32)> {
+        let buffer = self.buffer.as_ref();
+        let mut offset = Self::HEADER_SIZE;
+        std::iter::from_fn(move || {
+            if offset + Self::ITEM_SIZE > buffer.len() {
+                return None;
             }
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            let value_data = unsafe { buffer.as_ptr().add(offset) };
-            let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-            offset += value_length;
-
-            work(key_slice, value_slice, item.value_type);
-        }
+            // SAFETY: the entry header fits, as just checked.
+            let item: MetadataItem = unsafe {
+                buffer
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<MetadataItem>()
+                    .read_unaligned()
+            };
+            let key_at = offset + Self::ITEM_SIZE;
+            let value_at = key_at + item.key_length as usize;
+            let end = value_at + item.value_length as usize;
+            if end > buffer.len() {
+                return None;
+            }
+            offset = end;
+            Some((
+                &buffer[key_at..value_at],
+                &buffer[value_at..end],
+                item.value_type,
+            ))
+        })
     }
 
     /// The addresses the address values name, in stored order. An address with a zero hash names

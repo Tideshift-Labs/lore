@@ -41,6 +41,7 @@ use tracing::debug;
 use tracing::warn;
 
 use crate::grpc::ServerResultExt;
+use crate::settings::AuthServiceClientSettings;
 
 type LoreAuthApiResult<T> = Result<Response<T>, Status>;
 
@@ -69,16 +70,14 @@ pub const AUTH_DEADLINE: Duration = Duration::from_secs(8);
 /// error do not. The first call after it sends a real request; a successful
 /// call ends it early.
 pub const AUTH_OUTAGE_HOLD: Duration = Duration::from_secs(5);
-/// FORK-LOCAL (Tideshift): TCP keep-alive on the shared auth connection, so a
-/// peer that vanished without closing is found while the connection idles.
-/// Matches the internal gRPC client's default.
-const AUTH_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
-/// FORK-LOCAL (Tideshift): HTTP/2 PING cadence while a call is in flight on
-/// the shared connection, so a stalled connection fails its calls (and is
-/// replaced) instead of holding every later call. Not sent while idle: the
-/// auth service's gRPC stack may treat idle pings as abuse.
-const AUTH_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const AUTH_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// FORK-LOCAL (Tideshift): the endpoint settings of the [`AuthChannel`]
+/// connection. Upstream's `[server.auth_service_client]` defaults, which are the
+/// values the fork used before the merge: TCP keep-alive 30 s, HTTP/2 PINGs
+/// every 20 s while a call is in flight with a 10 s answer bound, no PINGs while
+/// idle. The TCP connect bound is [`AUTH_CONNECT_TIMEOUT`].
+const AUTH_CHANNEL_SETTINGS: AuthServiceClientSettings = AuthServiceClientSettings::DEFAULT;
+const _: () =
+    assert!(AUTH_CHANNEL_SETTINGS.connect_timeout_seconds.get() == AUTH_CONNECT_TIMEOUT.as_secs());
 
 /// FORK-LOCAL (Tideshift): the source that marks a [`Status`] as "the auth
 /// service did not answer in time", as opposed to an answer. Set only by this
@@ -160,25 +159,71 @@ pub struct LoreAuthClientHelper {
     client: UrcAuthApiClient<InterceptedService<Channel, CorrelationInterceptor>>,
 }
 
-/// Builds the endpoint to dial for `auth_url`, whose scheme is the configured
-/// one (`ucs-auth://`, `oidc://`) rather than one tonic can dial.
+/// Builds the endpoint to dial for `url`, whose scheme is the configured one
+/// (`ucs-auth://`, `oidc://`) rather than one tonic can dial. `service` names
+/// the service in the errors.
 #[lore_macro::test_pub]
-fn auth_endpoint(auth_url: &str) -> Result<tonic::transport::Endpoint, Status> {
-    let auth_url = grpc_endpoint(auth_url);
-    let mut endpoint = tonic::transport::Endpoint::from_shared(auth_url.clone())
-        .warn_map_err(|_| Status::internal("Failed to create lore auth endpoint"))?
-        .connect_timeout(AUTH_CONNECT_TIMEOUT)
-        .tcp_keepalive(Some(AUTH_TCP_KEEPALIVE))
-        .http2_keep_alive_interval(AUTH_HTTP2_KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(AUTH_HTTP2_KEEPALIVE_TIMEOUT);
-    if auth_url.starts_with("https://") {
+fn auth_endpoint(
+    url: &str,
+    service: &str,
+    settings: &AuthServiceClientSettings,
+) -> Result<tonic::transport::Endpoint, Status> {
+    let url = grpc_endpoint(url);
+    let mut endpoint = tonic::transport::Endpoint::from_shared(url.clone())
+        .warn_map_err(|_| {
+            Status::internal(format!("Failed to create {service} endpoint for {url}"))
+        })?
+        .connect_timeout(Duration::from_secs(settings.connect_timeout_seconds.get()))
+        .tcp_keepalive(Some(Duration::from_secs(
+            settings.tcp_keepalive_seconds.get(),
+        )))
+        .http2_keep_alive_interval(Duration::from_secs(
+            settings.http2_keepalive_interval_seconds.get(),
+        ))
+        .keep_alive_timeout(Duration::from_secs(
+            settings.http2_keepalive_timeout_seconds.get(),
+        ))
+        .keep_alive_while_idle(settings.http2_keepalive_while_idle);
+    if url.starts_with("https://") {
         endpoint = endpoint
             .tls_config(grpc_client_tls_config())
-            .warn_map_err(|_| Status::internal("Failed to configure TLS for lore auth"))?;
+            .warn_map_err(|_| Status::internal(format!("Failed to configure TLS for {service}")))?;
     }
     Ok(endpoint)
 }
 
+/// Spawns a channel's tasks on the net runtime, so they don't bind to the
+/// runtime of whichever call first dials.
+#[derive(Clone, Copy)]
+struct NetExecutor;
+
+impl<F> hyper::rt::Executor<F> for NetExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        lore_spawn_net!(future);
+    }
+}
+
+/// A channel to the service at `url` that dials on its first call and again
+/// whenever its connection drops, so building one makes no connection. Every
+/// call made through it, and through its clones, shares the connection.
+/// `service` names the service in the errors.
+///
+/// FORK-LOCAL (Tideshift): the repository registry, the user-directory catalog
+/// and the private rebac verifier use this upstream channel. Permission checks
+/// and the auth-service catalog keep the fork's [`AuthChannel`], which adds the
+/// per-request deadline and the outage hold this channel does not have.
+pub fn auth_service_channel(
+    url: &str,
+    service: &str,
+    settings: &AuthServiceClientSettings,
+) -> Result<Channel, Status> {
+    Ok(auth_endpoint(url, service, settings)?
+        .executor(NetExecutor)
+        .connect_lazy())
+}
 /// Dials `auth_url` and waits for the connection, with the errors the
 /// per-call path always returned. Runs on the net runtime (see
 /// [`AuthChannel::start_dial`]). The endpoint build (which loads the native
@@ -186,7 +231,7 @@ fn auth_endpoint(auth_url: &str) -> Result<tonic::transport::Endpoint, Status> {
 /// level.
 async fn connect_auth_channel(auth_url: String) -> Result<Channel, Status> {
     let started = Instant::now();
-    let endpoint = auth_endpoint(&auth_url)?;
+    let endpoint = auth_endpoint(&auth_url, "lore auth service", &AUTH_CHANNEL_SETTINGS)?;
     let endpoint_built = started.elapsed();
     // A dial that ran out of time is a timeout whether this bound or the
     // endpoint's own TCP connect timeout (the same length) fired first.
@@ -600,27 +645,8 @@ impl AuthClient<'_> {
         self.settle(result)
     }
 }
-/// Dials `url` once for one call. A dial that fails answers `dial_failure`
-/// with its message. Upstream's per-call dial, kept for the `lore.user.v1`
-/// user directory client (the auth service itself uses the fork's shared
-/// [`AuthChannel`]). The endpoint carries the fork's [`AUTH_CONNECT_TIMEOUT`]
-/// TCP connect bound from [`auth_endpoint`].
-async fn connect(
-    url: &str,
-    service: &str,
-    dial_failure: fn(String) -> Status,
-) -> Result<Channel, Status> {
-    let endpoint = auth_endpoint(url)?;
-    // Connect from net so the hyper/h2 driver tasks this spawns bind there
-    // rather than to the core runtime the caller runs on.
-    lore_spawn_net!(async move { endpoint.connect().await })
-        .await
-        .warn_map_err(|_| Status::internal(format!("{service} connection task failed")))?
-        .warn_map_err(|_| dial_failure(format!("Failed to connect to {service}")))
-}
-
 impl LoreAuthClientHelper {
-    fn new(channel: Channel) -> LoreAuthClientHelper {
+    pub fn new(channel: Channel) -> LoreAuthClientHelper {
         let client = UrcAuthApiClient::with_interceptor(channel, CorrelationInterceptor);
         LoreAuthClientHelper { client }
     }
@@ -650,21 +676,12 @@ impl LoreAuthClientHelper {
     }
 }
 
-/// A `lore.user.v1.RepositoryRegistryService` client for `user_url`, dialed
-/// like `auth_url`.
-pub async fn grpc_get_repository_registry_client(
-    user_url: &str,
-) -> Result<
-    RepositoryRegistryServiceClient<InterceptedService<Channel, CorrelationInterceptor>>,
-    Status,
-> {
-    let channel = connect(user_url, "repository registry", Status::internal).await?;
-    Ok(RepositoryRegistryServiceClient::with_interceptor(
-        channel,
-        CorrelationInterceptor,
-    ))
+/// A `lore.user.v1.RepositoryRegistryService` client on `channel`.
+pub fn repository_registry_client(
+    channel: Channel,
+) -> RepositoryRegistryServiceClient<InterceptedService<Channel, CorrelationInterceptor>> {
+    RepositoryRegistryServiceClient::with_interceptor(channel, CorrelationInterceptor)
 }
-
 impl InstrumentProvider for LoreAuthClientHelper {
     fn namespace(&self) -> &'static str {
         AUTH_METRICS_NAMESPACE

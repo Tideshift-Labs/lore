@@ -158,18 +158,23 @@ mod replication_service_tests {
                 None,
                 notification,
                 hooks,
-                lore_revision::environment::EnvironmentConfig::default(),
                 // No domain context: this suite exercises the replication store service over
                 // the wire and never reaches a governed domain operation. `server.rs` passes a
                 // real one; the builder takes an `Option` precisely so a harness that needs
                 // none can say so rather than construct a coordinator it will not use.
                 None,
+                lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                 // Auth off, as `server.rs` configures a server with no `[server.auth]`: no
                 // verifier, and the authorizer that selection yields. Only the forwarded
                 // repository service reads either, and this suite never calls it.
                 None,
                 Arc::new(AllowAllRepositoryAuthorizer),
                 lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY,
+                lore_server::grpc::revision::v1::branch_list::BranchListReads::new(
+                    lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                    &lore_server::grpc::revision::v1::service::RevisionServiceInstrumentProvider,
+                )
+                .expect("the default window is below the maximum"),
             )?
             .with_tls_config(
                 Some(certs.server_cert_path.clone()),

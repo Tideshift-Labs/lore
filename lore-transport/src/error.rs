@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 
 use lore_base::error::*;
+use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
 use thiserror::Error;
 
@@ -652,6 +653,120 @@ impl From<ProtocolError> for BranchPushError {
     }
 }
 
+/// The failures of a repository rename at the remote: those of any call, a name the remote
+/// refuses, and a rename the remote can have stopped after its checks passed.
+#[error_set(clone)]
+pub enum RepositoryRenameError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    InvalidArguments,
+    RepositoryRenameIncomplete,
+    /// FORK-LOCAL (Tideshift, WP-120): as [`ProtocolError::OutcomeUnknown`]; the strict forward
+    /// from `ProtocolError` needs it.
+    OutcomeUnknown,
+}
+
+impl From<ProtocolError> for RepositoryRenameError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("renaming a repository");
+        err
+    }
+}
+
+/// The error of the rename of `repository` that the remote answered with `status`.
+///
+/// `UNIMPLEMENTED` is a remote that cannot rename repositories: a server without the RPC, or one
+/// whose registry has no rename. `INVALID_ARGUMENT` is a name the server or its registry refuses.
+///
+/// `ABORTED`, `INTERNAL`, `CANCELLED` and `DEADLINE_EXCEEDED` are `RepositoryRenameIncomplete`,
+/// as *Order of a rename* and *Failure after the registry accepted* in the repository rename LEP
+/// (`docs/proposals/2026-11-19-repository-rename.md`) describe. Once the registry has accepted, a
+/// rename fails when a concurrent operation changed what the checks read, which is `ABORTED`,
+/// when a store fails, which is `INTERNAL`, or when the handler is stopped, which is `CANCELLED`
+/// or `DEADLINE_EXCEEDED`. Each can leave the new name in place in part, and the same rename, run
+/// again, completes it, except an `ABORTED` because another repository took the name: the
+/// registry holds the name, the repeat is refused, and a rename back to the old name abandons
+/// the rename. They are read the same way before the registry, where a repeat is safe too. The
+/// server answers `INTERNAL` when it cannot reach the registry, before any change.
+///
+/// `UNAVAILABLE`, `UNKNOWN` and `RESOURCE_EXHAUSTED` can also follow the registry's acceptance.
+/// After `UNAVAILABLE` or `UNKNOWN` the client reconnects and sends the rename again. They surface
+/// as `Disconnected` when the reconnect fails or the reconnects run out. `RESOURCE_EXHAUSTED` is
+/// retried before it surfaces as `SlowDown`.
+///
+/// Every other status is a refusal before any change, and maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn repository_rename_error(
+    status: tonic::Status,
+    repository: RepositoryId,
+) -> RepositoryRenameError {
+    // FORK-LOCAL (Tideshift, WP-120): the fork's markers outrank the code, checked once before any
+    // branch on it, so a marked unknown outcome or a refusal before prepare is never read as one
+    // of the decisive answers below.
+    if carries_fork_marker(&status) {
+        return RepositoryRenameError::from(ProtocolError::from(status));
+    }
+    match status.code() {
+        tonic::Code::Unimplemented => with_remote_reason(
+            RepositoryRenameError::from(NotSupported {
+                operation: "the remote cannot rename repositories".to_string(),
+            }),
+            &status,
+        ),
+        tonic::Code::InvalidArgument => RepositoryRenameError::from(InvalidArguments {
+            reason: status.message().to_string(),
+        }),
+        tonic::Code::Aborted
+        | tonic::Code::Internal
+        | tonic::Code::Cancelled
+        | tonic::Code::DeadlineExceeded => with_remote_reason(
+            RepositoryRenameError::from(RepositoryRenameIncomplete {
+                repository: repository.to_string(),
+            }),
+            &status,
+        ),
+        _ => RepositoryRenameError::from(ProtocolError::from(status)),
+    }
+}
+
+/// The failures of a scope request at the remote: those of any call, a scope name or ID the remote
+/// holds already, and a request the remote refuses for its arguments or the scope's state.
+#[error_set(clone)]
+pub enum ScopeRequestError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    AlreadyExists,
+    InvalidArguments,
+    /// FORK-LOCAL (Tideshift, WP-120): as [`ProtocolError::OutcomeUnknown`]; the strict forward
+    /// from `ProtocolError` needs it.
+    OutcomeUnknown,
+}
+
+impl From<ProtocolError> for ScopeRequestError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("sending a scope request");
+        err
+    }
+}
+
 impl From<tonic::Status> for ProtocolError {
     fn from(value: tonic::Status) -> Self {
         if is_unsupported_client_status(&value) {
@@ -905,6 +1020,38 @@ fn carries_fork_marker(status: &tonic::Status) -> bool {
         || (has_answer_lost_marker(status) && is_answer_lost_code(status.code()))
         || is_tonic_lost_response(status)
         || (is_unsettled_code(status.code()) && not_prepared_marker(status).is_some())
+}
+
+/// The error of the scope request `verb`, such as `scope create`, that the remote answered with
+/// `status`. `UNIMPLEMENTED`, a server that predates scopes, is `NotSupported` naming `verb`, and
+/// `ALREADY_EXISTS` is `AlreadyExists`. `NOT_FOUND` is `NotFound`. `AlreadyExists` and `NotFound`
+/// keep the remote's reason, which names the scope, on their trace. `INVALID_ARGUMENT`, a name or
+/// an ID the remote refuses, and `FAILED_PRECONDITION`, a write the scope's state refuses, such as
+/// a rename of an archived scope, are `InvalidArguments` with the remote's reason. Every other
+/// status maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn scope_request_error(status: tonic::Status, verb: &str) -> ScopeRequestError {
+    // FORK-LOCAL (Tideshift, WP-120): the fork's markers outrank the code, checked once before any
+    // branch on it, so a marked unknown outcome or a refusal before prepare is never read as one
+    // of the decisive answers below.
+    if carries_fork_marker(&status) {
+        return ScopeRequestError::from(ProtocolError::from(status));
+    }
+    match status.code() {
+        tonic::Code::Unimplemented => ScopeRequestError::from(NotSupported {
+            operation: format!("{verb}, as the server doesn't support scopes and needs updating"),
+        }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(ScopeRequestError::from(AlreadyExists), &status)
+        }
+        tonic::Code::NotFound => with_remote_reason(ScopeRequestError::from(NotFound), &status),
+        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
+            ScopeRequestError::from(InvalidArguments {
+                reason: status.message().to_string(),
+            })
+        }
+        _ => ScopeRequestError::from(ProtocolError::from(status)),
+    }
 }
 
 /// `error` with the message of `status`, the remote's reason for the refusal or the slow down, on

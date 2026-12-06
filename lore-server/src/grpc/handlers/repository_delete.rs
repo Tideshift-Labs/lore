@@ -8,7 +8,6 @@ use lore_base::types::Hash;
 use lore_proto::RepositoryDeleteRequest;
 use lore_proto::RepositoryDeleteResponse;
 use lore_revision::branch;
-use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
@@ -33,6 +32,7 @@ use crate::domain_intent::canonical_intent_digest;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::RepositoryAdministration;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_authorization_optional;
@@ -165,6 +165,12 @@ async fn repository_delete(
         );
         return Err(Status::permission_denied("Not repository owner"));
     }
+    // Upstream b9bc6afa: an abandoned request stops before its first write.
+    // Ungoverned only: a governed delete already wrote its prepare record, so it
+    // runs to its decisive commit.
+    if governed.is_none() {
+        check_request_cancelled()?;
+    }
     registry.remove(authorization, repository.id).await?;
 
     if let Some(governed) = governed {
@@ -173,16 +179,12 @@ async fn repository_delete(
             .await?;
         return Ok(());
     }
-    repository::store_name_to_id(
-        repository.clone(),
-        metadata.name.as_str(),
-        RepositoryId::default(),
-    )
-    .await
-    .filter_slow_down()?
-    .warn_map_err(|err| {
-        Status::internal(format!("Failed to delete repository name mapping: {err}"))
-    })?;
+    repository::unbind_name_to_id(repository.clone(), metadata.name.as_str(), repository.id)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!("Failed to delete repository name mapping: {err}"))
+        })?;
 
     repository::metadata_store_hash(repository.clone(), Hash::default())
         .await

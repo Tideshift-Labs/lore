@@ -10,20 +10,21 @@
 // provably did not happen. Eleven impls in this crate were exactly that shape before WP-120.
 //
 // So these tests walk the ladder rather than checking one value: the discrete error's own code,
-// the code after it has been forwarded into an error set, and the `LoreError` the set translates
-// to. A regression at any rung is a caller being told the wrong thing about durable state.
+// and the code after it has been forwarded into an error set, which is the code `Complete.status`
+// carries. (Upstream v0.15.0 removed `EventError::translated()` and `LoreError`: the code is the
+// one channel left.) A regression at any rung is a caller being told the wrong thing about durable
+// state.
 //
 // The lock family leads because it is the highest-consequence one: `LockService.Lock` and
 // `LockService.Unlock` are both `MutableNoReplay`, so a lost lock or unlock is precisely the
 // case a caller must never resolve by retrying.
 
 use lore_base::error::Disconnected;
+use lore_base::error::LoreErrorCode;
 use lore_base::error::OutcomeUnknown;
 use lore_base::types::Address;
 use lore_error_set::FfiError;
 use lore_revision::branch::BranchError;
-use lore_revision::event::EventError;
-use lore_revision::interface::LoreError;
 use lore_revision::lock::file::acquire::AcquireError;
 use lore_revision::lock::file::release::ReleaseError;
 use lore_storage::error::protocol_error_to_storage;
@@ -54,11 +55,10 @@ fn the_discrete_error_carries_the_allocated_code() {
 fn a_lost_lock_acquire_reaches_the_ffi_boundary_as_outcome_unknown() {
     let error = AcquireError::from(unknown());
 
-    assert_eq!(error.ffi_code(), OUTCOME_UNKNOWN);
-    assert!(
-        error.translated() == LoreError::OutcomeUnknown,
-        "a dispatched Lock whose response was lost must not translate to {:?}",
-        error.translated() as i32,
+    assert_eq!(
+        error.ffi_code(),
+        OUTCOME_UNKNOWN,
+        "a dispatched Lock whose response was lost must keep its own code"
     );
 }
 
@@ -70,26 +70,15 @@ fn a_lost_lock_release_reaches_the_ffi_boundary_as_outcome_unknown() {
     let error = ReleaseError::from(unknown());
 
     assert_eq!(error.ffi_code(), OUTCOME_UNKNOWN);
-    assert!(error.translated() == LoreError::OutcomeUnknown);
 }
 
-/// The negative control. Without it, a `translated()` that returned `OutcomeUnknown`
-/// unconditionally would satisfy every test above.
-///
-/// It asserts `Internal`, and that is worth stating rather than glossing: this impl reports
-/// *every* non-unknown variant as `Internal`, including an ordinary disconnect. That is
-/// pre-existing — the impl was a blanket `LoreError::Internal` before WP-120 carved the unknown
-/// out of it — and WP-120 deliberately did not widen its scope to reclassify the rest. The
-/// value of pinning it here is that it proves the carve-out is a carve-out: one variant moved,
-/// the others did not.
+/// The negative control. Without it, an error set that reported `OutcomeUnknown`
+/// unconditionally would satisfy every test above: a disconnect keeps its own code (28).
 #[test]
 fn a_neighbouring_variant_is_not_swept_into_the_unknown() {
     let error = AcquireError::from(Disconnected);
 
-    assert!(
-        error.translated() == LoreError::Internal,
-        "this impl still reports every non-unknown variant as Internal; only the unknown moved",
-    );
+    assert_eq!(error.ffi_code(), LoreErrorCode::Disconnected as i32);
     assert_ne!(error.ffi_code(), OUTCOME_UNKNOWN);
 }
 
@@ -99,28 +88,27 @@ fn a_neighbouring_variant_is_not_swept_into_the_unknown() {
 #[test]
 fn internal_and_outcome_unknown_stay_distinct() {
     assert_ne!(
-        LoreError::Internal as i32,
-        LoreError::OutcomeUnknown as i32,
+        LoreErrorCode::Internal as i32,
+        LoreErrorCode::OutcomeUnknown as i32,
         "the whole point of the variant is that it is not the catch-all",
     );
-    assert_eq!(LoreError::OutcomeUnknown as i32, OUTCOME_UNKNOWN);
+    assert_eq!(LoreErrorCode::OutcomeUnknown as i32, OUTCOME_UNKNOWN);
 }
 
 // -------------------------------------------------------------------------------------------
 // The set-ladder pin for `FfiError::outcome_identity`. Every impl above proves the *code*
-// (248) and the *classification* (`translated() == OutcomeUnknown`) survive; none of them
+// (248) survives; none of them
 // proves the operation and attempt id travel with it. `outcome_identity` is defaulted to
 // `None` on the trait, and an `#[error_set]`-generated impl delegates to it automatically
 // (`codegen.rs`'s `identity_arms`) -- but a *hand-written* conversion between sets, such as
 // `protocol_error_to_storage`, has no macro to lean on and can drop the identity on the floor
 // the same way a blanket `_ => Internal` used to drop the code. Three rungs, each a different
 // kind of delegation: an auto-generated `From` (`ProtocolError`), a hand-written mapping
-// function (`StorageError`), and a hand-written `EventError::translated()` at the FFI boundary
-// itself (`BranchError`).
+// function (`StorageError`), and a verb's error set at the FFI boundary itself (`BranchError`).
 // -------------------------------------------------------------------------------------------
 
-/// Rung 0, completing the Lock family's own ladder: the code and the classification were
-/// already pinned above; this is the identity.
+/// Rung 0, completing the Lock family's own ladder: the code was already pinned above; this is
+/// the identity.
 #[test]
 fn lock_acquire_and_release_report_the_operation_and_attempt_id() {
     assert_eq!(
@@ -172,27 +160,21 @@ fn storage_errors_neighbouring_mapped_variant_has_no_identity() {
     assert_eq!(storage_error.outcome_identity(), None);
 }
 
-/// Rung 3, at the FFI boundary itself: `BranchError` is one of the eleven `EventError` impls
-/// WP-120 had to carve `OutcomeUnknown` out of, and its `translated()` is hand-written, not
-/// macro-generated. Both the classification and the identity have to survive it.
+/// Rung 3, at the FFI boundary itself: `BranchError` is one of the verb error sets WP-120 had to
+/// carve `OutcomeUnknown` out of. Both the code and the identity have to survive it.
 #[test]
-fn branch_error_reports_the_operation_and_attempt_id_and_translates_to_outcome_unknown() {
+fn branch_error_reports_the_operation_and_attempt_id_and_its_code() {
     let error = BranchError::from(unknown());
     assert_eq!(error.ffi_code(), OUTCOME_UNKNOWN);
     assert_eq!(error.outcome_identity(), Some(EXPECTED_IDENTITY));
-    assert!(
-        error.translated() == LoreError::OutcomeUnknown,
-        "a dispatched branch mutation whose response was lost must not translate to {:?}",
-        error.translated() as i32,
-    );
 }
 
 /// The negative control for rung 3, mirroring `a_neighbouring_variant_is_not_swept_into_the_unknown`
-/// above: an ordinary `BranchError` variant carries no identity and must not translate to
+/// above: an ordinary `BranchError` variant carries no identity and must not report
 /// `OutcomeUnknown` just because the set contains that variant somewhere.
 #[test]
-fn branch_errors_neighbouring_variant_has_no_identity_and_does_not_translate_to_outcome_unknown() {
+fn branch_errors_neighbouring_variant_has_no_identity_and_does_not_report_outcome_unknown() {
     let error = BranchError::from(Disconnected);
     assert_eq!(error.outcome_identity(), None);
-    assert_ne!(error.translated() as i32, LoreError::OutcomeUnknown as i32);
+    assert_ne!(error.ffi_code(), OUTCOME_UNKNOWN);
 }

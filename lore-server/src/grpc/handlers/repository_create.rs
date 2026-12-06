@@ -15,6 +15,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository;
+use lore_revision::repository::NameBind;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
 use lore_revision::state::no_link_traversal;
@@ -28,11 +29,12 @@ use tracing::Span;
 use tracing::info;
 use tracing::warn;
 
+use super::repository_query::repair_missing_name;
 use super::repository_query::repository_query_id;
 use super::repository_query::repository_query_name;
 use crate::authnz::common::create_request_with_authorization;
 use crate::authnz::rebac::RebacApiClient;
-use crate::authnz::rebac::grpc_get_rebac_client;
+use crate::authnz::rebac::RebacClientHelper;
 use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::domain::DomainContext;
 use crate::domain::GovernedCreateWitness;
@@ -45,6 +47,7 @@ use crate::domain_intent::CanonicalIntent;
 use crate::domain_intent::canonical_intent_digest;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_authorization_optional;
@@ -303,16 +306,11 @@ async fn repository_create(
             .await
             .filter_slow_down()?
             .is_err()
-            {
-                info!(
-                    "Recreating repository name {} -> ID {} mapping",
-                    name, repository.id
-                );
-                // no filter_slow_down()? usage here: the create has already
-                // succeeded, so this mapping repair must not fail it.
-                let _ = repository::store_name_to_id(repository.clone(), name, repository.id)
+                && repair_missing_name(repository.clone(), name, repository.id)
                     .await
-                    .inspect_err(|err| info!("Recreate name -> ID mapping failed: {err}"));
+                    .is_some()
+            {
+                return Err(name_held_by_other(name, repository.id));
             }
 
             Ok(data)
@@ -349,6 +347,7 @@ async fn repository_create(
         };
     }
 
+    check_request_cancelled()?;
     registry.add(authorization, repository.id, name).await?;
 
     // Set up the repository metadata
@@ -411,15 +410,7 @@ async fn repository_create(
             ))
         })?;
 
-    repository::store_name_to_id(repository.clone(), name, repository.id)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store name to ID lookup for {name} -> {}: {err}",
-                repository.id
-            ))
-        })?;
+    bind_created_name(repository.clone(), name).await?;
 
     info!("Created repository {} with ID {}", name, repository.id);
 
@@ -542,8 +533,8 @@ pub(crate) async fn governed_repository_create(
     // the claim.
     let create_witness = governed.create_witness();
     match (registry, create_witness) {
-        (RepositoryRegistry::AuthService(auth_url), witness) => {
-            let client = Box::new(grpc_get_rebac_client(auth_url.clone()).await?);
+        (RepositoryRegistry::AuthService(channel), witness) => {
+            let client = Box::new(RebacClientHelper::new(channel.clone()));
             repository_create_auth_resource(client, authorization, repository.id, name, witness)
                 .await?;
         }
@@ -841,4 +832,32 @@ pub(crate) async fn repository_create_auth_resource(
             Status::internal(format!("Failed to call auth create_resource: {err}"))
         })),
     }
+}
+
+/// Binds `name` to the repository a create stores, as the create's last write. A name that another
+/// repository bound since the create checked it answers `ALREADY_EXISTS`, and the mapping is kept.
+pub(crate) async fn bind_created_name(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> Result<(), Status> {
+    let bind = repository::bind_name_to_id(repository.clone(), name, repository.id)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to store name to ID lookup for {name} -> {}: {err}",
+                repository.id
+            ))
+        })?;
+    match bind {
+        NameBind::Bound | NameBind::AlreadyBound => Ok(()),
+        NameBind::HeldByOther(_) => Err(name_held_by_other(name, repository.id)),
+    }
+}
+
+/// The answer to a create of `id` under `name` where another repository holds the name.
+pub(crate) fn name_held_by_other(name: &str, id: RepositoryId) -> Status {
+    Status::already_exists(format!(
+        "Repository name {name} maps to a repository other than {id}"
+    ))
 }

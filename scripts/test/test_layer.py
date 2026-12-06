@@ -534,6 +534,34 @@ def test_layer_branch_archive_continues_past_refusing_layer(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_layer_branch_archive_warns_of_refusing_layer(new_lore_repo):
+    """A layer refusing the archive is a warning naming its repository: the archive succeeds."""
+    repo, layer_repo = _setup_repo_with_layer(new_lore_repo)
+
+    repo.branch_create("feature")
+    repo.push()
+    repo.branch_switch("main")
+
+    layer_repo.branch_protect("feature")
+
+    output = repo.branch_archive("feature", include_layers=True, json=True)
+
+    complete = parse_complete_json(output)
+    assert complete is not None and complete["status"] == 0, (
+        f"Expected the archive to succeed, got: {output}"
+    )
+    warnings = [
+        log["message"] for log in parse_jsonl(output, "log") if log["level"] == "warn"
+    ]
+    assert any(layer_repo.get_id() in message for message in warnings), (
+        f"Expected a warning naming the layer's repository, got: {output}"
+    )
+    assert not repo.branch_list(remote=True).has_remote_branch("feature"), (
+        f"Expected the outer branch to be archived, got: {repo.branch_list(remote=True)}"
+    )
+
+
+@pytest.mark.smoke
 def test_layer_branch_archive_current_leaves_layers(new_lore_repo):
     """Refusing to archive the current branch leaves the layers alone."""
     repo, layer_repo = _setup_repo_with_layer(new_lore_repo)
@@ -1795,6 +1823,43 @@ def test_layer_check_dirty_clearing_the_only_marker_clears_the_pin(new_lore_repo
 
 
 @pytest.mark.smoke
+def test_layer_dirty_check_dirty_clears_matching_markers_and_then_the_pin(
+    new_lore_repo,
+):
+    """`dirty --check-dirty` of a layer file matching its modified-time record clears its mark:
+    the layer keeps its staged pin while another marker remains, a dry run clears nothing, and
+    with the last marker gone, the pin is cleared.
+
+    Both files are marked though unchanged, and the records the sync wrote vouch for them, so the
+    check matches them without reading their content.
+    """
+    repo, _third_repo, _originals = _setup_repo_with_two_layer_files(new_lore_repo)
+    repo.dirty([THR_MOUNT_FILE, THR_OTHER_MOUNT_FILE])
+    marker_pin = _assert_layer_staged_advanced(repo, "thr")
+
+    repo.check_dirty(THR_MOUNT_FILE, dry_run=True)
+    assert _layer_config_staged(repo, "thr") == marker_pin, (
+        "Expected a dry run to leave the layer pin as it was"
+    )
+
+    repo.check_dirty(THR_MOUNT_FILE)
+    assert _assert_layer_staged_advanced(repo, "thr") != marker_pin, (
+        "Expected the layer pin moved off the state that carried the cleared marker"
+    )
+    remaining = parse_status_json(repo.status(json=True))
+    assert [e.get("path") for e in remaining] == [THR_OTHER_MOUNT_PATH], (
+        f"Expected only the marker left uncleared, got: {remaining}"
+    )
+
+    repo.check_dirty(THR_OTHER_MOUNT_FILE)
+    _assert_layer_nothing_staged(repo, "thr")
+    persisted = parse_status_json(repo.status(json=True))
+    assert persisted == [], (
+        f"Expected nothing marked once the last marker was cleared, got: {persisted}"
+    )
+
+
+@pytest.mark.smoke
 def test_layer_scan_persists_reconciled_markers_at_the_mount(new_lore_repo):
     """`status --scan` reconciles a layer's markers against the working tree and persists them.
 
@@ -2154,7 +2219,7 @@ def test_layer_remove_modified_file_errors(new_lore_repo):
     layers = parse_layer_list_json(repo.layer_list(json=True))
     assert len(layers) == 1 and layers[0].get("targetPath") == "lay"
 
-    # Same again via JSON also produces an error event and non-zero complete
+    # Same again via JSON completes with a non-zero status
     output = repo.layer_remove("lay", layer_repo, json=True, check=False)
     complete = parse_complete_json(output)
     assert complete is not None and complete.get("status") != 0, (

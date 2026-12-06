@@ -246,7 +246,7 @@ remote_query: 0,
                 // A managed Copy writes no journal child, so its lost answer is a plain failed
                 // write rather than an unknown outcome: the push fails, retryably, and holds no
                 // fence.
-                let outcome_unknown = lore_revision::interface::LoreError::OutcomeUnknown as i32;
+                let outcome_unknown = lore_base::error::LoreErrorCode::OutcomeUnknown as i32;
                 assert!(
                     status != 0 && status != outcome_unknown,
                     "status={status}, traffic={:?}, events={:?}, unresolved={:?}, intents={:?}, completions={:?}",
@@ -280,7 +280,7 @@ remote_query: 0,
                             (1, lost),
                             (
                                 2,
-                                lore_revision::interface::LoreError::InvalidArguments as i32
+                                lore_base::error::LoreErrorCode::InvalidArguments as i32
                             ),
                             (3, 0),
                         ]

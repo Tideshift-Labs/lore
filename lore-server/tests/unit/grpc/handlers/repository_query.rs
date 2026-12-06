@@ -7,9 +7,6 @@ use lore_base::types::Context;
 use lore_base::types::RepositoryId;
 use lore_proto::RepositoryQueryRequest;
 use lore_revision::repository;
-use lore_revision::repository::RepositoryContext;
-use lore_revision::repository::RepositoryMetadata;
-use lore_revision::state::allow_all_repositories;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -21,7 +18,12 @@ use tonic::Request;
 use tonic::Status;
 
 use crate::authnz::repository_authorizer::RefusingAuthorizer;
+use crate::store::test_support::RacedNameWriteStore;
+use crate::store::test_support::bind_without_metadata;
+use crate::store::test_support::bound_id;
+use crate::store::test_support::seed_metadata;
 use crate::store::test_support::test_store_create;
+use crate::store::test_support::unbound;
 
 /// Denies every request.
 struct DenyAllRepositoryAuthorizer;
@@ -46,25 +48,7 @@ async fn seed_repository(
     id: RepositoryId,
     name: &str,
 ) {
-    let repository = Arc::new(RepositoryContext::new_server_context(
-        immutable_store,
-        mutable_store,
-        id,
-        allow_all_repositories(),
-    ));
-    let metadata_hash = repository::metadata_store(
-        repository.clone(),
-        RepositoryMetadata {
-            name: name.to_string(),
-            creator: "alice".into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("Failed to store repository metadata");
-    repository::metadata_store_hash(repository.clone(), metadata_hash)
-        .await
-        .expect("Failed to store repository metadata hash");
+    let repository = seed_metadata(immutable_store, mutable_store, id, name).await;
     repository::store_name_to_id(repository, name, id)
         .await
         .expect("Failed to store repository name to id mapping");
@@ -487,6 +471,8 @@ mod fork_tests {
 
     use lore_base::types::Hash;
     use lore_base::types::KeyType;
+    use lore_revision::repository::RepositoryContext;
+    use lore_revision::state::allow_all_repositories;
     use lore_storage::KeyValueStream;
     use lore_storage::MutableStore;
     use lore_storage::Partition;
@@ -553,12 +539,20 @@ mod fork_tests {
                 .await
         }
 
+        fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+            self.inner.stored_typed_key(key, key_type)
+        }
+
         async fn list(
             self: Arc<Self>,
             partition: Partition,
             key_type: KeyType,
+            consistency: lore_storage::ReadConsistency,
         ) -> Result<KeyValueStream, StoreError> {
-            self.inner.clone().list(partition, key_type).await
+            self.inner
+                .clone()
+                .list(partition, key_type, consistency)
+                .await
         }
 
         async fn flush(
@@ -606,4 +600,184 @@ mod fork_tests {
         assert_eq!(data.name, "my-repo");
         assert_eq!(data.metadata, metadata_hash);
     }
+}
+
+/// A lookup by ID finds no mapping for the name in the metadata, and another repository binds the
+/// name before the lookup writes it. The lookup keeps that binding and answers `NOT_FOUND`, as it
+/// does for a name mapped to another repository.
+#[tokio::test]
+async fn a_lookup_by_id_keeps_a_name_another_repository_bound_since() {
+    let id = random::<RepositoryId>();
+    let other = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            seed_metadata(immutable_store.clone(), mutable_store.clone(), id, "repo").await;
+            let err = handler(
+                query_by_id(id),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+            )
+            .await
+            .expect_err("the name maps to another repository");
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_lookup_by_id_binds_a_missing_name() {
+    let id = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository =
+                seed_metadata(immutable_store.clone(), mutable_store.clone(), id, "repo").await;
+            handler(
+                query_by_id(id),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store,
+                mutable_store,
+            )
+            .await
+            .expect("the lookup by ID resolves");
+            assert_eq!(
+                repository::id_from_name(repository, "repo")
+                    .await
+                    .expect("the lookup binds the name"),
+                id
+            );
+        })
+        .await;
+}
+
+/// A lookup by name finds the name mapped to a repository whose metadata holds another name, and
+/// another repository binds the name before the lookup removes the mapping. The lookup keeps that
+/// binding.
+#[tokio::test]
+async fn a_lookup_by_name_keeps_a_mapping_that_changed_since() {
+    let id = random::<RepositoryId>();
+    let other = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = seed_metadata(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                "renamed",
+            )
+            .await;
+            repository::store_name_to_id(repository.clone(), "repo", id)
+                .await
+                .expect("Failed to store the stale mapping");
+            let err = handler(
+                query_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+            )
+            .await
+            .expect_err("the mapping is stale");
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_lookup_by_name_removes_a_stale_mapping() {
+    let id = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = seed_metadata(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                "renamed",
+            )
+            .await;
+            repository::store_name_to_id(repository.clone(), "repo", id)
+                .await
+                .expect("Failed to store the stale mapping");
+            let err = handler(
+                query_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store,
+                mutable_store,
+            )
+            .await
+            .expect_err("the mapping is stale");
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            let err = repository::id_from_name(repository, "repo")
+                .await
+                .expect_err("the stale mapping is removed");
+            assert!(err.is_address_not_found(), "{err:?}");
+        })
+        .await;
+}
+
+/// A lookup by name finds the name mapped to a repository that has no metadata, as a delete that
+/// raced a lookup by ID can leave it. The lookup removes the mapping.
+#[tokio::test]
+async fn a_lookup_by_name_removes_a_mapping_to_a_repository_without_metadata() {
+    let id = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            bind_without_metadata(immutable_store.clone(), mutable_store.clone(), "repo", id).await;
+            let err = handler(
+                query_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                mutable_store.clone(),
+            )
+            .await
+            .expect_err("the repository has no metadata");
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            assert!(unbound(immutable_store, mutable_store, "repo").await);
+        })
+        .await;
+}
+
+/// A lookup by name finds the name mapped to a repository that has no metadata, and another
+/// repository binds the name before the lookup removes the mapping. The lookup keeps that binding.
+#[tokio::test]
+async fn a_lookup_by_name_keeps_a_mapping_to_a_repository_without_metadata_that_changed_since() {
+    let id = random::<RepositoryId>();
+    let other = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            bind_without_metadata(immutable_store.clone(), mutable_store.clone(), "repo", id).await;
+            let err = handler(
+                query_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+            )
+            .await
+            .expect_err("the repository has no metadata");
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
+        })
+        .await;
 }

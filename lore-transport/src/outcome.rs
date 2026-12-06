@@ -255,6 +255,11 @@ pub enum GrpcRpc {
     RepositoryList,
     RepositoryMetadataGet,
     RepositoryMetadataSet,
+    RepositoryRename,
+    RepositoryScopeCreate,
+    RepositoryScopeGet,
+    RepositoryScopeRename,
+    RepositoryScopeArchive,
     LockLock,
     LockAdminLock,
     LockUnlock,
@@ -299,6 +304,11 @@ impl GrpcRpc {
             Self::RepositoryList => "RepositoryService.List",
             Self::RepositoryMetadataGet => "RepositoryService.MetadataGet",
             Self::RepositoryMetadataSet => "RepositoryService.MetadataSet",
+            Self::RepositoryRename => "RepositoryService.Rename",
+            Self::RepositoryScopeCreate => "RepositoryService.ScopeCreate",
+            Self::RepositoryScopeGet => "RepositoryService.ScopeGet",
+            Self::RepositoryScopeRename => "RepositoryService.ScopeRename",
+            Self::RepositoryScopeArchive => "RepositoryService.ScopeArchive",
             Self::LockLock => "LockService.Lock",
             Self::LockAdminLock => "LockService.AdminLock",
             Self::LockUnlock => "LockService.Unlock",
@@ -337,6 +347,7 @@ pub fn grpc_replay_class(rpc: GrpcRpc) -> ReplayClass {
         | GrpcRpc::RepositoryQuery
         | GrpcRpc::RepositoryList
         | GrpcRpc::RepositoryMetadataGet
+        | GrpcRpc::RepositoryScopeGet
         | GrpcRpc::LockQuery
         | GrpcRpc::LockStatus
         | GrpcRpc::EnvironmentGet
@@ -378,6 +389,13 @@ pub fn grpc_replay_class(rpc: GrpcRpc) -> ReplayClass {
         | GrpcRpc::RepositoryCreate
         | GrpcRpc::RepositoryDelete
         | GrpcRpc::RepositoryMetadataSet
+        // Upstream v0.15.0 sends a repository rename again after a lost answer and documents a
+        // repeat as completing it. The fork keeps its rule: no replay of a dispatched mutation
+        // without positive proof, so a lost rename or scope write is an unknown outcome.
+        | GrpcRpc::RepositoryRename
+        | GrpcRpc::RepositoryScopeCreate
+        | GrpcRpc::RepositoryScopeRename
+        | GrpcRpc::RepositoryScopeArchive
         | GrpcRpc::LockLock
         | GrpcRpc::LockAdminLock
         | GrpcRpc::LockUnlock

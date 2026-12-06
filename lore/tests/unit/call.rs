@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use lore_base::error::RepositoryNotFound;
-use lore_revision::event::EventError;
 use lore_revision::repository::RepositoryError;
 
 pub(crate) mod test_support;
@@ -17,7 +16,6 @@ use lore_error_set::Location;
 use lore_error_set::prelude::*;
 use lore_revision::interface::LoreGlobalArgs;
 use test_support::completes;
-use test_support::has_error_event;
 use test_support::recording_callback;
 use test_support::take_recorded;
 
@@ -109,10 +107,8 @@ enum SampleError {
     NotFound,
 }
 
-impl EventError for SampleError {}
-
 #[tokio::test]
-async fn failing_op_completes_with_error_code_and_no_error_event() {
+async fn failing_op_completes_with_error_code() {
     let (sink, callback) = recording_callback();
     let status = no_repository_call(
         LoreGlobalArgs::default(),
@@ -124,11 +120,6 @@ async fn failing_op_completes_with_error_code_and_no_error_event() {
     .await;
 
     let events = take_recorded(&sink);
-
-    assert!(
-        !has_error_event(&events),
-        "no Error event must be emitted on terminal failure"
-    );
 
     // Exactly one `Complete` event.
     let completes = completes(&events);
@@ -599,6 +590,790 @@ async fn a_call_inside_a_mount_with_an_unknown_external_directory_completes_with
         );
         assert_eq!(completes[0].status, status);
         assert_eq!(completes[0].error.error_code, status);
-        assert!(!has_error_event(&events));
     }
+}
+
+/// Stores a fragment in `repository`'s immutable store, which its next flush writes.
+async fn store_a_fragment(repository: &lore_revision::repository::RepositoryContext) {
+    let payload = bytes::Bytes::from_static(b"a payload the call's flush syncs");
+    let address = lore_base::types::Address {
+        hash: lore_storage::hash::hash_slice(&payload),
+        context: lore_base::types::Context::default(),
+    };
+    let fragment = lore_base::types::Fragment {
+        flags: 0,
+        size_payload: payload.len() as u32,
+        size_content: payload.len() as u64,
+    };
+    repository
+        .immutable_store()
+        .put(repository.id, address, fragment, Some(payload), false)
+        .await
+        .expect("the fragment is stored");
+}
+
+/// Stores a fragment in `repository`'s immutable store, and makes the next packfile sync on this
+/// thread fail, so the flush that writes the fragment fails.
+async fn store_a_fragment_whose_sync_fails(
+    repository: &lore_revision::repository::RepositoryContext,
+) -> Result<(), SampleError> {
+    store_a_fragment(repository).await;
+    lore_storage::test_util::fail_packfile_syncs(1);
+    Ok(())
+}
+
+/// Stores a fragment in `repository`'s immutable store and fails with `NotFound`, after making
+/// the next packfile sync on this thread fail where `flush_fails`.
+async fn fail_after_storing_a_fragment(
+    repository: &lore_revision::repository::RepositoryContext,
+    flush_fails: bool,
+) -> Result<(), SampleError> {
+    store_a_fragment(repository).await;
+    if flush_fails {
+        lore_storage::test_util::fail_packfile_syncs(1);
+    }
+    Err(NotFound.into())
+}
+
+/// A read, write or planned exclusive call with `no_background_flush` writes what it held back
+/// before it completes, and completes with that write's error when it fails. Without the option
+/// the same failure, in the flush that follows the call, leaves the call's result alone.
+#[tokio::test]
+async fn a_call_holding_back_its_index_writes_fails_when_their_write_fails() {
+    for held in [true, false] {
+        for wrapper in ["read", "write", "exclusive"] {
+            let root = lore_base::test_util::TempDir::new("lore-call-held-back-");
+            new_local_repository(&root).await;
+            let globals = LoreGlobalArgs {
+                no_background_flush: u8::from(held),
+                sync_data: 1,
+                ..globals_at(&root)
+            };
+
+            let status =
+                match wrapper {
+                    "read" => {
+                        repository_call_read(
+                            globals,
+                            None,
+                            (),
+                            "held_back",
+                            |repository, ()| async move {
+                                store_a_fragment_whose_sync_fails(&repository).await
+                            },
+                        )
+                        .await
+                    }
+                    "write" => {
+                        repository_call_write(
+                            globals,
+                            None,
+                            (),
+                            "held_back",
+                            |repository, _token, ()| async move {
+                                store_a_fragment_whose_sync_fails(&repository).await
+                            },
+                        )
+                        .await
+                    }
+                    _ => repository_call_exclusive_planned(
+                        globals,
+                        None,
+                        (),
+                        "held_back",
+                        |_repository, ()| async move { Ok::<Option<()>, SampleError>(Some(())) },
+                        async move |repository, _token, _plan: &()| {
+                            store_a_fragment_whose_sync_fails(&repository).await
+                        },
+                        move |()| async move {},
+                    )
+                    .await,
+                };
+
+            assert_eq!(
+                status != 0,
+                held,
+                "{wrapper} call, held {held}: the call's status {status}"
+            );
+            lore_storage::test_util::fail_packfile_syncs(0);
+        }
+    }
+}
+
+/// Runs a `wrapper` call, read, write or planned exclusive, with `no_background_flush`, whose
+/// command fails after storing a fragment, and checks that the call writes what it held back
+/// before it completes, and completes with the command's error. Where `flush_fails`, that write
+/// fails, which the check sees in the packfile sync it failed. The flush is held at its packfile
+/// sync for long enough for a call that did not wait for it to complete meanwhile: a wait cannot
+/// be polled for, since it is the absence of progress. Each case runs in a test of its own, as the
+/// storage test points it arms are the thread's, and the flush a call leaves to run after it
+/// could take those of a later case.
+async fn assert_a_failing_holding_call_writes_before_completing(wrapper: &str, flush_fails: bool) {
+    let root = lore_base::test_util::TempDir::new("lore-call-held-back-failed-command-");
+    new_local_repository(&root).await;
+    let globals = LoreGlobalArgs {
+        no_background_flush: 1,
+        sync_data: 1,
+        ..globals_at(&root)
+    };
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let completed = order.clone();
+    let callback: lore::interface::LoreEventCallback =
+        Some(Box::new(move |event: &lore_revision::event::LoreEvent| {
+            if matches!(event, lore_revision::event::LoreEvent::Complete(_)) {
+                completed.lock().unwrap().push("complete");
+            }
+        }));
+    let pause = lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Syncing);
+
+    let call = async {
+        match wrapper {
+            "read" => {
+                repository_call_read(
+                    globals,
+                    callback,
+                    (),
+                    "held_back_failed_command",
+                    |repository, ()| async move {
+                        fail_after_storing_a_fragment(&repository, flush_fails).await
+                    },
+                )
+                .await
+            }
+            "write" => {
+                repository_call_write(
+                    globals,
+                    callback,
+                    (),
+                    "held_back_failed_command",
+                    |repository, _token, ()| async move {
+                        fail_after_storing_a_fragment(&repository, flush_fails).await
+                    },
+                )
+                .await
+            }
+            _ => {
+                repository_call_exclusive_planned(
+                    globals,
+                    callback,
+                    (),
+                    "held_back_failed_command",
+                    |_repository, ()| async move { Ok::<Option<()>, SampleError>(Some(())) },
+                    async move |repository, _token, _plan: &()| {
+                        fail_after_storing_a_fragment(&repository, flush_fails).await
+                    },
+                    move |()| async move {},
+                )
+                .await
+            }
+        }
+    };
+    let flush = async {
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached.notified())
+                .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if reached.is_ok() {
+            order.lock().unwrap().push("flush");
+        }
+        pause.resume.notify_one();
+    };
+    let (status, ()) = tokio::join!(call, flush);
+
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["flush", "complete"],
+        "{wrapper} call, flush fails {flush_fails}"
+    );
+    assert_eq!(
+        status,
+        SampleError::from(NotFound).ffi_code(),
+        "{wrapper} call, flush fails {flush_fails}"
+    );
+    if flush_fails {
+        assert_eq!(
+            lore_storage::test_util::packfile_sync_failures_left(),
+            0,
+            "{wrapper} call: the write held back fails"
+        );
+    }
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a read call.
+#[tokio::test]
+async fn a_failing_read_call_writes_what_it_held_back_before_completing() {
+    assert_a_failing_holding_call_writes_before_completing("read", false).await;
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a read call whose
+/// held-back write fails.
+#[tokio::test]
+async fn a_failing_read_call_reports_its_error_when_its_held_back_write_fails() {
+    assert_a_failing_holding_call_writes_before_completing("read", true).await;
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a write call.
+#[tokio::test]
+async fn a_failing_write_call_writes_what_it_held_back_before_completing() {
+    assert_a_failing_holding_call_writes_before_completing("write", false).await;
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a write call whose
+/// held-back write fails.
+#[tokio::test]
+async fn a_failing_write_call_reports_its_error_when_its_held_back_write_fails() {
+    assert_a_failing_holding_call_writes_before_completing("write", true).await;
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a planned
+/// exclusive call.
+#[tokio::test]
+async fn a_failing_planned_exclusive_call_writes_what_it_held_back_before_completing() {
+    assert_a_failing_holding_call_writes_before_completing("exclusive", false).await;
+}
+
+/// As [`assert_a_failing_holding_call_writes_before_completing`] describes, for a planned
+/// exclusive call whose held-back write fails.
+#[tokio::test]
+async fn a_failing_planned_exclusive_call_reports_its_error_when_its_held_back_write_fails() {
+    assert_a_failing_holding_call_writes_before_completing("exclusive", true).await;
+}
+
+/// `globals_at(root)` with `no_block`.
+fn no_block_globals_at(root: &std::path::Path) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        no_block: 1,
+        ..globals_at(root)
+    }
+}
+
+/// The code a call made with `no_block` completes with where the instance is busy.
+fn would_block() -> i32 {
+    lore_base::error::LoreErrorCode::WouldBlock as i32
+}
+
+/// The status `call` completes with, bounded by five seconds, and the events it sent, checking
+/// that the status agrees with the code of its one `Complete` event.
+async fn completes_promptly(
+    sink: &Mutex<Vec<lore_revision::event::LoreEvent>>,
+    call: impl std::future::Future<Output = i32>,
+) -> (i32, test_support::Recorded) {
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call completes without waiting");
+    let events = take_recorded(sink);
+    let completes = completes(&events);
+    assert_eq!(completes.len(), 1, "exactly one Complete event: {events:?}");
+    assert_eq!(completes[0].status, status);
+    assert_eq!(completes[0].error.error_code, status);
+    (status, events)
+}
+
+/// Takes the lock of the immutable store in the Lore directory of the instance at `root` through a
+/// lock file of the test's own, as another process takes it, once whatever holds it lets go.
+async fn hold_immutable_store_elsewhere(root: &std::path::Path) -> lore_base::fs::lock::FSLock {
+    let lock = root.join(".lore").join("immutable").join("lock");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        lore_base::fs::lock::FSLock::acquire_exact_path(&lock),
+    )
+    .await
+    .expect("the instance's creation lets the store go")
+    .expect("takes the store's lock")
+}
+
+/// A write call made with `no_block`, on an instance whose write token another command of
+/// the process holds, completes with `WouldBlock` at once rather than waiting, without running its
+/// command.
+#[tokio::test]
+async fn a_no_block_write_completes_with_would_block_while_another_command_holds_the_write_token() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-token-");
+    new_local_repository(&root).await;
+    let held = lore_revision::repository::RepositoryWriteToken::acquire(&root).await;
+    let ran = Arc::new(Mutex::new(false));
+    let command_ran = ran.clone();
+
+    let (sink, callback) = recording_callback();
+    let write = repository_call_write(
+        no_block_globals_at(&root),
+        callback,
+        (),
+        "no_block_write",
+        move |_repository, _token, ()| async move {
+            *command_ran.lock().unwrap() = true;
+            Ok::<(), SampleError>(())
+        },
+    );
+
+    assert_eq!(completes_promptly(&sink, write).await.0, would_block());
+    assert!(!*ran.lock().unwrap(), "the command doesn't run");
+    drop(held);
+}
+
+/// A read call made with `no_block` completes with `WouldBlock` at once while another
+/// process holds the instance's immutable store, and runs once that process lets go.
+#[tokio::test]
+async fn a_no_block_read_completes_with_would_block_while_another_process_holds_the_store() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-store-");
+    new_local_repository(&root).await;
+    let read = |callback| {
+        repository_call_read(
+            no_block_globals_at(&root),
+            callback,
+            (),
+            "no_block_read",
+            |_repository, ()| async { Ok::<(), SampleError>(()) },
+        )
+    };
+
+    let other = hold_immutable_store_elsewhere(&root).await;
+    let (sink, callback) = recording_callback();
+    assert_eq!(
+        completes_promptly(&sink, read(callback)).await.0,
+        would_block()
+    );
+    drop(other);
+
+    let (sink, callback) = recording_callback();
+    assert_eq!(completes_promptly(&sink, read(callback)).await.0, 0);
+}
+
+/// A read call made with `no_block` takes no hold on the instance's immutable store while its open
+/// looks up the identity it runs as: another process takes the store meanwhile, and the read then
+/// completes with `WouldBlock`, finding the store busy where its open takes the store's lock.
+#[tokio::test]
+async fn a_no_block_read_tries_the_store_only_once_it_has_looked_up_its_identity() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-identity-");
+    new_local_repository(&root).await;
+    let (reached, mut looking_up) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (sink, callback) = recording_callback();
+    let read = repository_call_read(
+        no_block_globals_at(&root),
+        callback,
+        (),
+        "no_block_read",
+        |_repository, ()| async { Ok::<(), SampleError>(()) },
+    );
+
+    let ((status, _), other) = tokio::join!(
+        completes_promptly(
+            &sink,
+            lore_revision::test_util::hold_identity_lookups(reached, resume.clone(), read)
+        ),
+        async {
+            looking_up
+                .recv()
+                .await
+                .expect("the read looks up its identity");
+            let other = hold_immutable_store_elsewhere(&root).await;
+            resume.notify_one();
+            other
+        }
+    );
+
+    assert_eq!(status, would_block());
+    drop(other);
+}
+
+/// Runs `call`, made with `no_block`, while a read call holds the instance at `root` open
+/// in this process, and answers the status it completes with.
+async fn status_while_a_read_runs(
+    root: &std::path::Path,
+    sink: &Mutex<Vec<lore_revision::event::LoreEvent>>,
+    call: impl std::future::Future<Output = i32>,
+) -> i32 {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let running = {
+        let (release, globals) = (release.clone(), globals_at(root));
+        lore_base::lore_spawn!(async move {
+            repository_call_read(globals, None, (), "running_read", |_r, ()| async move {
+                let _ = started_tx.send(());
+                release.notified().await;
+                Ok::<(), SampleError>(())
+            })
+            .await
+        })
+    };
+    started_rx.await.expect("the read starts");
+
+    let (status, _) = completes_promptly(sink, call).await;
+
+    release.notify_one();
+    assert_eq!(running.await.expect("join"), 0);
+    status
+}
+
+/// A read call made with `no_block` runs while another read call of the process holds
+/// the instance open, rather than finding it busy.
+#[tokio::test]
+async fn a_no_block_read_runs_while_another_read_runs_in_the_process() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-beside-read-");
+    new_local_repository(&root).await;
+    let (sink, callback) = recording_callback();
+    let read = repository_call_read(
+        no_block_globals_at(&root),
+        callback,
+        (),
+        "no_block_read",
+        |_repository, ()| async { Ok::<(), SampleError>(()) },
+    );
+
+    assert_eq!(status_while_a_read_runs(&root, &sink, read).await, 0);
+}
+
+/// A read call made with `no_block` and `in_memory` set runs while another process holds the
+/// instance's immutable store, as a call with stores in memory takes no store's lock.
+#[tokio::test]
+async fn a_no_block_read_in_memory_runs_while_another_process_holds_the_store() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-read-in-memory-");
+    new_local_repository(&root).await;
+    let other = hold_immutable_store_elsewhere(&root).await;
+
+    let (sink, callback) = recording_callback();
+    let read = repository_call_read(
+        LoreGlobalArgs {
+            in_memory: 1,
+            ..no_block_globals_at(&root)
+        },
+        callback,
+        (),
+        "no_block_read_in_memory",
+        |_repository, ()| async { Ok::<(), SampleError>(()) },
+    );
+
+    assert_eq!(completes_promptly(&sink, read).await.0, 0);
+    drop(other);
+}
+
+/// A write call made with `no_block` runs while a read call of the process holds the
+/// instance open, as a read takes no write token.
+#[tokio::test]
+async fn a_no_block_write_runs_while_a_read_runs_in_the_process() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-write-beside-read-");
+    new_local_repository(&root).await;
+    let (sink, callback) = recording_callback();
+    let write = repository_call_write(
+        no_block_globals_at(&root),
+        callback,
+        (),
+        "no_block_write",
+        |_repository, _token, ()| async { Ok::<(), SampleError>(()) },
+    );
+
+    assert_eq!(status_while_a_read_runs(&root, &sink, write).await, 0);
+}
+
+/// Opens a storage handle under `globals` with `args`, bounded as [`completes_promptly`] bounds a
+/// call, closes any handle it opened, and answers the status it completed with.
+async fn storage_open_status(
+    globals: LoreGlobalArgs,
+    args: lore::storage::open::LoreStorageOpenArgs,
+) -> i32 {
+    let (sink, callback) = recording_callback();
+    let open = lore::storage::open::open(globals.clone(), args, callback);
+    let (status, events) = completes_promptly(&sink, open).await;
+    if let Some(handle_id) = test_support::opened_handle_id(&events) {
+        let closed = lore::storage::close::close(
+            globals,
+            lore::storage::close::LoreStorageCloseArgs {
+                handle: lore::storage::handle::LoreStore { handle_id },
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        assert_eq!(closed, 0, "closing the handle");
+    }
+    status
+}
+
+/// A storage open made with `no_block` that names an instance completes with `WouldBlock` at once
+/// while another process holds the instance's immutable store, whatever the call's global
+/// `in_memory`, which a storage open doesn't read.
+#[tokio::test]
+async fn a_no_block_storage_open_completes_with_would_block_while_another_process_holds_the_store()
+{
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-storage-");
+    new_local_repository(&root).await;
+    let other = hold_immutable_store_elsewhere(&root).await;
+
+    for in_memory in [0, 1] {
+        let status = storage_open_status(
+            LoreGlobalArgs {
+                in_memory,
+                ..no_block_globals_at(&root)
+            },
+            lore::storage::open::LoreStorageOpenArgs {
+                repository_path: root.display().to_string().into(),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(
+            status,
+            would_block(),
+            "with the global `in_memory` at {in_memory}"
+        );
+    }
+    drop(other);
+}
+
+/// A storage open made with `no_block` and `in_memory` set takes no hold on a store: an
+/// open of fresh stores in memory succeeds, and one that also names an instance whose immutable
+/// store another process holds fails for its arguments, as without `no_block`, rather than with
+/// `WouldBlock`.
+#[tokio::test]
+async fn a_no_block_storage_open_in_memory_takes_no_hold() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-storage-in-memory-");
+    new_local_repository(&root).await;
+    let other = hold_immutable_store_elsewhere(&root).await;
+
+    let fresh = storage_open_status(
+        no_block_globals_at(&root),
+        lore::storage::open::LoreStorageOpenArgs {
+            in_memory: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let naming_an_instance = storage_open_status(
+        no_block_globals_at(&root),
+        lore::storage::open::LoreStorageOpenArgs {
+            repository_path: root.display().to_string().into(),
+            in_memory: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert_eq!(fresh, 0);
+    assert_eq!(
+        naming_an_instance,
+        lore_base::error::LoreErrorCode::InvalidArguments as i32
+    );
+    drop(other);
+}
+
+/// A storage open made with `no_block` with global flags it refuses, `local` with `remote` or
+/// `remote` without a remote config, completes with `InvalidArguments` while another process holds
+/// the instance's immutable store, as it does at once without `no_block`, rather than with
+/// `WouldBlock`.
+#[tokio::test]
+async fn a_no_block_storage_open_refuses_its_flags_before_it_tries_the_store() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-storage-flags-");
+    new_local_repository(&root).await;
+    let other = hold_immutable_store_elsewhere(&root).await;
+    let open_args = || lore::storage::open::LoreStorageOpenArgs {
+        repository_path: root.display().to_string().into(),
+        ..Default::default()
+    };
+
+    for local in [1, 0] {
+        let flagged = |globals: LoreGlobalArgs| LoreGlobalArgs {
+            local,
+            remote: 1,
+            ..globals
+        };
+        let refused = storage_open_status(flagged(globals_at(&root)), open_args()).await;
+        let refused_without_waiting =
+            storage_open_status(flagged(no_block_globals_at(&root)), open_args()).await;
+
+        assert_eq!(
+            refused,
+            lore_base::error::LoreErrorCode::InvalidArguments as i32,
+            "with `local` at {local}"
+        );
+        assert_eq!(refused_without_waiting, refused, "with `local` at {local}");
+    }
+    drop(other);
+}
+
+/// `repository info` with the global `local` flag and `no_block` completes with
+/// `WouldBlock` at once while another process holds the instance's immutable store, and reads the
+/// instance's info once the store is free. The instance is created as `lore repository create`
+/// creates one offline, which stores the repository's metadata the info reports.
+#[tokio::test]
+async fn a_no_block_local_repository_info_completes_with_would_block_while_the_store_is_held() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-info-");
+    let created = lore::repository::create(
+        LoreGlobalArgs {
+            offline: 1,
+            ..globals_at(&root)
+        },
+        lore::repository::LoreRepositoryCreateArgs {
+            repository_url: "no-block-info".into(),
+            description: Default::default(),
+            id: Default::default(),
+            vfs: Default::default(),
+            use_shared_store: lore_revision::repository::LoreSharedStoreMode::Disabled,
+            shared_store_path: Default::default(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(created, 0, "creating the repository offline");
+    let other = hold_immutable_store_elsewhere(&root).await;
+    let info = |callback| {
+        lore::repository::info(
+            LoreGlobalArgs {
+                local: 1,
+                offline: 1,
+                ..no_block_globals_at(&root)
+            },
+            lore::repository::LoreRepositoryInfoArgs {
+                repository_url: Default::default(),
+            },
+            callback,
+        )
+    };
+
+    let (sink, callback) = recording_callback();
+    assert_eq!(
+        completes_promptly(&sink, info(callback)).await.0,
+        would_block()
+    );
+    drop(other);
+
+    let (sink, callback) = recording_callback();
+    let (status, events) = completes_promptly(&sink, info(callback)).await;
+    let repository = lore_revision::repository::read_id_from_file(root.join(".lore").join("id"))
+        .expect("read the repository ID");
+    let read: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            lore_revision::event::LoreEvent::RepositoryData(data) => Some(data.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(status, 0);
+    assert_eq!(read, [repository]);
+}
+
+/// A write call made with `no_block` that finds the instance's immutable store busy releases the
+/// write token before it completes, so a write started from its `Complete` event finds it free.
+#[tokio::test]
+async fn a_no_block_write_refused_at_the_store_releases_the_write_token_before_completing() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-token-release-");
+    new_local_repository(&root).await;
+    let other = hold_immutable_store_elsewhere(&root).await;
+    let token_free = Arc::new(Mutex::new(None));
+    let seen = token_free.clone();
+    let path = root.to_path_buf();
+    let callback: lore::interface::LoreEventCallback =
+        Some(Box::new(move |event: &lore_revision::event::LoreEvent| {
+            if matches!(event, lore_revision::event::LoreEvent::Complete(_)) {
+                *seen.lock().unwrap() = Some(
+                    lore_revision::repository::RepositoryWriteToken::try_acquire(&path).is_some(),
+                );
+            }
+        }));
+
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        repository_call_write(
+            no_block_globals_at(&root),
+            callback,
+            (),
+            "no_block_write",
+            |_repository, _token, ()| async { Ok::<(), SampleError>(()) },
+        ),
+    )
+    .await
+    .expect("the call completes without waiting");
+
+    assert_eq!(status, would_block());
+    assert_eq!(*token_free.lock().unwrap(), Some(true));
+    drop(other);
+}
+
+/// A call made with `no_block` on an instance whose config names a shared store that isn't there
+/// completes with the code the same call completes with without `no_block`, the open's: a storage
+/// open, and a read, which finds no shared store.
+#[tokio::test]
+async fn a_no_block_call_naming_a_missing_shared_store_fails_as_without_no_block() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-missing-shared-");
+    new_local_repository(&root).await;
+    let nowhere = lore_base::test_util::TempDir::new("lore-call-no-block-no-shared-store-");
+    let config = root.join(".lore").join("config.toml");
+    let naming = format!(
+        "remote_url = \"lore://127.0.0.1:41337\"\n{}\n[shared_store_to_use]\nuse_shared_store = \
+         true\nshared_store_path = {:?}\n",
+        std::fs::read_to_string(&config).expect("read the config"),
+        nowhere.path()
+    );
+    std::fs::write(&config, naming).expect("name a shared store that isn't there");
+    let offline = |globals: LoreGlobalArgs| LoreGlobalArgs {
+        offline: 1,
+        ..globals
+    };
+    let open_args = || lore::storage::open::LoreStorageOpenArgs {
+        repository_path: root.display().to_string().into(),
+        ..Default::default()
+    };
+    let read = |globals, callback| {
+        repository_call_read(globals, callback, (), "read", |_repository, ()| async {
+            Ok::<(), SampleError>(())
+        })
+    };
+
+    let opened = storage_open_status(offline(globals_at(&root)), open_args()).await;
+    let opened_without_waiting =
+        storage_open_status(offline(no_block_globals_at(&root)), open_args()).await;
+    let (sink, callback) = recording_callback();
+    let (read_status, _) =
+        completes_promptly(&sink, read(offline(globals_at(&root)), callback)).await;
+    let (sink, callback) = recording_callback();
+    let (read_without_waiting, _) =
+        completes_promptly(&sink, read(offline(no_block_globals_at(&root)), callback)).await;
+
+    assert_ne!(opened, 0, "the storage open fails");
+    assert_eq!(opened_without_waiting, opened);
+    assert_eq!(
+        read_status,
+        lore_base::error::LoreErrorCode::SharedStoreNotFound as i32
+    );
+    assert_eq!(read_without_waiting, read_status);
+}
+
+/// An exclusive call ignores `no_block`: while another process holds the instance's
+/// immutable store, it waits for it, taking the store's gate to wait at its flock, and succeeds
+/// once that process lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exclusive_call_ignores_the_no_block_option() {
+    let root = lore_base::test_util::TempDir::new("lore-call-no-block-exclusive-");
+    new_local_repository(&root).await;
+    let store = lore_storage::local::store_lock::StoreLock::new(
+        root.join(".lore").join("immutable"),
+        false,
+    )
+    .expect("the store's lock");
+    let other = hold_immutable_store_elsewhere(&root).await;
+
+    let call = {
+        let globals = no_block_globals_at(&root);
+        lore_base::lore_spawn!(async move {
+            repository_call_exclusive_planned(
+                globals,
+                None,
+                (),
+                "exclusive_no_block",
+                |_repository, ()| async move { Ok::<Option<()>, SampleError>(Some(())) },
+                async move |_repository, _token, _plan: &()| Ok::<(), SampleError>(()),
+                |()| async {},
+            )
+            .await
+        })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !store.gate_is_taken() && !call.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let waiting = store.gate_is_taken() && !call.is_finished();
+    drop(other);
+
+    assert!(waiting, "the call waits at the store's flock");
+    assert_eq!(call.await.expect("join"), 0);
 }

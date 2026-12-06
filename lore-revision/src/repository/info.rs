@@ -26,7 +26,7 @@ use crate::runtime::execution_context;
 
 /// Descriptive data for a repository.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryDataEventData {
     /// Remote URL of the repository.
@@ -152,7 +152,11 @@ pub async fn info_local() -> Result<(), RepositoryError> {
     let repository = repository::load_and_connect(&repo_path, RepositoryAccess::ReadOnly)
         .await
         .forward::<RepositoryError>("Failed to open repository")?;
+    info_local_of(repository).await
+}
 
+/// [`info_local`] on `repository`, the working repository opened for reading.
+pub async fn info_local_of(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
     let metadata_hash = repository::metadata_hash(repository.clone())
         .await
         .forward::<RepositoryError>("Failed to load repository metadata")?;

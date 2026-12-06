@@ -3,13 +3,17 @@
 
 mod clone;
 mod clone_hold;
+mod clone_order;
 mod connect_identity_tests;
 mod dry_run_store_tests;
 mod flush_tests;
+mod metadata_tests;
+mod name_binding_tests;
 mod name_validation_tests;
 mod path_optional_tests;
 mod prefetch;
 mod remote_state_tests;
+mod rename_tests;
 mod repository_lock_tests;
 mod root_text_tests;
 mod status;

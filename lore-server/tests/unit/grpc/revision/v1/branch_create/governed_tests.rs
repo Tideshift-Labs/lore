@@ -327,6 +327,7 @@ fn response() -> BranchCreateResponse {
                 revision_signature: vec![5; 32].into(),
             }],
             protected: true,
+            scope: None,
         }),
     }
 }

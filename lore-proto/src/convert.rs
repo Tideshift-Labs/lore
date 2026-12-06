@@ -158,6 +158,7 @@ impl From<crate::model::Branch> for BranchMetadata {
             creator: metadata.creator,
             created: metadata.created,
             stack,
+            scope: None,
         }
     }
 }

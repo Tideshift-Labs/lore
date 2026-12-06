@@ -796,14 +796,28 @@ class Lore:
         self,
         name: str | None = None,
         id: str | None = None,
+        scope: str | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
             ["branch", "create"]
             + ([name] if name else [])
-            + (["--id", id] if id else []),
+            + (["--id", id] if id else [])
+            + (["--scope", scope] if scope else []),
             **kwargs,
         )
+
+    def scope_create(self, name: str, id: str | None = None, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "create", name] + (["--id", id] if id else []), **kwargs)
+
+    def scope_info(self, scope: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "info", scope], **kwargs)
+
+    def scope_rename(self, id: str, name: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "rename", id, name], **kwargs)
+
+    def scope_archive(self, id: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "archive", id], **kwargs)
 
     def branch_switch(
         self,
@@ -2073,6 +2087,15 @@ class Lore:
             library_path, "repository-delete", self.path, self.remote_path
         )
 
+    def repository_rename_capi(
+        self, library_path: str, name: str, repository_url: str = ""
+    ) -> int:
+        """Rename a repository through the public C API, returning the FFI code.
+        `repository_url` empty renames the repository of this instance."""
+        return self._capi_driver(
+            library_path, "repository-rename", self.path, repository_url, name
+        )
+
     def revision_sync_capi(self, library_path: str, view: str = "") -> int:
         """Sync through the public C API, returning the FFI code.
 
@@ -2287,6 +2310,8 @@ class Lore:
         dependency_recursive: bool = False,
         dependency_depth_limit: int = 0,
         no_tracking: bool = False,
+        max_capacity: int | None = None,
+        max_size: int | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         asked_vfs = vfs
@@ -2337,7 +2362,9 @@ class Lore:
                 if dependency_depth_limit > 0
                 else []
             )
-            + (["--no-tracking"] if no_tracking else []),
+            + (["--no-tracking"] if no_tracking else [])
+            + (["--max-capacity", str(max_capacity)] if max_capacity else [])
+            + (["--max-size", str(max_size)] if max_size else []),
             **kwargs,
         )
         new_repo = Lore(
@@ -2408,6 +2435,21 @@ class Lore:
         paths = self._paths_arg(paths, relative_paths)
         return self.run(
             ["dirty"] + paths + (["--targets", targets] if targets else []), **kwargs
+        )
+
+    def check_dirty(
+        self,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        relative_paths: bool = False,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        paths = self._paths_arg(paths, relative_paths)
+        return self.run(
+            ["dirty", "--check-dirty"]
+            + paths
+            + (["--targets", targets] if targets else []),
+            **kwargs,
         )
 
     def dirty_move(self, from_path: str, to_path: str, **kwargs: Unpack[GlobalOptions]):

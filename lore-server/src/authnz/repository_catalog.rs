@@ -25,18 +25,21 @@ use lore_storage::MutableStore;
 use tokio_stream::StreamExt;
 use tonic::Code;
 use tonic::Status;
+use tonic::transport::Channel;
 use tracing::info;
 use tracing::warn;
 
 use super::auth::AuthChannel;
-use super::auth::grpc_get_repository_registry_client;
+use super::auth::auth_service_channel;
 use super::auth::is_auth_unavailable;
+use super::auth::repository_registry_client;
 use super::common::create_request_with_authorization;
 use super::repository_authorizer::VerifiedToken;
 use super::repository_authorizer::bearer_header;
 use super::repository_authorizer::select_repository_authorizer;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::settings::AuthServiceClientSettings;
 use crate::settings::AuthSettings;
 use crate::settings::BaselineAccess;
 use crate::settings::RepositoryCatalogMode;
@@ -294,18 +297,18 @@ fn repositories_from_response(
 /// `lore.user.v1.RepositoryRegistryService`. Collects the `RepositoryList`
 /// stream and pages it as the baseline catalog pages the store.
 pub struct RepositoryRegistryCatalog {
-    user_url: String,
+    channel: Channel,
     limit: usize,
 }
 
 impl RepositoryRegistryCatalog {
-    pub fn new(user_url: String) -> Self {
-        Self::with_limit(user_url, MAX_LISTED_REPOSITORIES)
+    pub fn new(channel: Channel) -> Self {
+        Self::with_limit(channel, MAX_LISTED_REPOSITORIES)
     }
 
     #[lore_macro::test_pub]
-    fn with_limit(user_url: String, limit: usize) -> Self {
-        Self { user_url, limit }
+    fn with_limit(channel: Channel, limit: usize) -> Self {
+        Self { channel, limit }
     }
 }
 
@@ -319,7 +322,7 @@ impl RepositoryCatalog for RepositoryRegistryCatalog {
     ) -> Result<(Vec<RepositoryId>, Option<String>), Status> {
         lore_debug!("Repository fetch repositories from the repository registry");
 
-        let mut client = grpc_get_repository_registry_client(&self.user_url).await?;
+        let mut client = repository_registry_client(self.channel.clone());
         let request =
             create_request_with_authorization(RepositoryListRequest {}, bearer_header(token))?;
         let mut stream = client
@@ -452,6 +455,7 @@ pub fn repository_catalog(
     auth: Option<&AuthSettings>,
     auth_url: Option<&str>,
     user_url: Option<&str>,
+    client: &AuthServiceClientSettings,
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
 ) -> anyhow::Result<Arc<dyn RepositoryCatalog>> {
@@ -469,13 +473,22 @@ pub fn repository_catalog(
             if baseline_reachable {
                 warn!("[server.auth] baseline_access is not consulted by the auth_service catalog");
             }
+            // Upstream b2ec22c0: a URL that doesn't parse stops the server at
+            // startup. FORK-LOCAL (Tideshift): the check builds upstream's
+            // channel and drops it; this catalog keeps the fork's `AuthChannel`,
+            // with its request deadline and outage hold.
+            auth_service_channel(&url, "lore auth service", client)?;
             Arc::new(AuthClientRepositoryCatalog::new(url))
         }
         CatalogSelection::UserService(url) => {
             if baseline_reachable {
                 warn!("[server.auth] baseline_access is not consulted by the user_service catalog");
             }
-            Arc::new(RepositoryRegistryCatalog::new(url))
+            Arc::new(RepositoryRegistryCatalog::new(auth_service_channel(
+                &url,
+                "repository registry",
+                client,
+            )?))
         }
     })
 }

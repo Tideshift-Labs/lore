@@ -28,10 +28,17 @@ tokio = { workspace = true }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 deadpool-postgres = "0.14"
 tracing = { workspace = true }
-# The immutable store reuses lore-aws's S3 client and object-metadata encoding. This is an
-# "off-AWS" backend in the sense of off-DynamoDB; the S3 client points at DO Spaces / MinIO.
+# The immutable store's S3 client is the AWS SDK one in `src/s3_sdk/`, copied from lore-aws when
+# upstream v0.15.0 replaced the SDK there with its own client (2026-12 sync). It reuses lore-aws's
+# object-metadata encoding. This is an "off-AWS" backend in the sense of off-DynamoDB; the S3
+# client points at DO Spaces / MinIO. Versions are the ones lore-aws pinned before the sync.
+aws-config = { version = "1.8.12", default-features = false, features = ["rt-tokio"] }
 aws-sdk-s3 = { version = "1.121.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.1.1", default-features = false, features = ["rustls-ring"] }
+aws-smithy-runtime-api = { version = "1.11.3", default-features = false }
 aws-smithy-types = { version = "1.4.3", default-features = false }
+aws-types = { version = "1.3.11", default-features = false }
+serde = { workspace = true }
 # Postgres TLS: DO Managed Postgres (the deployment target) mandates SSL. We use
 # rustls (ring, no aws-lc) to match the rest of the workspace.
 # No crypto feature: we supply the rustls ClientConfig (ring provider) ourselves,
@@ -124,6 +131,9 @@ tokio = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 lore-object-dispatch = { path = "../lore-object-dispatch" }
 toml = { workspace = true }
+# `src/s3_sdk/clients.rs`'s carried retry-clamp log tests. A crate-level version: the workspace
+# dropped this entry in upstream v0.15.0.
+tracing-test = "0.2.5"
 
 [lints]
 workspace = true
