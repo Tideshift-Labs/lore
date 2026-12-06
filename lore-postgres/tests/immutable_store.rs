@@ -2335,3 +2335,63 @@ async fn fresh_schema_does_not_create_the_old_fragment_metadata_table() {
     assert_eq!(state_table.as_deref(), Some("lore_fragment_state"));
     assert_eq!(metering_table.as_deref(), Some("lore_fragment_metering"));
 }
+
+/// `obliterate` deletes only its own key. A listing is by prefix, so the staged and epoch keys of
+/// the same hash (`<hash>.s<epoch>`) come back with it. If the payload delete took every listed
+/// entry, it would delete the wrong object or never finish, so this fails by timing out.
+#[tokio::test]
+#[ignore = "needs live Postgres + S3 env (see module docs); run with -- --ignored"]
+#[serial]
+async fn obliterate_deletes_only_its_own_key_not_a_prefix_neighbour() {
+    let (pg, ep, bucket, region) = env_config()
+        .expect("LORE_TEST_PG_URL / LORE_TEST_S3_ENDPOINT / LORE_TEST_S3_BUCKET must be set");
+    let s = make_store(&pg, &ep, &bucket, &region).await;
+    let native = lore_postgres::s3_native::build_native_s3(&ObjectStoreSettings {
+        bucket: bucket.clone(),
+        endpoint_url: Some(ep.clone()),
+        region: Some(region.clone()),
+        force_path_style: true,
+        slow_operation_threshold_millis: u64::MAX,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
+    })
+    .await
+    .expect("native client");
+
+    let partition: Partition = rand::random();
+    let address: Address = rand::random();
+    put_fragment(s.clone(), partition, address, 1024).await;
+    let neighbour = format!("{}.s1", object_key(address.hash));
+    native
+        .s3
+        .put_object(&bucket, &neighbour, Bytes::from_static(b"neighbour"), None)
+        .await
+        .expect("put the prefix neighbour");
+
+    let stats = Arc::new(StoreObliterateStats::default());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        s.clone().obliterate(partition, address, stats),
+    )
+    .await
+    .expect("obliterate must finish: it lists a neighbour it must not delete")
+    .expect("obliterate");
+
+    assert!(
+        native.s3.head_object(&bucket, &neighbour).await.is_ok(),
+        "the neighbour key must survive"
+    );
+    assert!(
+        native
+            .s3
+            .head_object(&bucket, &object_key(address.hash))
+            .await
+            .is_err(),
+        "the obliterated key must be gone"
+    );
+    native
+        .s3
+        .delete_object(&bucket, &neighbour, None)
+        .await
+        .expect("remove the neighbour");
+}

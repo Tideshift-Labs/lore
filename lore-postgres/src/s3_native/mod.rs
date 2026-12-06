@@ -4,9 +4,9 @@
 //!
 //! Upstream v0.15.0 replaced the AWS SDK in `lore-aws` with a client of its own. This crate kept a
 //! private copy of the SDK client in [`crate::s3_sdk`] so the 2026-12 sync changed no behavior.
-//! This module is the replacement. It is built and tested here, but no production path uses it
-//! yet: the governed fragment transport, the legacy byte client and clean init move onto it in
-//! later slices, and [`crate::s3_sdk`] goes when the last one has moved.
+//! This module is the replacement. The governed fragment transport and the byte client of
+//! `PostgresImmutableStore` use it. Clean init still uses [`crate::s3_sdk`], which goes when clean
+//! init has moved.
 //!
 //! Upstream's client lacks a few things this crate relies on. Each gap is filled here with public
 //! `lore-aws` primitives, so `lore-aws` itself stays identical to upstream:
@@ -23,6 +23,7 @@
 //! - [`config`]: builds the client from [`ObjectStoreSettings`] and keeps the region, which
 //!   `ClientCore` does not expose.
 //! - [`metadata`]: fragment object metadata over `lore-aws`'s `ObjectMetadata`.
+//! - [`ladder`]: the store retry ladder the SDK's standard retry gave the byte client.
 //!
 //! The byte client is the concrete [`lore_aws::s3::S3Impl`], never the `lore_aws::s3::S3` alias:
 //! under `lore-aws/test-util` that alias is a mock, and workspace feature unification can switch it
@@ -37,6 +38,7 @@
 pub mod bucket;
 pub mod classify;
 pub mod config;
+pub mod ladder;
 pub mod metadata;
 pub mod one_shot;
 

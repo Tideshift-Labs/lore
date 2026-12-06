@@ -72,8 +72,10 @@ fn coordinated_put_returns_before_the_legacy_connection_transaction_and_raw_sdk_
         .find("self.pool.get()")
         .expect("legacy route remains explicitly present");
     let legacy_put = put
-        .find("self.s3\n            .put_object")
-        .expect("legacy raw PUT remains explicitly present");
+        .find(
+            "with_backoff(self.io_timeout, || {\n            self.s3\n                .put_object(",
+        )
+        .expect("legacy native PUT under the retry ladder remains explicitly present");
 
     assert!(put[delegated..legacy_checkout].contains(".put_coordinated("));
     assert!(route < delegated && delegated < legacy_checkout && legacy_checkout < legacy_put);
@@ -490,18 +492,18 @@ fn ambiguous_conditional_put_verifies_once_by_unmetered_get_before_any_remote_or
 fn governed_provider_builds_a_single_attempt_sender_and_never_clones_an_sdk_client() {
     let immutable = source("src/store/immutable_store.rs");
     let connect = function(&immutable, "pub async fn connect(");
-    assert!(connect.contains("build_object_client(&object)"));
+    assert!(connect.contains("crate::s3_native::build_native_s3(&object)"));
     assert!(connect.contains(".await") && connect.contains(".map_err("));
-    let builder = function(&immutable, "async fn build_object_client(");
-    assert!(builder.contains("let http_settings = HttpClientSettings::default();"));
     assert!(
-        !connect.contains("RetryMode::Disabled")
-            && !connect.contains("RetryConfig::disabled()")
-            && !builder.contains("RetryMode::Disabled")
-            && !builder.contains("RetryConfig::disabled()"),
-        "legacy construction must retain lore-aws's prior resolved retry policy"
+        !connect.contains("build_object_client")
+            && !connect.contains("aws_sdk_s3")
+            && !connect.contains("s3_sdk"),
+        "connect builds the native byte client and no SDK client"
     );
-
+    assert!(
+        !connect.contains("RetryMode::Disabled") && !connect.contains("RetryConfig::disabled()"),
+        "the store's own client keeps the ladder's retry policy"
+    );
     let governed = function(&immutable, "pub async fn with_fragment_provider(");
     assert!(governed.contains("if target.bucket != self.bucket"));
     assert!(governed.contains("crate::s3_native::build_one_shot(&self.object, None)"));
@@ -649,5 +651,43 @@ fn the_readable_mismatch_refusal_reads_the_witness_and_applies_the_representatio
     assert!(
         read < apply,
         "the witnessed representation must be read before the rule is applied"
+    );
+}
+
+/// `build_object_client` is the SDK client builder kept for the clean-namespace tool. The store's
+/// own routes must not reach it.
+#[test]
+fn build_object_client_is_called_only_from_clean_namespace() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![src.clone()];
+    let mut callers = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).expect("read source");
+                // A use of the name outside its own definition.
+                let uses = text
+                    .lines()
+                    .filter(|line| line.contains("build_object_client"))
+                    .filter(|line| !line.contains("async fn build_object_client("))
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .count();
+                if uses > 0 {
+                    callers.push(path.strip_prefix(&src).expect("under src").to_path_buf());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        callers,
+        vec![
+            PathBuf::from("store")
+                .join("immutable_store")
+                .join("clean_namespace.rs")
+        ],
+        "only clean_namespace.rs may use build_object_client"
     );
 }

@@ -11,7 +11,8 @@
 //! `timeout_millis`, `slow_operation_threshold_millis` and `validate_bucket_on_startup`.
 //! Region is now required. The SDK path could fall back to `~/.aws/config`; this client reads the
 //! explicit setting, then `AWS_REGION` and `AWS_DEFAULT_REGION`, and refuses to build without one.
-//! It never asks the EC2 metadata service: postgres mode runs off AWS.
+//! The region never comes from the EC2 metadata service. Credentials come from upstream's default
+//! chain (env, container, web identity, instance metadata, profile) unless a caller passes its own.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +85,7 @@ impl std::fmt::Debug for NativeS3 {
 
 /// Build both native clients from `object`, with the default credential chain.
 ///
-/// Not wired into any store yet; see [`super`].
+/// `PostgresImmutableStore::connect` uses the byte client; see [`super`].
 pub async fn build_native_s3(object: &ObjectStoreSettings) -> Result<NativeS3, NativeS3BuildError> {
     build_native_s3_with_credentials(object, None).await
 }
