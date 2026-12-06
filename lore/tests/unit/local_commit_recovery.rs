@@ -450,3 +450,231 @@ async fn the_embedder_facade_settles_a_never_applied_commit() {
             .expect("a second pass finds nothing"),
     );
 }
+
+// The next tests cover recovery under the call's order (stores first, admission after): the call
+// settles from its own open repository, with no second open of the working copy.
+
+/// An unsettleable blocker refuses a write call with the text `acquire` refuses with, and the
+/// command does not run.
+#[tokio::test]
+async fn an_unsettleable_blocker_refuses_a_write_call_with_the_acquire_refusal_text() {
+    use crate::call::test_support::complete_message;
+    use crate::call::test_support::recording_callback;
+    use crate::call::test_support::take_recorded;
+
+    let rig = Rig::new().await;
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    rig.commit_file("applied.txt").await;
+    let parent = rig.leave_open_parent(attempt, evidence).await;
+    let refusal = RepositoryMutationGuard::acquire(&rig.root)
+        .await
+        .err()
+        .expect("the open parent blocks writes");
+    let expected = lore_revision::event::LoreErrorDetail::from_error(&refusal).message;
+
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let command_ran = ran.clone();
+    let (sink, callback) = recording_callback();
+    let status = lore::call::repository_call_write(
+        rig.globals.clone(),
+        callback,
+        (),
+        "refused_write",
+        move |_repository, _token, ()| async move {
+            command_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), repository::RepositoryError>(())
+        },
+    )
+    .await;
+
+    assert_ne!(status, 0);
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    let events = take_recorded(&sink);
+    assert_eq!(complete_message(&events), expected.as_str());
+    assert!(
+        expected
+            .as_str()
+            .contains("writes to this working copy are blocked")
+    );
+    assert_eq!(rig.child_state(&attempt).await, AttemptState::Unresolved);
+    assert!(!rig.parent_complete(parent).await);
+}
+
+/// A write call that settles a never-applied local commit then runs its command: the settle is
+/// followed by the write in the same call.
+#[tokio::test]
+async fn a_settled_write_call_runs_its_command() {
+    let rig = Rig::new().await;
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    let parent = rig.leave_open_parent(attempt, evidence).await;
+    assert!(rig.refused().await);
+
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let command_ran = ran.clone();
+    let status = lore::call::repository_call_write(
+        rig.globals.clone(),
+        None,
+        (),
+        "settled_write",
+        move |_repository, _token, ()| async move {
+            command_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), repository::RepositoryError>(())
+        },
+    )
+    .await;
+
+    assert_eq!(status, 0);
+    assert_eq!(
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the write proceeds, exactly once"
+    );
+    assert_eq!(
+        rig.child_state(&attempt).await,
+        AttemptState::Resolved(AttemptResolution::NotApplied)
+    );
+    assert!(rig.parent_complete(parent).await);
+}
+
+/// The typed write call (the commit's path) settles too, before it runs its command.
+#[tokio::test]
+async fn a_typed_write_call_settles_a_never_applied_commit_and_proceeds() {
+    let rig = Rig::new().await;
+    assert_eq!(rig.stage("typed.txt").await, 0);
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    let parent = rig.leave_open_parent(attempt, evidence).await;
+    assert!(rig.refused().await);
+
+    let commit = LoreRevisionCommitArgs {
+        message: "after recovery".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        lore::revision::commit(rig.globals.clone(), commit, None).await,
+        0,
+        "the commit settles the crashed one and proceeds"
+    );
+    assert_eq!(
+        rig.child_state(&attempt).await,
+        AttemptState::Resolved(AttemptResolution::NotApplied)
+    );
+    assert!(rig.parent_complete(parent).await);
+}
+
+/// `settle_local_commits_with` settles from the repository the caller already holds open, and a
+/// second pass finds nothing.
+#[tokio::test]
+async fn settling_with_an_open_repository_settles_once() {
+    let rig = Rig::new().await;
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    let parent = rig.leave_open_parent(attempt, evidence).await;
+
+    let (first, second) = LORE_CONTEXT
+        .scope(rig.execution(), async {
+            let fence = RepositoryMutationGuard::recover(&rig.root).await.unwrap();
+            let repository = repository::load_and_connect(&rig.root, RepositoryAccess::ReadOnly)
+                .await
+                .expect("open the fixture repository");
+            let first = lore::recovery::settle_local_commits_with(&fence, &repository)
+                .await
+                .unwrap();
+            let second = lore::recovery::settle_local_commits_with(&fence, &repository)
+                .await
+                .unwrap();
+            drop(repository);
+            repository::repository_release(&rig.root);
+            (first, second)
+        })
+        .await;
+
+    assert!(first);
+    assert!(!second);
+    assert_eq!(
+        rig.child_state(&attempt).await,
+        AttemptState::Resolved(AttemptResolution::NotApplied)
+    );
+    assert!(rig.parent_complete(parent).await);
+}
+
+/// Inside a running workflow `settle_local_commits_with` refuses, as `settle_local_commits` does.
+#[tokio::test]
+async fn settling_with_an_open_repository_inside_a_running_workflow_errors() {
+    let rig = Rig::new().await;
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    let outer = RepositoryMutationGuard::acquire(&rig.root).await.unwrap();
+    let parent = Uuid::now_v7();
+    let store = outer
+        .begin(parent, "commit".into(), "fixture".into())
+        .await
+        .unwrap();
+    store
+        .record_local_commit_child(parent, attempt, COMMIT.into(), b"intent".to_vec(), evidence)
+        .await
+        .unwrap();
+
+    let result = LORE_CONTEXT
+        .scope(
+            rig.execution(),
+            outer.run(async {
+                let nested = RepositoryMutationGuard::recover(&rig.root).await.unwrap();
+                let repository =
+                    repository::load_and_connect(&rig.root, RepositoryAccess::ReadOnly)
+                        .await
+                        .expect("open the fixture repository");
+                let result = lore::recovery::settle_local_commits_with(&nested, &repository).await;
+                drop(repository);
+                repository::repository_release(&rig.root);
+                result
+            }),
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        store.lookup(&attempt).await.unwrap().unwrap().state,
+        AttemptState::Unresolved
+    );
+}
+
+/// The typed write call with an unsettleable blocker refuses with an invalid-arguments repository
+/// error carrying the admission refusal, and its command does not run.
+#[tokio::test]
+async fn an_unsettleable_blocker_refuses_a_typed_write_call_with_the_refusal_text() {
+    let rig = Rig::new().await;
+    let attempt = AttemptId::new();
+    let evidence = rig.evidence().await;
+    rig.commit_file("applied.txt").await;
+    rig.leave_open_parent(attempt, evidence).await;
+
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let command_ran = ran.clone();
+    let result = lore::call::repository_call_write_result(
+        rig.globals.clone(),
+        None,
+        (),
+        "refused_typed_write",
+        move |_repository, _token, ()| async move {
+            command_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), repository::RepositoryError>(())
+        },
+    )
+    .await;
+
+    let error = result.expect_err("the blocker refuses the write");
+    assert!(
+        matches!(error, repository::RepositoryError::InvalidArguments(_)),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("writes to this working copy are blocked"),
+        "{error}"
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(rig.child_state(&attempt).await, AttemptState::Unresolved);
+}

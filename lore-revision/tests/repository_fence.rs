@@ -1564,3 +1564,195 @@ fn process_worker() {
         }
     });
 }
+
+/// An open parent holding one unresolved child: what a crashed push leaves, blocking admission.
+async fn leave_blocked(root: &Path) {
+    let guard = RepositoryMutationGuard::acquire(root).await.unwrap();
+    let parent = Uuid::now_v7();
+    let store = guard
+        .begin(parent, "push".into(), "branch".into())
+        .await
+        .unwrap();
+    store
+        .record_workflow_child(
+            parent,
+            AttemptId::new(),
+            "RevisionService.BranchPush".into(),
+            b"nonsecret intent".to_vec(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn try_recover_takes_a_free_lock_and_is_none_while_another_holder_has_it() {
+    let dir = worktree();
+    let first = RepositoryMutationGuard::try_recover(dir.path())
+        .await
+        .unwrap()
+        .expect("a free admission lock is taken");
+    assert!(first.holds_admission_lock());
+    // Neither another try nor a blocking acquire gets in while the first holds it.
+    assert!(
+        RepositoryMutationGuard::try_recover(dir.path())
+            .await
+            .unwrap()
+            .is_none(),
+        "a held lock is busy, and try_recover does not wait"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            RepositoryMutationGuard::acquire(dir.path())
+        )
+        .await
+        .is_err(),
+        "the holder keeps `acquire` out"
+    );
+    drop(first);
+    let again = RepositoryMutationGuard::try_recover(dir.path())
+        .await
+        .unwrap();
+    assert!(again.is_some(), "the lock is free once the holder drops");
+}
+
+#[tokio::test]
+async fn try_recover_is_none_while_an_acquire_holds_the_lock() {
+    let dir = worktree();
+    let holder = RepositoryMutationGuard::acquire(dir.path()).await.unwrap();
+    assert!(
+        RepositoryMutationGuard::try_recover(dir.path())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(holder);
+    assert!(
+        RepositoryMutationGuard::try_recover(dir.path())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn try_recover_runs_no_blocker_check_and_check_admission_refuses_the_blocker() {
+    let dir = worktree();
+    leave_blocked(dir.path()).await;
+    let refusal = refusal_text(RepositoryMutationGuard::acquire(dir.path()).await);
+
+    let guard = RepositoryMutationGuard::try_recover(dir.path())
+        .await
+        .unwrap()
+        .expect("try_recover admits a blocked repository: it runs no blocker check");
+    let error = guard
+        .check_admission()
+        .await
+        .expect_err("the blocker refuses at the check")
+        .to_string();
+    assert_eq!(error, refusal, "the same refusal `acquire` gives");
+    assert!(error.contains("writes to this working copy are blocked"));
+}
+
+#[tokio::test]
+async fn check_admission_passes_a_clean_repository_and_closes_a_childless_crashed_parent() {
+    let dir = worktree();
+    let guard = RepositoryMutationGuard::try_recover(dir.path())
+        .await
+        .unwrap()
+        .unwrap();
+    guard.check_admission().await.unwrap();
+    drop(guard);
+
+    // A crashed parent with no child needs no server answer: the check settles it as `acquire` does.
+    let parent = Uuid::now_v7();
+    drop(
+        RepositoryMutationGuard::acquire(dir.path())
+            .await
+            .unwrap()
+            .begin(parent, "push".into(), "branch".into())
+            .await
+            .unwrap(),
+    );
+    let guard = RepositoryMutationGuard::try_recover(dir.path())
+        .await
+        .unwrap()
+        .unwrap();
+    guard.check_admission().await.unwrap();
+    drop(guard);
+    RepositoryMutationGuard::acquire(dir.path()).await.unwrap();
+}
+
+#[tokio::test]
+async fn nested_try_recover_returns_the_nested_guard_and_its_check_is_a_no_op() {
+    let dir = worktree();
+    let outer = RepositoryMutationGuard::acquire(dir.path()).await.unwrap();
+    // The running workflow's own open parent is no blocker for the code nested inside it.
+    let parent = Uuid::now_v7();
+    let store = outer
+        .begin(parent, "push".into(), "branch".into())
+        .await
+        .unwrap();
+    store
+        .record_workflow_child(
+            parent,
+            AttemptId::new(),
+            "RevisionService.BranchPush".into(),
+            b"nonsecret intent".to_vec(),
+        )
+        .await
+        .unwrap();
+    let root = dir.path().to_path_buf();
+    outer
+        .run(async {
+            let nested = RepositoryMutationGuard::try_recover(&root)
+                .await
+                .unwrap()
+                .expect("a nested caller always gets its guard");
+            assert!(!nested.holds_admission_lock());
+            nested
+                .check_admission()
+                .await
+                .expect("the check is a no-op inside the running workflow");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn wait_for_admission_waits_for_the_holder_then_releases_the_lock() {
+    let dir = worktree();
+    let holder = RepositoryMutationGuard::acquire(dir.path()).await.unwrap();
+    let waiter = RepositoryMutationGuard::wait_for_admission(dir.path());
+    tokio::pin!(waiter);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut waiter)
+            .await
+            .is_err(),
+        "the wait does not end while the holder has the lock"
+    );
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(5), &mut waiter)
+        .await
+        .expect("the wait ends once the holder drops")
+        .unwrap();
+    assert!(
+        RepositoryMutationGuard::try_recover(dir.path())
+            .await
+            .unwrap()
+            .is_some(),
+        "the waiter released the lock it took"
+    );
+}
+
+#[tokio::test]
+async fn wait_for_admission_runs_no_blocker_check() {
+    let dir = worktree();
+    leave_blocked(dir.path()).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        RepositoryMutationGuard::wait_for_admission(dir.path()),
+    )
+    .await
+    .expect("a free lock on a blocked repository is no wait")
+    .expect("it only waits for the lock");
+}

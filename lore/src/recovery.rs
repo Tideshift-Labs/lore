@@ -233,10 +233,56 @@ pub async fn settle_local_commits(fence: &RepositoryMutationGuard) -> Result<boo
     )
     .await
     .map_err(|error| ProtocolError::internal(format!("opening the working copy: {error}")))?;
+    settle_pending_local_commits(&repository, pending).await
+}
+
+/// FORK-LOCAL (Tideshift): [`settle_local_commits`] reading the anchors through `repository`, the
+/// working copy at the fence's root the caller already opened, instead of opening it again.
+///
+/// Runs inside an execution context, under a fence that holds the admission lock. Reads go
+/// remote where `repository` was opened online, so for an offline settlement open it offline.
+/// Repository calls do not use this: they settle through [`prepare_reopen`], holding no store.
+pub async fn settle_local_commits_with(
+    fence: &RepositoryMutationGuard,
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+) -> Result<bool, ProtocolError> {
+    if !fence.holds_admission_lock() {
+        return Err(ProtocolError::internal(
+            "cannot settle local commits inside a running managed workflow",
+        ));
+    }
+    let mut pending = Vec::new();
+    for (source, store) in fence.recovery_stores() {
+        let found = store.unresolved_local_commits().await.map_err(|error| {
+            ProtocolError::internal(format!("{source}: cannot read local commits: {error}"))
+        })?;
+        if !found.is_empty() {
+            pending.push((store, found));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    settle_pending_local_commits(repository, pending).await
+}
+
+type PendingLocalCommits = Vec<(
+    Arc<RepositoryAttemptStore>,
+    Vec<(
+        AttemptId,
+        String,
+        lore_revision::local_commit_evidence::LocalCommitEvidence,
+    )>,
+)>;
+
+async fn settle_pending_local_commits(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    pending: PendingLocalCommits,
+) -> Result<bool, ProtocolError> {
     let mut changed = false;
     for (store, found) in pending {
         for (attempt, operation, evidence) in found {
-            match lore_revision::local_commit_evidence::decide(&repository, &evidence).await {
+            match lore_revision::local_commit_evidence::decide(repository, &evidence).await {
                 Ok(Some(resolution)) => {
                     lore_revision::lore_info!(
                         "Settled local commit {attempt} ({operation}) from local anchors: \
@@ -315,6 +361,10 @@ pub async fn settle_local_commits_at(root: &Path) -> Result<bool, ProtocolError>
 /// ([`settle_local_commits`]) when the working copy is blocked, then admits again. Reads nothing
 /// remote. Any other refusal, and a blocked copy local evidence cannot clear, refuses as
 /// [`RepositoryMutationGuard::acquire`] does.
+///
+/// Takes admission before any store, as a managed workflow does, so only for a caller that holds
+/// no store of the working copy. A repository call holds its stores first and admits through
+/// [`admit_open_call`] instead.
 pub async fn acquire_settling_local_commits(
     root: &Path,
     execution: &Arc<lore_revision::interface::ExecutionContext>,
@@ -323,10 +373,26 @@ pub async fn acquire_settling_local_commits(
         Ok(guard) => return Ok(guard),
         Err(refusal) => refusal,
     };
+    settle_refused(root, execution, refusal).await?;
+    RepositoryMutationGuard::acquire(root).await
+}
+
+/// FORK-LOCAL (Tideshift): settles local commits from local anchors ([`settle_local_commits`]) on
+/// the working copy at `root`, which admission refused with `refusal`. `Ok` where something
+/// settled or closed, so admitting again can pass; otherwise `refusal`.
+///
+/// Takes a recovery fence and opens the working copy inside it, so its caller holds none of its
+/// own stores (see [`admit_open_call`]).
+async fn settle_refused(
+    root: &Path,
+    execution: &Arc<lore_revision::interface::ExecutionContext>,
+    refusal: ProtocolError,
+) -> Result<(), ProtocolError> {
     // Offline: a settlement inside admission must not reach the network (a not-found branch
-    // latest, for one, falls back to a metadata read that can go remote). Its own dispatcher, so
-    // it emits nothing on the caller's event stream. The recovery fence holds the admission lock
-    // and is dropped before admitting again.
+    // latest, for one, falls back to a metadata read that can go remote). The working copy is
+    // opened in this offline context for that reason, rather than reusing an instance opened
+    // online. Its own dispatcher, so it emits nothing on the caller's event stream. The recovery
+    // fence holds the admission lock and is dropped before admitting again.
     let mut globals = execution.globals().clone();
     globals.offline = 1;
     let offline = Arc::new(lore_revision::interface::ExecutionContext::new_client(
@@ -340,11 +406,57 @@ pub async fn acquire_settling_local_commits(
         })
         .await;
     match settled {
-        Ok(true) => RepositoryMutationGuard::acquire(root).await,
+        Ok(true) => Ok(()),
         Ok(false) => Err(refusal),
         Err(error) => {
             lore_revision::lore_warn!("Local commit recovery did not run: {error}");
             Err(refusal)
+        }
+    }
+}
+
+/// FORK-LOCAL (Tideshift): what write admission came to for a call holding its stores.
+pub enum OpenCallAdmission {
+    /// Admitted: the command runs inside this guard.
+    Admitted(RepositoryMutationGuard),
+    /// Another holder has the admission lock.
+    Busy,
+    /// Admission refused with this error. A local commit its own anchors prove may clear it.
+    Blocked(ProtocolError),
+}
+
+/// FORK-LOCAL (Tideshift): write admission for a call that already holds its stores on the working
+/// copy at `root`.
+///
+/// Lock order: the stores first, then admission, and never a wait for admission while holding
+/// them. A process may keep its immutable store between calls, and a managed workflow holds
+/// admission while its nested calls wait for the stores, so either wait the other way round can
+/// close a cycle. So this never waits for the admission lock. On anything but
+/// [`OpenCallAdmission::Admitted`], the caller lets its stores and write token go, runs
+/// [`prepare_reopen`], and opens them again. The command has not run, so nothing is resent.
+pub async fn admit_open_call(root: &Path) -> Result<OpenCallAdmission, ProtocolError> {
+    let Some(fence) = RepositoryMutationGuard::try_recover(root).await? else {
+        return Ok(OpenCallAdmission::Busy);
+    };
+    Ok(match fence.check_admission().await {
+        Ok(()) => OpenCallAdmission::Admitted(fence),
+        Err(refusal) => OpenCallAdmission::Blocked(refusal),
+    })
+}
+
+/// FORK-LOCAL (Tideshift): for a call that [`admit_open_call`] did not admit, run holding none of
+/// the call's stores, inside its execution context. Waits until no other holder has the admission
+/// lock ([`OpenCallAdmission::Busy`]), or settles local commits its own anchors prove, offline
+/// ([`OpenCallAdmission::Blocked`]; see [`acquire_settling_local_commits`]). `Ok` means open the
+/// stores and try again; an error ends the call: the refusal where nothing settled. Each `Ok` for
+/// a blocked copy settled or closed a journal entry, so the retries end.
+pub async fn prepare_reopen(root: &Path, outcome: OpenCallAdmission) -> Result<(), ProtocolError> {
+    match outcome {
+        OpenCallAdmission::Admitted(_) => Ok(()),
+        OpenCallAdmission::Busy => RepositoryMutationGuard::wait_for_admission(root).await,
+        OpenCallAdmission::Blocked(refusal) => {
+            let execution = lore_revision::runtime::execution_context();
+            settle_refused(root, &execution, refusal).await
         }
     }
 }

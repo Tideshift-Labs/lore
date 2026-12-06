@@ -28,11 +28,13 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
 pub use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::get_dot_lore_path;
+use lore_revision::repository_fence::RepositoryMutationGuard;
 use lore_revision::util;
 use lore_transport::outcome::AttemptId;
 use uuid::Uuid;
 
 use crate::interface::LoreEventCallback;
+use crate::recovery::OpenCallAdmission;
 use crate::remote::call::EXTERNAL_ROOT_MOVING;
 use crate::remote::call::ServiceCallError;
 use crate::util::log_command_done;
@@ -241,7 +243,46 @@ pub fn setup_execution_with(
     })
 }
 
+/// FORK-LOCAL (Tideshift): what write admission came to for a call holding its stores.
+enum CallAdmission {
+    /// Admitted: the command runs inside this guard.
+    Admitted(RepositoryMutationGuard),
+    /// Not admitted yet: let the stores and the write token go, run [`reopen_after`], and open
+    /// them again.
+    Retry(OpenCallAdmission),
+    /// Refused, with the detail the call completes with.
+    Refused(LoreErrorDetail),
+}
+
+/// FORK-LOCAL (Tideshift): write admission for a call on `root` that holds its stores
+/// ([`crate::recovery::admit_open_call`]). Never waits for the admission lock.
+async fn admit_open_call(root: &Path) -> CallAdmission {
+    match crate::recovery::admit_open_call(root).await {
+        Ok(OpenCallAdmission::Admitted(fence)) => CallAdmission::Admitted(fence),
+        Ok(retry) => CallAdmission::Retry(retry),
+        Err(error) => CallAdmission::Refused(LoreErrorDetail::from_error(&error)),
+    }
+}
+
+/// FORK-LOCAL (Tideshift): run holding none of the call's stores, for a call `admit_open_call`
+/// did not admit ([`crate::recovery::prepare_reopen`]): waits for the admission lock, or settles
+/// local commits. A call made with `no_block` completes with `WouldBlock` where the lock is held.
+/// `Some(detail)` ends the call with `detail`; `None` opens the stores again.
+async fn reopen_after(root: &Path, outcome: OpenCallAdmission) -> Option<LoreErrorDetail> {
+    if matches!(outcome, OpenCallAdmission::Busy) && execution_context().globals().no_block() {
+        return Some(would_block());
+    }
+    crate::recovery::prepare_reopen(root, outcome)
+        .await
+        .err()
+        .map(|error| LoreErrorDetail::from_error(&error))
+}
+
 /// Remote mutations such as lock operations need worktree admission but no local write token.
+///
+/// FORK-LOCAL (Tideshift): opens the instance read-only as [`repository_call_read`] does, then
+/// takes admission without waiting while it holds the stores; where another holder has it, lets
+/// the stores go, waits, and opens again ([`crate::recovery::admit_open_call`]).
 pub async fn repository_call_mutation_read<Arg, T, F, Fut, ResT, ErrT>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
@@ -255,28 +296,77 @@ where
     F: FnOnce(Arc<RepositoryContext>, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
 {
-    let root = util::path::make_absolute_from(
-        globals.repository_path.as_str(),
-        globals.working_directory().map(Path::new),
-    )
-    .unwrap_or_else(|_| PathBuf::from(globals.repository_path.as_str()));
-    let fence = match lore_revision::repository_fence::RepositoryMutationGuard::acquire(&root).await
-    {
-        Ok(fence) => fence,
-        Err(error) => {
-            let execution = setup_execution(globals, callback);
-            let detail = LoreErrorDetail::from_error(&error);
-            return LORE_CONTEXT
-                .scope(execution, async move {
-                    execution_context().dispatcher.complete(detail).await
-                })
-                .await;
-        }
-    };
-    fence
-        .run(repository_call_read(
-            globals, callback, args, caller, command,
-        ))
+    let (repository_path, execution, attempt) =
+        match prepare_repository_call(globals, callback).await {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+
+    LORE_CONTEXT
+        .scope(
+            execution,
+            in_dispatch_attempt(attempt, async move {
+                log_command_info(&caller, &args);
+                let time_start = Instant::now();
+
+                let (detail, weak_repository) = 'call: loop {
+                    let repository = if opens_without_waiting() {
+                        match Box::pin(open_without_waiting(|| {
+                            repository::prepare_open(
+                                &repository_path,
+                                RepositoryAccess::ReadOnly,
+                                None,
+                            )
+                        }))
+                        .await
+                        {
+                            Ok(repository) => repository,
+                            Err(detail) => break 'call (detail, None),
+                        }
+                    } else {
+                        match repository::load_and_connect_with_token(
+                            &repository_path,
+                            RepositoryAccess::ReadOnly,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(repository) => repository,
+                            Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                        }
+                    };
+                    let fence = match Box::pin(admit_open_call(&repository_path)).await {
+                        CallAdmission::Admitted(fence) => fence,
+                        CallAdmission::Refused(detail) => break 'call (detail, None),
+                        CallAdmission::Retry(outcome) => {
+                            drop(repository);
+                            match Box::pin(reopen_after(&repository_path, outcome)).await {
+                                Some(detail) => break 'call (detail, None),
+                                None => continue 'call,
+                            }
+                        }
+                    };
+                    let detail = fence
+                        .run(lore_transport::with_optional_caller_operation(
+                            lore_transport::caller_operation_for_repository(repository.id),
+                            command(repository.clone(), args),
+                        ))
+                        .await;
+                    let detail = held_back_writes_outcome(
+                        &repository,
+                        LoreErrorDetail::from_result(&detail),
+                    )
+                    .await;
+                    drop(fence);
+                    break 'call (detail, Some(post_command_cleanup(repository)));
+                };
+
+                check_no_lingering_repository(weak_repository);
+
+                log_command_done(&caller, time_start);
+                execution_context().dispatcher.complete(detail).await
+            }),
+        )
         .await
 }
 
@@ -402,47 +492,32 @@ where
             Err(status) => return status,
         };
 
-    let fence =
-        // FORK-LOCAL (Tideshift): a working copy blocked by a local commit whose outcome its own
-        // anchors prove settles here, with no network. Boxed: cold, and the write futures are
-        // size-sensitive.
-        match Box::pin(crate::recovery::acquire_settling_local_commits(
-            &repository_path,
-            &execution,
-        ))
-        .await
-        {
-            Ok(fence) => fence,
-            Err(error) => {
-                let detail = LoreErrorDetail::from_error(&error);
-                return LORE_CONTEXT
-                    .scope(execution, async move {
-                        execution_context().dispatcher.complete(detail).await
-                    })
-                    .await;
-            }
-        };
-
-    fence
-        .run(LORE_CONTEXT.scope(
+    // FORK-LOCAL (Tideshift): workflow admission is taken after the stores open, without waiting
+    // ([`crate::recovery::admit_open_call`]); where another holder has it, the token and the
+    // stores are let go before waiting, and taken again.
+    LORE_CONTEXT
+        .scope(
             execution,
             in_dispatch_attempt(attempt, async move {
                 log_command_info(&caller, &args);
-                let token = if execution_context().globals().no_block() {
-                    match RepositoryWriteToken::try_acquire(&repository_path) {
-                        Some(token) => token,
-                        None => {
-                            return execution_context().dispatcher.complete(would_block()).await;
-                        }
-                    }
-                } else {
-                    RepositoryWriteToken::acquire(&repository_path).await
-                };
-                let context_token = token.share();
-
                 let time_start = Instant::now();
 
-                let (detail, weak_repository) = 'call: {
+                let (detail, weak_repository) = 'call: loop {
+                    let token = if execution_context().globals().no_block() {
+                        match RepositoryWriteToken::try_acquire(&repository_path) {
+                            Some(token) => token,
+                            None => {
+                                return execution_context()
+                                    .dispatcher
+                                    .complete(would_block())
+                                    .await;
+                            }
+                        }
+                    } else {
+                        RepositoryWriteToken::acquire(&repository_path).await
+                    };
+                    let context_token = token.share();
+
                     let repository = if opens_without_waiting() {
                         match Box::pin(open_without_waiting(|| {
                             repository::prepare_open(
@@ -473,15 +548,31 @@ where
                             Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
                         }
                     };
-                    let detail = LoreErrorDetail::from_result(
-                        &lore_transport::with_optional_caller_operation(
+                    let fence = match Box::pin(admit_open_call(&repository_path)).await {
+                        CallAdmission::Admitted(fence) => fence,
+                        CallAdmission::Refused(detail) => break 'call (detail, None),
+                        CallAdmission::Retry(outcome) => {
+                            drop(repository);
+                            drop(token);
+                            match Box::pin(reopen_after(&repository_path, outcome)).await {
+                                Some(detail) => break 'call (detail, None),
+                                None => continue 'call,
+                            }
+                        }
+                    };
+                    let detail = fence
+                        .run(lore_transport::with_optional_caller_operation(
                             lore_transport::caller_operation_for_repository(repository.id),
                             command(repository.clone(), token, args),
-                        )
-                        .await,
-                    );
-                    let detail = held_back_writes_outcome(&repository, detail).await;
-                    (detail, Some(post_command_cleanup(repository)))
+                        ))
+                        .await;
+                    let detail = held_back_writes_outcome(
+                        &repository,
+                        LoreErrorDetail::from_result(&detail),
+                    )
+                    .await;
+                    drop(fence);
+                    break 'call (detail, Some(post_command_cleanup(repository)));
                 };
 
                 check_no_lingering_repository(weak_repository);
@@ -489,7 +580,7 @@ where
                 log_command_done(&caller, time_start);
                 execution_context().dispatcher.complete(detail).await
             }),
-        ))
+        )
         .await
 }
 
@@ -522,72 +613,76 @@ where
             Err(err) => return Err(err),
         };
 
-    let fence =
-        // FORK-LOCAL (Tideshift): a working copy blocked by a local commit whose outcome its own
-        // anchors prove settles here, with no network. Boxed: cold, and the write futures are
-        // size-sensitive.
-        match Box::pin(crate::recovery::acquire_settling_local_commits(
-            &repository_path,
-            &execution,
-        ))
-        .await
-        {
-            Ok(fence) => fence,
-            Err(error) => {
-                let err = ErrT::from(RepositoryError::from(InvalidArguments {
-                    reason: error.to_string(),
-                }));
-                let detail = LoreErrorDetail::from_error(&err);
-                LORE_CONTEXT
-                    .scope(execution, async move {
-                        let _ = execution_context().dispatcher.complete(detail).await;
-                    })
-                    .await;
-                return Err(err);
-            }
-        };
+    // FORK-LOCAL (Tideshift): workflow admission is taken after the stores open, without waiting,
+    // as [`repository_call_write`] takes it. An admission refusal is reported as an
+    // `InvalidArguments` repository error, as before.
+    let refused = |error: lore_transport::ProtocolError| {
+        ErrT::from(RepositoryError::from(InvalidArguments {
+            reason: error.to_string(),
+        }))
+    };
 
-    let token = RepositoryWriteToken::acquire(&repository_path).await;
-    let context_token = token.share();
-
-    fence
-        .run(LORE_CONTEXT.scope(
+    LORE_CONTEXT
+        .scope(
             execution,
             in_dispatch_attempt(attempt, async move {
                 log_command_info(&caller, &args);
                 let time_start = Instant::now();
 
                 let mut weak_repository = None;
-                let result = match repository::load_and_connect_with_token(
-                    &repository_path,
-                    RepositoryAccess::ReadWrite,
-                    Some(context_token),
-                )
-                .await
-                {
-                    Ok(repository) => {
-                        let result = lore_transport::with_optional_caller_operation(
+                let result = 'call: loop {
+                    let token = RepositoryWriteToken::acquire(&repository_path).await;
+                    let context_token = token.share();
+                    let repository = match repository::load_and_connect_with_token(
+                        &repository_path,
+                        RepositoryAccess::ReadWrite,
+                        Some(context_token),
+                    )
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(err) => break 'call Err(ErrT::from(err)),
+                    };
+                    let fence =
+                        match Box::pin(crate::recovery::admit_open_call(&repository_path)).await {
+                            Ok(OpenCallAdmission::Admitted(fence)) => fence,
+                            Ok(outcome) => {
+                                drop(repository);
+                                drop(token);
+                                match Box::pin(crate::recovery::prepare_reopen(
+                                    &repository_path,
+                                    outcome,
+                                ))
+                                .await
+                                {
+                                    Ok(()) => continue 'call,
+                                    Err(error) => break 'call Err(refused(error)),
+                                }
+                            }
+                            Err(error) => break 'call Err(refused(error)),
+                        };
+                    let result = fence
+                        .run(lore_transport::with_optional_caller_operation(
                             lore_transport::caller_operation_for_repository(repository.id),
                             command(repository.clone(), token, args),
-                        )
+                        ))
                         .await;
-                        // As upstream's `held_back_writes_outcome`: a failed command keeps its own
-                        // error and only logs a failed flush; a successful one reports the flush's.
-                        let options = execution_context().globals().flush_options();
-                        let result = match result {
-                            Err(err) => {
-                                repository.flush_held_back_after_failure(options).await;
-                                Err(err)
-                            }
-                            Ok(value) => match repository.flush_held_back(options).await {
-                                Ok(()) => Ok(value),
-                                Err(err) => Err(ErrT::from(err)),
-                            },
-                        };
-                        weak_repository = Some(post_command_cleanup(repository));
-                        result
-                    }
-                    Err(err) => Err(ErrT::from(err)),
+                    // As upstream's `held_back_writes_outcome`: a failed command keeps its own
+                    // error and only logs a failed flush; a successful one reports the flush's.
+                    let options = execution_context().globals().flush_options();
+                    let result = match result {
+                        Err(err) => {
+                            repository.flush_held_back_after_failure(options).await;
+                            Err(err)
+                        }
+                        Ok(value) => match repository.flush_held_back(options).await {
+                            Ok(()) => Ok(value),
+                            Err(err) => Err(ErrT::from(err)),
+                        },
+                    };
+                    drop(fence);
+                    weak_repository = Some(post_command_cleanup(repository));
+                    break 'call result;
                 };
 
                 check_no_lingering_repository(weak_repository);
@@ -600,7 +695,7 @@ where
                 let _ = execution_context().dispatcher.complete(detail).await;
                 result
             }),
-        ))
+        )
         .await
 }
 
@@ -644,30 +739,10 @@ where
         };
 
     // FORK-LOCAL (Tideshift): the fork layers of [`repository_call_write`] (mutation fence,
-    // caller attempt scope, caller operation), repeated here as upstream repeats its body.
-    let fence =
-        // FORK-LOCAL (Tideshift): a working copy blocked by a local commit whose outcome its own
-        // anchors prove settles here, with no network. Boxed: cold, and the write futures are
-        // size-sensitive.
-        match Box::pin(crate::recovery::acquire_settling_local_commits(
-            &repository_path,
-            &execution,
-        ))
-        .await
-        {
-            Ok(fence) => fence,
-            Err(error) => {
-                let detail = LoreErrorDetail::from_error(&error);
-                return LORE_CONTEXT
-                    .scope(execution, async move {
-                        execution_context().dispatcher.complete(detail).await
-                    })
-                    .await;
-            }
-        };
-
-    fence
-        .run(LORE_CONTEXT.scope(
+    // caller attempt scope, caller operation), repeated here as upstream repeats its body. The
+    // fence is taken in the locked step, after the stores open.
+    LORE_CONTEXT
+        .scope(
             execution,
             in_dispatch_attempt(attempt, async move {
                 log_command_info(&caller, &args);
@@ -702,8 +777,8 @@ where
                         Err(err) => break 'call LoreErrorDetail::from_error(&err),
                     };
 
-                    let token = RepositoryWriteToken::acquire(&repository_path).await;
-                    let (detail, weak_repository) = 'locked: {
+                    let (detail, weak_repository) = 'locked: loop {
+                        let token = RepositoryWriteToken::acquire(&repository_path).await;
                         let context_token = token.share();
                         let repository = match repository::load_and_connect_exclusive(
                             &repository_path,
@@ -718,15 +793,35 @@ where
                                 break 'locked (LoreErrorDetail::from_error(&err), None);
                             }
                         };
-                        let detail = LoreErrorDetail::from_result(
-                            &lore_transport::with_optional_caller_operation(
+                        // FORK-LOCAL (Tideshift): workflow admission after the stores open, as
+                        // [`repository_call_write`] takes it. The plan is kept across a retry. Its
+                        // write token is always waited for, but busy admission still completes a
+                        // call made with `no_block` with `WouldBlock`.
+                        let fence = match Box::pin(admit_open_call(&repository_path)).await {
+                            CallAdmission::Admitted(fence) => fence,
+                            CallAdmission::Refused(detail) => break 'locked (detail, None),
+                            CallAdmission::Retry(outcome) => {
+                                drop(repository);
+                                drop(token);
+                                match Box::pin(reopen_after(&repository_path, outcome)).await {
+                                    Some(detail) => break 'locked (detail, None),
+                                    None => continue 'locked,
+                                }
+                            }
+                        };
+                        let detail = fence
+                            .run(lore_transport::with_optional_caller_operation(
                                 lore_transport::caller_operation_for_repository(repository.id),
                                 command(repository.clone(), token, &plan),
-                            )
-                            .await,
-                        );
-                        let detail = held_back_writes_outcome(&repository, detail).await;
-                        (detail, Some(post_command_cleanup(repository)))
+                            ))
+                            .await;
+                        let detail = held_back_writes_outcome(
+                            &repository,
+                            LoreErrorDetail::from_result(&detail),
+                        )
+                        .await;
+                        drop(fence);
+                        break 'locked (detail, Some(post_command_cleanup(repository)));
                     };
                     check_no_lingering_repository(weak_repository);
 
@@ -737,7 +832,7 @@ where
                 log_command_done(&caller, time_start);
                 execution_context().dispatcher.complete(detail).await
             }),
-        ))
+        )
         .await
 }
 

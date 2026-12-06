@@ -18,6 +18,11 @@ use crate::attempt_store::RepositoryAttemptStore;
 /// Stable before and after repository initialization; never part of repository content.
 pub const WORKFLOW_DIRECTORY: &str = ".lore-workflow";
 
+/// The admission lock in [`WORKFLOW_DIRECTORY`]. Lock order (FORK-LOCAL, Tideshift): a call takes
+/// it only after its stores are open, and never waits for it while holding them; a managed
+/// workflow or recovery takes it first and opens stores inside it.
+const ADMISSION_LOCK: &str = "workflow-admission";
+
 pub fn is_workflow_path(path: &str) -> bool {
     path.split(['/', '\\']).any(|part| {
         part.eq_ignore_ascii_case(WORKFLOW_DIRECTORY)
@@ -179,7 +184,68 @@ impl RepositoryMutationGuard {
         Self::open(root, true).await
     }
 
-    async fn open(root: &Path, recovery: bool) -> Result<Self, ProtocolError> {
+    /// FORK-LOCAL (Tideshift): [`Self::recover`] without waiting: `None` while another holder,
+    /// another process or another task of this one, has the admission lock. Runs no blocker
+    /// check; [`Self::check_admission`] does. For a call that already holds its stores: it must
+    /// never wait for admission while holding them, as a workflow holding admission may be
+    /// waiting for those stores.
+    pub async fn try_recover(root: &Path) -> Result<Option<Self>, ProtocolError> {
+        let (root, dot, nested) = Self::locate(root).await?;
+        let lock = if nested {
+            None
+        } else {
+            // The lock file `acquire_file_lock` takes, opened with the same retry.
+            let path = FSLock::lock_file_of(dot.join(ADMISSION_LOCK))
+                .map_err(|error| ProtocolError::internal(error.to_string()))?;
+            match FSLock::try_acquire_exact_path(&path)
+                .await
+                .map_err(|error| ProtocolError::internal(error.to_string()))?
+            {
+                Some(lock) => Some(lock),
+                None => return Ok(None),
+            }
+        };
+        Ok(Some(Self::with_lock(root, dot, lock)))
+    }
+
+    /// FORK-LOCAL (Tideshift): waits until no other holder has the admission lock, then lets it
+    /// go at once. Holds nothing else meanwhile, so a holder waiting for stores is never kept out.
+    pub async fn wait_for_admission(root: &Path) -> Result<(), ProtocolError> {
+        let (_, dot, nested) = Self::locate(root).await?;
+        if !nested {
+            drop(
+                FSLock::acquire_file_lock(dot.join(ADMISSION_LOCK), false)
+                    .await
+                    .map_err(|error| ProtocolError::internal(error.to_string()))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// FORK-LOCAL (Tideshift): the blocker check [`Self::acquire`] runs, for a guard from
+    /// [`Self::try_recover`]. Passes inside a running workflow, as a nested `acquire` does.
+    pub async fn check_admission(&self) -> Result<(), ProtocolError> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        if blocks_admission(&self.store).await? {
+            return Err(
+                admission_refusal(&self.store, "repository has an unresolved workflow").await,
+            );
+        }
+        for (_, legacy) in &self.legacy_stores {
+            if blocks_admission(legacy).await? {
+                return Err(
+                    admission_refusal(legacy, "repository has unresolved legacy attempts").await,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The canonical root, its workflow directory (created), and whether a workflow on that root
+    /// is running in this task.
+    async fn locate(root: &Path) -> Result<(PathBuf, PathBuf, bool), ProtocolError> {
         let root = std::fs::canonicalize(root)
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
         let dot = root.join(WORKFLOW_DIRECTORY);
@@ -187,15 +253,28 @@ impl RepositoryMutationGuard {
         let nested = ACTIVE_WORKTREE
             .try_with(|active| active == &root)
             .unwrap_or(false);
+        Ok((root, dot, nested))
+    }
+
+    async fn open(root: &Path, recovery: bool) -> Result<Self, ProtocolError> {
+        let (root, dot, nested) = Self::locate(root).await?;
         let lock = if nested {
             None
         } else {
             Some(
-                FSLock::acquire_file_lock(dot.join("workflow-admission"), false)
+                FSLock::acquire_file_lock(dot.join(ADMISSION_LOCK), false)
                     .await
                     .map_err(|error| ProtocolError::internal(error.to_string()))?,
             )
         };
+        let guard = Self::with_lock(root, dot, lock);
+        if !nested && !recovery {
+            guard.check_admission().await?;
+        }
+        Ok(guard)
+    }
+
+    fn with_lock(root: PathBuf, dot: PathBuf, lock: Option<FSLock>) -> Self {
         let store = Arc::new(RepositoryAttemptStore::in_directory(dot));
         // Discover existing legacy evidence while holding the same admission lock.
         // Recovery must see every store that ordinary admission consults.
@@ -211,26 +290,12 @@ impl RepositoryMutationGuard {
                 })
             })
             .collect();
-        if !nested && !recovery && blocks_admission(&store).await? {
-            return Err(admission_refusal(&store, "repository has an unresolved workflow").await);
-        }
-        if !nested && !recovery {
-            for (_, legacy) in &legacy_stores {
-                if blocks_admission(legacy).await? {
-                    return Err(admission_refusal(
-                        legacy,
-                        "repository has unresolved legacy attempts",
-                    )
-                    .await);
-                }
-            }
-        }
-        Ok(Self {
+        Self {
             root,
             lock,
             store,
             legacy_stores,
-        })
+        }
     }
 
     /// Settles what needs no server answer in every admission store (see

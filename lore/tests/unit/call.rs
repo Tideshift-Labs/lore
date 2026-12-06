@@ -1377,3 +1377,271 @@ async fn an_exclusive_call_ignores_the_no_block_option() {
     assert!(waiting, "the call waits at the store's flock");
     assert_eq!(call.await.expect("join"), 0);
 }
+
+// FORK-LOCAL (Tideshift): workflow admission is taken after a call's stores open, never waited for
+// while they are held (the R2 cross-process deadlock). Exclusion between non-nested writers holds.
+
+/// The calls that take workflow admission.
+#[derive(Clone, Copy, Debug)]
+enum Admitted {
+    Write,
+    WriteResult,
+    ExclusivePlanned,
+    MutationRead,
+}
+
+const ADMITTED: [Admitted; 4] = [
+    Admitted::Write,
+    Admitted::WriteResult,
+    Admitted::ExclusivePlanned,
+    Admitted::MutationRead,
+];
+
+/// Runs one call of kind `which` on `globals`, its command setting `ran`; the call's status.
+async fn admitted_call(
+    which: Admitted,
+    globals: LoreGlobalArgs,
+    callback: lore::interface::LoreEventCallback,
+    ran: Arc<std::sync::atomic::AtomicBool>,
+) -> i32 {
+    use std::sync::atomic::Ordering;
+    match which {
+        Admitted::Write => {
+            repository_call_write(
+                globals,
+                callback,
+                (),
+                "admitted_write",
+                move |_repository, _token, ()| async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok::<(), SampleError>(())
+                },
+            )
+            .await
+        }
+        Admitted::WriteResult => {
+            let result = repository_call_write_result(
+                globals,
+                callback,
+                (),
+                "admitted_write_result",
+                move |_repository, _token, ()| async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok::<(), RepositoryError>(())
+                },
+            )
+            .await;
+            match result {
+                Ok(()) => 0,
+                Err(error) => lore_error_set::FfiError::ffi_code(&error),
+            }
+        }
+        Admitted::ExclusivePlanned => {
+            repository_call_exclusive_planned(
+                globals,
+                callback,
+                (),
+                "admitted_exclusive",
+                |_repository, ()| async move { Ok::<Option<()>, SampleError>(Some(())) },
+                async move |_repository, _token, _plan: &()| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok::<(), SampleError>(())
+                },
+                |()| async {},
+            )
+            .await
+        }
+        Admitted::MutationRead => {
+            repository_call_mutation_read(
+                globals,
+                callback,
+                (),
+                "admitted_mutation_read",
+                move |_repository, ()| async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok::<(), SampleError>(())
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// While another holder has the working copy's admission, a non-nested call does not run its
+/// command: it runs once the holder drops, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_runs_its_command_only_after_the_admission_holder_drops() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    for which in ADMITTED {
+        let root = lore_base::test_util::TempDir::new("lore-call-admission-order-");
+        new_local_repository(&root).await;
+        let holder = lore_revision::repository_fence::RepositoryMutationGuard::acquire(&root)
+            .await
+            .expect("admission is free");
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = {
+            let (globals, ran) = (globals_at(&root), ran.clone());
+            lore_base::lore_spawn!(async move { admitted_call(which, globals, None, ran).await })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !ran.load(Ordering::SeqCst) && !call.is_finished(),
+            "{which:?}: the command ran, or the call ended, while the holder had admission"
+        );
+
+        drop(holder);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .unwrap_or_else(|_| panic!("{which:?}: the call never ran after the holder dropped"))
+            .expect("join");
+        assert_eq!(status, 0, "{which:?}");
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "{which:?}: runs after the holder"
+        );
+    }
+}
+
+/// A call made with `no_block` completes with `WouldBlock` where another holder has admission,
+/// without running its command or keeping its write token, and succeeds once the holder drops.
+#[tokio::test]
+async fn a_no_block_call_completes_with_would_block_while_another_holder_has_admission() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    for which in [
+        Admitted::Write,
+        Admitted::ExclusivePlanned,
+        Admitted::MutationRead,
+    ] {
+        let root = lore_base::test_util::TempDir::new("lore-call-admission-no-block-");
+        new_local_repository(&root).await;
+        let holder = lore_revision::repository_fence::RepositoryMutationGuard::acquire(&root)
+            .await
+            .expect("admission is free");
+        let ran = Arc::new(AtomicBool::new(false));
+
+        let (sink, callback) = recording_callback();
+        let call = admitted_call(which, no_block_globals_at(&root), callback, ran.clone());
+        assert_eq!(
+            completes_promptly(&sink, call).await.0,
+            would_block(),
+            "{which:?}"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "{which:?}: the command ran");
+        assert!(
+            lore_revision::repository::RepositoryWriteToken::try_acquire(&root).is_some(),
+            "{which:?}: the refused call kept the write token"
+        );
+
+        drop(holder);
+        let call = admitted_call(which, no_block_globals_at(&root), None, ran.clone());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), call)
+                .await
+                .expect("the retry completes"),
+            0,
+            "{which:?}"
+        );
+        assert!(ran.load(Ordering::SeqCst), "{which:?}");
+    }
+}
+
+/// A call waiting for another holder's admission holds neither its write token nor its stores, so
+/// the holder's own nested write completes, and another process can take the stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waiting_for_admission_holds_neither_the_write_token_nor_the_stores() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    for which in ADMITTED {
+        let root = lore_base::test_util::TempDir::new("lore-call-admission-no-hold-");
+        new_local_repository(&root).await;
+        let holder = lore_revision::repository_fence::RepositoryMutationGuard::acquire(&root)
+            .await
+            .expect("admission is free");
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = {
+            let (globals, ran) = (globals_at(&root), ran.clone());
+            lore_base::lore_spawn!(async move { admitted_call(which, globals, None, ran).await })
+        };
+        // Long enough for the call to open its stores and find admission busy.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!call.is_finished(), "{which:?}");
+
+        // Another process could take the immutable store now.
+        drop(hold_immutable_store_elsewhere(&root).await);
+
+        // The holder's nested write needs the write token and the stores.
+        let nested_ran = Arc::new(AtomicBool::new(false));
+        let nested = holder.run(admitted_call(
+            Admitted::Write,
+            globals_at(&root),
+            None,
+            nested_ran.clone(),
+        ));
+        let nested = tokio::time::timeout(std::time::Duration::from_secs(10), nested)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{which:?}: the nested write waited on a call that waits for admission")
+            });
+        assert_eq!(nested, 0, "{which:?}");
+        assert!(nested_ran.load(Ordering::SeqCst));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "{which:?}: ran under the holder"
+        );
+
+        drop(holder);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .expect("the call runs once the holder drops")
+            .expect("join");
+        assert_eq!(status, 0, "{which:?}");
+        assert!(ran.load(Ordering::SeqCst), "{which:?}");
+    }
+}
+
+/// Two non-nested calls are never both admitted: concurrent mutation reads (which share the store)
+/// run their commands one at a time, and all finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_non_nested_calls_are_admitted_one_at_a_time() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    let root = lore_base::test_util::TempDir::new("lore-call-admission-exclusive-");
+    new_local_repository(&root).await;
+    let (inside, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let calls: Vec<_> = (0..4)
+        .map(|_| {
+            let (globals, inside, peak) = (globals_at(&root), inside.clone(), peak.clone());
+            lore_base::lore_spawn!(async move {
+                repository_call_mutation_read(
+                    globals,
+                    None,
+                    (),
+                    "admitted_concurrent",
+                    move |_repository, ()| async move {
+                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<(), SampleError>(())
+                    },
+                )
+                .await
+            })
+        })
+        .collect();
+    for call in calls {
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+            .await
+            .expect("every call finishes")
+            .expect("join");
+        assert_eq!(status, 0);
+    }
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "two calls ran their commands together"
+    );
+}
