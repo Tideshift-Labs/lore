@@ -130,6 +130,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # idempotency-key.json conformance fixture once the docs lane lands it.
 serde_json = { workspace = true }
 lore-object-dispatch = { path = "../lore-object-dispatch" }
+# `tests/mutable_store.rs` runs the shared `lore_storage::mutable_conformance` suite, which
+# `lore-storage` compiles only under `test-util`.
+lore-storage = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 # `src/s3_sdk/clients.rs`'s carried retry-clamp log tests. A crate-level version: the workspace
 # dropped this entry in upstream v0.15.0.
