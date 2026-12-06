@@ -1,6 +1,6 @@
 # Copyright 2026 Tideshift Labs
 # SPDX-License-Identifier: MIT
-# CD-6 real SDK retry proof against an owned TLS PostgreSQL fixture.
+# CD-6 governed single-attempt transport proof against an owned TLS PostgreSQL fixture and a local stub S3.
 # -PostgresImage defaults to postgres:18; its tag must name 16 or 18 and the server must report that major.
 [CmdletBinding()]
 param([switch]$KeepOnFailure, [string]$PostgresImage = 'postgres:18')
@@ -18,8 +18,9 @@ $envNames = @('LORE_TEST_RETRY_PG_URL', 'LORE_TEST_RETRY_RUNTIME_URL', 'LORE_TES
 $prior = @{}
 foreach ($name in $envNames) { $prior[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $testPrefix = 'store::fragment_transport::tests::'
-$ordinaryTest = "${testPrefix}resolved_sdk_retries_are_rejected_before_any_http_request"
-$liveTest = "${testPrefix}real_sdk_hidden_retry_is_counted_and_closes_the_governed_ledger"
+$liveTest = "${testPrefix}governed_transport_never_resends_and_maps_every_operation"
+$ordinaryCount = 6
+$jobs = if ($env:LORE_TEST_CARGO_JOBS) { $env:LORE_TEST_CARGO_JOBS } else { '4' }
 function Invoke-Checked {
  param([string]$Command, [string[]]$Arguments)
  & $Command @Arguments
@@ -32,18 +33,16 @@ function Invoke-Sql {
 try {
  Push-Location $loreRoot
  try {
-  $catalog = & cargo test -p lore-postgres --lib -j 4 -- --list 2>&1 | Out-String
+  $catalog = & cargo test -p lore-postgres --lib -j $jobs -- --list 2>&1 | Out-String
   $catalogExit = $LASTEXITCODE
-  foreach ($test in @($ordinaryTest, $liveTest)) {
-   if ($catalogExit -ne 0 -or $catalog -notmatch "(?m)^$([regex]::Escape($test)): test\r?$") { throw "required retry test absent; no fixture created`n$catalog" }
-  }
+  if ($catalogExit -ne 0 -or $catalog -notmatch "(?m)^$([regex]::Escape($liveTest)): test\r?$") { throw "required live transport test absent; no fixture created`n$catalog" }
   $listed = @([regex]::Matches($catalog, '(?m)^(store::fragment_transport::tests::[^\r\n]+): test\r?$') | ForEach-Object { $_.Groups[1].Value })
-  if ($listed.Count -ne 2 -or @(Compare-Object @($ordinaryTest, $liveTest) $listed).Count -ne 0) { throw "retry test inventory differs from runner; no fixture created`n$catalog" }
-  Invoke-Checked cargo @('build', '-p', 'lore-object-dispatch', '--bin', 'cell-schema-install', '--bin', 'cell-budget-configure', '-j', '4')
-  $ordinary = & cargo test -p lore-postgres --lib -j 4 -- --exact $ordinaryTest --nocapture 2>&1 | Out-String
+  if ($listed.Count -ne ($ordinaryCount + 1)) { throw "transport test inventory differs from runner ($($listed.Count) listed, expected $($ordinaryCount + 1)); no fixture created`n$catalog" }
+  Invoke-Checked cargo @('build', '-p', 'lore-object-dispatch', '--bin', 'cell-schema-install', '--bin', 'cell-budget-configure', '-j', $jobs)
+  $ordinary = & cargo test -p lore-postgres --lib -j $jobs -- "${testPrefix}" --nocapture 2>&1 | Out-String
   $ordinaryExit = $LASTEXITCODE
   Write-Host $ordinary
-  if ($ordinaryExit -ne 0 -or $ordinary -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'constructor test did not pass exactly once' }
+  if ($ordinaryExit -ne 0 -or $ordinary -notmatch "test result: ok\. $ordinaryCount passed; 0 failed; 1 ignored;") { throw 'constructor tests did not pass' }
  } finally { Pop-Location }
  if (-not $fixtureRoot.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'fixture path escaped temporary root' }
  New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
@@ -136,13 +135,13 @@ try {
   Invoke-Checked cargo @('run', '-p', 'lore-object-dispatch', '--bin', 'cell-schema-install', '--', 'install')
   Invoke-Checked cargo @('run', '-p', 'lore-object-dispatch', '--bin', 'cell-budget-configure', '--', 'publish', $budgetPath)
   Invoke-Checked cargo @('run', '-p', 'lore-object-dispatch', '--bin', 'cell-budget-configure', '--', 'verify', $budgetPath)
-  $output = & cargo test -p lore-postgres --lib -j 4 -- --ignored --exact $liveTest --test-threads=1 --nocapture 2>&1 | Out-String
+  $output = & cargo test -p lore-postgres --lib -j $jobs -- --ignored --exact $liveTest --test-threads=1 --nocapture 2>&1 | Out-String
   $testExit = $LASTEXITCODE
  } finally { Pop-Location }
  Write-Host $output
- if ($testExit -ne 0 -or $output -notmatch '(?m)^running 1 test\r?$' -or $output -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'live retry proof did not pass exactly once' }
+ if ($testExit -ne 0 -or $output -notmatch '(?m)^running 1 test\r?$' -or $output -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'live governed transport proof did not pass exactly once' }
  $passed = $true
- Write-Host '2 passed; 0 failed; 0 skipped. Constructor rejection and real hidden retry ledger closure.'
+ Write-Host "$ordinaryCount constructor tests and the live governed matrix passed; 0 failed; 0 skipped."
 } finally {
  foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name, $prior[$name], 'Process') }
  if ($started -and ($passed -or -not $KeepOnFailure)) {

@@ -29,44 +29,38 @@
 
 #![allow(dead_code)]
 
-use std::time::Duration;
-
-use lore_postgres::s3_sdk::clients::AwsClientBuilder;
-use lore_postgres::s3_sdk::clients::HttpClientSettings;
-use lore_postgres::s3_sdk::clients::TimeoutConfig;
-use lore_postgres::s3_sdk::s3::S3Impl;
+use lore_aws::s3::S3Impl;
+use lore_postgres::store::immutable_store::ObjectStoreSettings;
 use uuid::Uuid;
 
 use super::env::ObjectStoreEnv;
 
-/// Build an S3 client against the case's endpoint, path-style addressed the way
+#[path = "../support/sdk_admin.rs"]
+mod sdk_admin;
+
+/// Build the native byte client against the case's endpoint, path-style addressed the way
 /// `MinIO` needs.
 pub async fn s3_client(env: &ObjectStoreEnv) -> S3Impl {
-    let builder = Box::pin(
-        AwsClientBuilder::builder()
-            .with_http_settings(&HttpClientSettings::default())
-            .maybe_endpoint(Some(env.endpoint.clone()))
-            .maybe_region(Some(env.region.clone()))
-            .with_timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(30))
-                    .build(),
-            )
-            .build_config(),
-    )
-    .await
-    .with_slow_operation_threshold(u64::MAX)
-    .s3_with_path_style(true);
-
-    Box::pin(builder.build())
+    let object = ObjectStoreSettings {
+        bucket: String::new(),
+        endpoint_url: Some(env.endpoint.clone()),
+        region: Some(env.region.clone()),
+        force_path_style: true,
+        slow_operation_threshold_millis: u64::MAX,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
+    };
+    lore_postgres::s3_native::build_native_s3(&object)
         .await
         .expect("build the case's S3 client")
+        .s3
 }
-
 /// One case's owned bucket.
 pub struct CaseBucket {
     name: String,
     s3: S3Impl,
+    /// Bucket administration and listing: the native client has no such calls.
+    admin: aws_sdk_s3::Client,
     released: bool,
 }
 
@@ -107,7 +101,8 @@ impl CaseBucket {
             "minted bucket name must satisfy S3 naming, got {name:?}"
         );
         let s3 = s3_client(env).await;
-        s3.sdk_client()
+        let admin = sdk_admin::admin_client(&env.endpoint, &env.region).await;
+        admin
             .create_bucket()
             .bucket(&name)
             .send()
@@ -119,6 +114,7 @@ impl CaseBucket {
         Self {
             name,
             s3,
+            admin,
             released: false,
         }
     }
@@ -140,8 +136,7 @@ impl CaseBucket {
     /// store method returned.
     pub async fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
-            .s3
-            .sdk_client()
+            .admin
             .list_objects_v2()
             .bucket(&self.name)
             .send()
@@ -159,8 +154,7 @@ impl CaseBucket {
     pub async fn release(mut self) {
         let keys = self.keys().await;
         for key in &keys {
-            self.s3
-                .sdk_client()
+            self.admin
                 .delete_object()
                 .bucket(&self.name)
                 .key(key)
@@ -173,8 +167,7 @@ impl CaseBucket {
                     )
                 });
         }
-        self.s3
-            .sdk_client()
+        self.admin
             .delete_bucket()
             .bucket(&self.name)
             .send()

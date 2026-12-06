@@ -105,7 +105,11 @@ libc = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
+# Test fixtures only: the clean-init fixtures create and inspect buckets with the AWS SDK, which the
+# native `lore-aws` client has no calls for. `lore-postgres` itself carries no SDK dependency.
+aws-config = { version = "1.8.12", default-features = false, features = ["rt-tokio"] }
 aws-sdk-s3 = { version = "1.121.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.1.1", default-features = false, features = ["rustls-ring"] }
 # The unit-test binary's store policies, set before the harness starts; see tests/unit/main.rs.
 ctor = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }

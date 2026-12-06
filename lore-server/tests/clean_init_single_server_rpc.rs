@@ -383,7 +383,6 @@ async fn run_case(v0: bool, refusal: u8) {
         // publication and its Applied receipt remain authoritative.
         fixture
             .s3
-            .sdk_client()
             .delete_object()
             .bucket(&fixture.bucket)
             .key(&key)
@@ -393,7 +392,6 @@ async fn run_case(v0: bool, refusal: u8) {
         assert!(
             fixture
                 .s3
-                .sdk_client()
                 .get_object()
                 .bucket(&fixture.bucket)
                 .key(&key)

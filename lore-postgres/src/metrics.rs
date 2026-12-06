@@ -5,7 +5,7 @@
 //! Mirrors `lore-aws`'s instrumentation shape: one operation-latency histogram
 //! per store, plus gauges for connection-pool saturation so cell operators can
 //! see when the pool is the bottleneck (the AWS stores never expose this because
-//! the SDK pools internally; deadpool does not, so we surface it). Tracing spans
+//! their S3 client pools internally; deadpool does not, so we surface it). Tracing spans
 //! on the public store methods (added with `#[tracing::instrument]`) carry per-op
 //! timing + structured fields into the trace pipeline; these metrics feed the
 //! OTLP metric pipeline.

@@ -318,18 +318,13 @@ impl Fixture {
             .unwrap(),
         );
         let stage = WriteBehindStage::open(settings).unwrap();
-        let s3_config = aws_sdk_s3::config::Builder::new()
-            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .build();
+        let (s3, object) =
+            crate::store::immutable_store::unreached_test_s3("unused-test-transport").await;
         let store = PostgresImmutableStore {
             pool: crate::pool::build_pool(&url, 4, &TlsConfig::default()).unwrap(),
-            s3: S3Impl::new(
-                aws_sdk_s3::Client::from_conf(s3_config),
-                Duration::from_secs(30),
-                None,
-            ),
-            bucket: "unused-test-transport".into(),
+            s3,
+            bucket: object.bucket.clone(),
+            object,
             instruments: crate::metrics::Instruments::new("adapter-test"),
             fragment_route: FragmentLifecycleRoute::Legacy,
             staged_epoch_cleanup: None,
@@ -446,7 +441,7 @@ fn payload() -> Bytes {
 fn remote(fragment: Fragment, bytes: &[u8]) -> FragmentGetResponse {
     FragmentGetResponse::Found {
         bytes: bytes.to_vec(),
-        metadata: to_object_metadata(&fragment).into_iter().collect(),
+        metadata: to_pairs(&to_object_metadata(&fragment)),
     }
 }
 

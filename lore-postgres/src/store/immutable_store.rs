@@ -6,8 +6,8 @@
 //! Spaces or `MinIO`). Postgres holds associations, mutable lifecycle state, and a rebuildable
 //! metering projection.
 //!
-//! The byte path is the AWS SDK S3 client in [`crate::s3_sdk`] (copied from `lore-aws` when
-//! upstream v0.15.0 dropped the SDK there), and the object-metadata encoding is `lore-aws`'s.
+//! The byte path is `lore-aws`'s native S3 client through [`crate::s3_native`], under that
+//! module's retry ladder, and the object-metadata encoding is `lore-aws`'s.
 //! Postgres replaces only the coordination records that the AWS backend keeps in `DynamoDB`:
 //!
 //! - `lore_fragments` — one row per `(hash, repository, context)` *association*.
@@ -24,7 +24,6 @@
 //! `lore-aws` features that are out of scope for this crate (CR-007 §"Out of
 //! scope": the byte target is just "an S3-compatible store").
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,14 +33,12 @@ use std::time::SystemTime;
 pub mod fragment_write_behind;
 
 use async_trait::async_trait;
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::operation::head_object::HeadObjectError;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-use aws_smithy_types::retry::RetryConfig;
 use bytes::Bytes;
 use bytes::BytesMut;
 use deadpool_postgres::PoolError;
+use lore_aws::aws_error::AwsError;
+use lore_aws::s3::S3Error;
+use lore_aws::s3::S3Impl;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -110,16 +107,16 @@ use crate::domain::fragments::coordinator::DirectWriteKind;
 use crate::domain::fragments::decodable_encoding;
 use crate::domain::fragments::read_fragment_write_capability;
 use crate::pool::Pool;
-use crate::s3_sdk::aws_error::AwsError;
-use crate::s3_sdk::aws_error::is_retryable_sdk_error;
-use crate::s3_sdk::clients::AwsClientBuilder;
-use crate::s3_sdk::clients::HttpClientSettings;
-use crate::s3_sdk::clients::TimeoutConfig;
-use crate::s3_sdk::object_metadata::ObjectMetadataError;
-use crate::s3_sdk::object_metadata::PAYLOAD_FLAGS;
-use crate::s3_sdk::object_metadata::from_object_metadata;
-use crate::s3_sdk::object_metadata::to_object_metadata;
-use crate::s3_sdk::s3::S3Impl;
+use crate::s3_native::classify::is_get_not_found;
+use crate::s3_native::classify::is_head_not_found;
+use crate::s3_native::ladder::is_slow_down;
+use crate::s3_native::ladder::with_backoff;
+use crate::s3_native::metadata::ObjectMetadataError;
+use crate::s3_native::metadata::PAYLOAD_FLAGS;
+use crate::s3_native::metadata::from_object_metadata;
+use crate::s3_native::metadata::from_pairs;
+use crate::s3_native::metadata::to_object_metadata;
+use crate::s3_native::metadata::to_pairs;
 use crate::store::write_behind::AdmissionSnapshot;
 use crate::store::write_behind::StageAttempt;
 use crate::store::write_behind::StagedRead;
@@ -230,18 +227,16 @@ pub trait StagedEpochCleanup: Send + Sync {
     async fn purge_exact(&self, target: &FragmentPurgeTarget) -> Result<(), StoreError>;
 }
 
-/// Closed configuration refusals from the retry-disabled physical S3 adapter.
+/// Closed configuration refusals from the single-attempt physical S3 adapter.
 ///
 /// These are startup classifications, not provider outcomes. No variant
-/// carries a credential, endpoint, bucket, region, or SDK configuration value.
+/// carries a credential, endpoint, bucket, region, or client configuration value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PostgresFragmentTransportConfigError {
-    #[error("fragment provider S3 client has no resolved retry configuration")]
-    MissingRetryConfiguration,
-    #[error("fragment provider S3 client automatic retry is not disabled")]
-    RetryEnabled,
-    #[error("fragment provider S3 client has no trustworthy resolved region")]
-    MissingResolvedRegion,
+    #[error("fragment provider S3 client is bound to a different bucket than its target")]
+    BucketMismatch,
+    #[error("fragment provider S3 client has an invalid signing region")]
+    InvalidResolvedRegion,
     #[error("fragment provider target has an invalid normalized region")]
     InvalidTargetRegion,
     #[error("fragment provider target region does not match resolved S3 client")]
@@ -269,8 +264,10 @@ pub enum PostgresFragmentTransportConfigError {
 pub enum PostgresFragmentProviderActivationError {
     #[error("fragment provider bucket does not match immutable store bucket")]
     BucketMismatch,
-    #[error("fragment provider requires an explicit resolved S3 endpoint")]
-    MissingResolvedEndpoint,
+    /// The single-attempt client could not be built from `object_store`. A missing
+    /// `object_store.region` lands here, at startup, before any request.
+    #[error("fragment provider S3 client could not be built: {0}")]
+    ObjectClient(#[source] crate::s3_native::NativeS3BuildError),
     #[error("fragment provider S3 transport configuration failed: {0}")]
     Transport(
         #[from]
@@ -296,6 +293,10 @@ pub struct PostgresImmutableStore {
     pool: Pool,
     s3: S3Impl,
     bucket: String,
+    /// The object-store settings this store was built from. The governed route builds its
+    /// single-attempt client from these, so it signs for the same region, sends to the same
+    /// endpoint and uses the same timeout as the byte client.
+    object: ObjectStoreSettings,
     instruments: crate::metrics::Instruments,
     fragment_route: FragmentLifecycleRoute,
     staged_epoch_cleanup: Option<Arc<dyn StagedEpochCleanup>>,
@@ -375,34 +376,25 @@ impl FragmentState {
     }
 }
 
-/// Shared configuration and credential construction for serving and offline probes.
-async fn build_object_client(
-    object: &ObjectStoreSettings,
-) -> Result<S3Impl, Box<dyn std::error::Error + Send + Sync>> {
-    let http_settings = HttpClientSettings::default();
-    let builder = Box::pin(
-        AwsClientBuilder::builder()
-            .with_http_settings(&http_settings)
-            .maybe_endpoint(object.endpoint_url.clone())
-            .maybe_region(object.region.clone())
-            .with_timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_millis(object.timeout_millis))
-                    .build(),
-            )
-            .build_config(),
-    )
-    .await
-    .with_slow_operation_threshold(object.slow_operation_threshold_millis)
-    .s3_with_path_style(object.force_path_style);
-    let builder = if object.validate_bucket_on_startup {
-        builder.ensure_bucket(&object.bucket)
-    } else {
-        builder
+/// A native byte client and its settings for test fixtures that build the store by hand and never
+/// reach S3. Building it sends nothing: no bucket check, no credential fetch. Every user is a
+/// Unix-only staging test.
+#[cfg(all(test, unix))]
+pub(crate) async fn unreached_test_s3(bucket: &str) -> (S3Impl, ObjectStoreSettings) {
+    let object = ObjectStoreSettings {
+        bucket: bucket.to_owned(),
+        endpoint_url: Some("http://127.0.0.1:9".to_owned()),
+        region: Some("us-east-1".to_owned()),
+        force_path_style: true,
+        slow_operation_threshold_millis: 30_000,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
     };
-    Box::pin(builder.build())
+    let s3 = crate::s3_native::build_native_s3(&object)
         .await
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        .expect("an unreached test S3 client builds without I/O")
+        .s3;
+    (s3, object)
 }
 
 impl PostgresImmutableStore {
@@ -420,19 +412,21 @@ impl PostgresImmutableStore {
         let pool = crate::pool::build_pool_named(pg_url, pool_max, tls, "immutable")?;
         crate::pool::ensure_schema(&pool, SCHEMA).await?;
 
-        // Build the legacy S3-compatible byte client with its existing retry
-        // policy. Coordinated mode derives its separate retry-disabled client
-        // from this client's resolved configuration only when that route is
-        // selected.
-        let s3 = build_object_client(&object)
+        // Build the native byte client. Its store operations run under the
+        // retry ladder in `s3_native::ladder`. Coordinated mode builds its
+        // separate single-attempt client from the same settings only when that
+        // route is selected. A missing region fails here, at startup.
+        let s3 = crate::s3_native::build_native_s3(&object)
             .await
-            .map_err(|error| format!("failed to build S3 client: {error}"))?;
+            .map_err(|error| format!("failed to build S3 client: {error}"))?
+            .s3;
 
         let io_timeout = Duration::from_millis(object.timeout_millis);
         Ok(Self {
             pool,
             s3,
-            bucket: object.bucket,
+            bucket: object.bucket.clone(),
+            object,
             instruments: crate::metrics::Instruments::new("immutable"),
             fragment_route: FragmentLifecycleRoute::Legacy,
             staged_epoch_cleanup: None,
@@ -534,11 +528,13 @@ impl PostgresImmutableStore {
             .map_err(domain_store_err)
     }
 
-    /// Build the one governed provider entry around a distinct SDK client, then
-    /// select the coordinator route. The new client clones the legacy client's
-    /// resolved configuration and overrides only automatic retry, so credentials,
-    /// endpoint, region, timeouts, and path-style behavior cannot drift. Server
-    /// boot calls this only after readiness chose complete+enabled lifecycle mode.
+    /// Build the one governed provider entry around a single-attempt native
+    /// client, then select the coordinator route. The client is built from the
+    /// same `object_store` settings as the byte client, so endpoint, region,
+    /// credentials source, timeout and path style cannot drift. It has no retry
+    /// path at all. A missing `object_store.region` fails here, at startup.
+    /// Server boot calls this only after readiness chose complete+enabled
+    /// lifecycle mode.
     pub async fn with_fragment_provider(
         self,
         coordinator: PostgresFragmentCoordinator,
@@ -551,23 +547,13 @@ impl PostgresImmutableStore {
         if target.bucket != self.bucket {
             return Err(PostgresFragmentProviderActivationError::BucketMismatch);
         }
-        let resolved_endpoint_url = self
-            .s3
-            .resolved_endpoint_url()
-            .ok_or(PostgresFragmentProviderActivationError::MissingResolvedEndpoint)?;
-        let provider_config = self
-            .s3
-            .sdk_client()
-            .config()
-            .to_builder()
-            .retry_config(RetryConfig::disabled())
-            .build();
+        let client = crate::s3_native::build_one_shot(&self.object, None)
+            .map_err(PostgresFragmentProviderActivationError::ObjectClient)?;
         let transport = super::fragment_transport::PostgresFragmentS3Transport::new(
-            aws_sdk_s3::Client::from_conf(provider_config),
-            target.bucket,
-            target.region,
-            target.endpoint_host,
-            &resolved_endpoint_url,
+            client,
+            &target.bucket,
+            &target.region,
+            &target.endpoint_host,
         )
         .await?;
         let provider = FragmentProviderEntry::connect(
@@ -811,9 +797,9 @@ impl PostgresImmutableStore {
 
     fn decode_object_fragment(
         hash: Hash,
-        metadata: Option<&std::collections::HashMap<String, String>>,
+        metadata: &lore_aws::aws::s3::ObjectMetadata,
     ) -> Result<Fragment, StoreError> {
-        from_object_metadata(metadata).map_err(|error| match error {
+        from_object_metadata(Some(metadata)).map_err(|error| match error {
             ObjectMetadataError::Absent => {
                 StoreError::internal(format!("S3 object {hash} carries no fragment metadata"))
             }
@@ -825,9 +811,7 @@ impl PostgresImmutableStore {
 
     async fn head_fragment(&self, hash: Hash) -> Result<Fragment, StoreError> {
         let key = Self::hash_key(hash);
-        let output = self
-            .s3
-            .head_object(&self.bucket, &key)
+        let output = with_backoff(self.io_timeout, || self.s3.head_object(&self.bucket, &key))
             .await
             .map_err(|error| s3_head_error(error, hash))?;
         let fragment = Self::decode_object_fragment(hash, output.metadata())?;
@@ -836,7 +820,7 @@ impl PostgresImmutableStore {
         let content_length = output.content_length().ok_or_else(|| {
             StoreError::internal(format!("S3 object {hash} has no content length"))
         })?;
-        if content_length < 0 || content_length as u64 != u64::from(fragment.size_payload) {
+        if content_length != u64::from(fragment.size_payload) {
             return Err(StoreError::internal(format!(
                 "S3 object {hash} content length {content_length} does not match fragment size_payload {}",
                 fragment.size_payload
@@ -1150,7 +1134,7 @@ impl PostgresImmutableStore {
                         ProviderAttemptOutcome::Decisive,
                         FragmentGetResponse::Found { bytes, metadata },
                     ) => {
-                        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                        let metadata = from_pairs(&metadata);
                         let fragment = from_object_metadata(Some(&metadata))
                             .map_err(|_err| MissingDiagnostic::InvalidStructure);
                         match fragment.and_then(|fragment| {
@@ -1312,7 +1296,7 @@ impl PostgresImmutableStore {
         metadata: Vec<(String, String)>,
         content_length: u64,
     ) -> Result<Fragment, MissingDiagnostic> {
-        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+        let metadata = from_pairs(&metadata);
         let fragment = from_object_metadata(Some(&metadata))
             .map_err(|_err| MissingDiagnostic::InvalidStructure)?;
         lore_storage::validate_fragment_metadata(&fragment)
@@ -1518,7 +1502,7 @@ impl PostgresImmutableStore {
             .map_err(provider_store_err)?;
         match (execution.outcome, execution.response) {
             (ProviderAttemptOutcome::Decisive, FragmentGetResponse::Found { bytes, metadata }) => {
-                let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                let metadata = from_pairs(&metadata);
                 let fragment = match from_object_metadata(Some(&metadata)) {
                     Ok(fragment) => fragment,
                     Err(_) => {
@@ -1628,7 +1612,7 @@ impl PostgresImmutableStore {
                 },
                 FragmentDirectPutOperation {
                     object_key: request.intent.object_key.clone(),
-                    metadata: to_object_metadata(&request.fragment).into_iter().collect(),
+                    metadata: to_pairs(&to_object_metadata(&request.fragment)),
                     declared_size: request.payload.len() as u64,
                     declared_blake3: body_blake3,
                 },
@@ -2086,11 +2070,11 @@ impl PostgresImmutableStore {
     /// Fetch the payload and its authoritative fragment from one `GetObject` response.
     async fn load(&self, hash: Hash) -> Result<(Fragment, Bytes), StoreError> {
         let key = Self::hash_key(hash);
-        let mut output = self
-            .s3
-            .get_object(&self.bucket, &key, None)
-            .await
-            .map_err(|error| s3_payload_load_error(error, hash))?;
+        let mut output = with_backoff(self.io_timeout, || {
+            self.s3.get_object(&self.bucket, &key, None)
+        })
+        .await
+        .map_err(|error| s3_payload_load_error(error, hash))?;
         let fragment = Self::decode_object_fragment(hash, output.metadata())?;
         lore_storage::validate_fragment_metadata(&fragment)?;
 
@@ -2110,33 +2094,34 @@ impl PostgresImmutableStore {
     async fn delete_payload(&self, hash: Hash) -> Result<(), StoreError> {
         let key = Self::hash_key(hash);
 
-        // `S3Impl::list_versions` exposes no continuation-token arguments. Repeatedly deleting the
-        // first page makes the next page become the first, which exhausts arbitrarily long version
-        // histories without widening lore-aws's API. Deleting an exact version id is idempotent,
-        // so repeating the loop after a crash is harmless.
+        // `S3Impl::list_versions` follows pages but stops at a page cap and says so with
+        // `truncated`. Deleting what was listed and listing again exhausts arbitrarily long
+        // version histories either way. Deleting an exact version id is idempotent, so repeating
+        // the loop after a crash is harmless.
+        let mut plain_delete_sent = false;
         loop {
-            let listed = self
-                .s3
-                .list_versions(&self.bucket, &key)
-                .await
-                .map_err(|error| s3_operation_error(error, "S3 list object versions failed"))?;
+            let listed = with_backoff(self.io_timeout, || {
+                self.s3.list_versions(&self.bucket, &key)
+            })
+            .await
+            .map_err(|error| s3_operation_error(error, "S3 list object versions failed"))?;
 
-            let object_versions = listed.versions.unwrap_or_default();
-            let delete_markers = listed.delete_markers.unwrap_or_default();
-            let page_entries = object_versions.len() + delete_markers.len();
-            if page_entries == 0 {
+            // A listing is by prefix; delete only this key's versions and delete markers.
+            let versions: Vec<_> = listed.versions_of(&key).collect();
+            if versions.is_empty() {
                 // A versioning-off endpoint may not return an entry here. HEAD before the ordinary
                 // delete: after a versioned purge (including a resumed one) HEAD is absent, and an
                 // unconditional delete would create a fresh marker that this operation just
                 // promised to remove.
-                match self.s3.head_object(&self.bucket, &key).await {
+                match with_backoff(self.io_timeout, || self.s3.head_object(&self.bucket, &key))
+                    .await
+                {
                     Ok(_) => {
-                        self.s3
-                            .delete_object(&self.bucket, &key, None)
-                            .await
-                            .map_err(|error| {
-                                s3_operation_error(error, "S3 delete object failed")
-                            })?;
+                        with_backoff(self.io_timeout, || {
+                            self.s3.delete_object(&self.bucket, &key, None)
+                        })
+                        .await
+                        .map_err(|error| s3_operation_error(error, "S3 delete object failed"))?;
                     }
                     Err(error) => {
                         let error = s3_head_error(error, hash);
@@ -2148,19 +2133,35 @@ impl PostgresImmutableStore {
                 break;
             }
 
-            for version in object_versions {
-                self.s3
-                    .delete_object(&self.bucket, &key, version.version_id)
-                    .await
-                    .map_err(|error| {
-                        s3_operation_error(error, "S3 delete object version failed")
-                    })?;
-            }
-            for marker in delete_markers {
-                self.s3
-                    .delete_object(&self.bucket, &key, marker.version_id)
-                    .await
-                    .map_err(|error| s3_operation_error(error, "S3 delete object marker failed"))?;
+            for version in versions {
+                let context = if version.is_delete_marker {
+                    "S3 delete object marker failed"
+                } else {
+                    "S3 delete object version failed"
+                };
+                // A version written while versioning was off lists as the literal `null`, so an
+                // entry with no id comes only from a store that omits it. Such a store gets one
+                // plain delete per purge: that removes the object on an unversioned bucket. If an
+                // entry with no id is still listed after it, the bucket is versioned (the delete
+                // only added a marker) and the loop would never end, so refuse.
+                let version_id = match version.version_id.as_deref() {
+                    Some(version_id) => Some(version_id),
+                    None if !plain_delete_sent => {
+                        plain_delete_sent = true;
+                        None
+                    }
+                    None => {
+                        return Err(StoreError::internal(format!(
+                            "S3 still lists a version of {key} with no version id after a plain \
+                             delete"
+                        )));
+                    }
+                };
+                with_backoff(self.io_timeout, || {
+                    self.s3.delete_object(&self.bucket, &key, version_id)
+                })
+                .await
+                .map_err(|error| s3_operation_error(error, context))?;
             }
         }
         Ok(())
@@ -2259,7 +2260,7 @@ impl PostgresImmutableStore {
                         ProviderAttemptOutcome::Decisive,
                         FragmentGetResponse::Found { bytes, metadata },
                     ) => {
-                        let metadata = metadata.into_iter().collect::<HashMap<_, _>>();
+                        let metadata = from_pairs(&metadata);
                         let fragment = from_object_metadata(Some(&metadata)).map_err(|error| {
                             StoreError::internal_with_context(
                                 error,
@@ -2724,49 +2725,31 @@ fn pool_err(e: PoolError) -> StoreError {
     }
 }
 
-fn s3_payload_load_error(error: AwsError<SdkError<GetObjectError>>, hash: Hash) -> StoreError {
+/// A `GetObject` failure: `NoSuchKey` is an absent object, a shed call is `SlowDown`, the rest is
+/// internal. A bare 404 with no code is not read as absent.
+fn s3_payload_load_error(error: S3Error, hash: Hash) -> StoreError {
     match &error {
-        AwsError::AwsSdkError(sdk_error)
-            if matches!(
-                sdk_error.as_service_error(),
-                Some(GetObjectError::NoSuchKey(_))
-            ) =>
-        {
-            PostgresImmutableStore::not_found(hash)
-        }
-        AwsError::AwsSdkError(sdk_error) if is_retryable_sdk_error(sdk_error) => {
-            StoreError::from(SlowDown)
-        }
+        AwsError::Aws(call) if is_get_not_found(call) => PostgresImmutableStore::not_found(hash),
+        _ if is_slow_down(&error) => StoreError::from(SlowDown),
         _ => StoreError::internal_with_context(error, "S3 get object failed"),
     }
 }
 
-fn s3_head_error(error: AwsError<SdkError<HeadObjectError>>, hash: Hash) -> StoreError {
+/// A `HeadObject` failure: a 404 is an absent object, a shed call is `SlowDown`, the rest is
+/// internal.
+fn s3_head_error(error: S3Error, hash: Hash) -> StoreError {
     match &error {
-        AwsError::AwsSdkError(sdk_error)
-            if matches!(
-                sdk_error.as_service_error(),
-                Some(HeadObjectError::NotFound(_))
-            ) =>
-        {
-            PostgresImmutableStore::not_found(hash)
-        }
-        AwsError::AwsSdkError(sdk_error) if is_retryable_sdk_error(sdk_error) => {
-            StoreError::from(SlowDown)
-        }
+        AwsError::Aws(call) if is_head_not_found(call) => PostgresImmutableStore::not_found(hash),
+        _ if is_slow_down(&error) => StoreError::from(SlowDown),
         _ => StoreError::internal_with_context(error, "S3 head object failed"),
     }
 }
 
-fn s3_operation_error<E>(error: AwsError<SdkError<E>>, context: &str) -> StoreError
-where
-    E: ProvideErrorMetadata + std::fmt::Debug + Send + Sync + 'static,
-{
-    match &error {
-        AwsError::AwsSdkError(sdk_error) if is_retryable_sdk_error(sdk_error) => {
-            StoreError::from(SlowDown)
-        }
-        _ => StoreError::internal_with_context(error, context),
+fn s3_operation_error(error: S3Error, context: &'static str) -> StoreError {
+    if is_slow_down(&error) {
+        StoreError::from(SlowDown)
+    } else {
+        StoreError::internal_with_context(error, context)
     }
 }
 
@@ -3134,15 +3117,14 @@ impl ImmutableStore for PostgresImmutableStore {
             return Err(StoreError::internal("Payload buffer required"));
         };
         let key = Self::hash_key(address.hash);
-        self.s3
-            .put_object(
-                &self.bucket,
-                &key,
-                payload,
-                Some(to_object_metadata(&fragment)),
-            )
-            .await
-            .map_err(|error| s3_operation_error(error, "S3 put object failed"))?;
+        // The key is the content hash, so a resend after a shed answer writes the same bytes.
+        let metadata = to_object_metadata(&fragment);
+        with_backoff(self.io_timeout, || {
+            self.s3
+                .put_object(&self.bucket, &key, payload.clone(), Some(metadata.clone()))
+        })
+        .await
+        .map_err(|error| s3_operation_error(error, "S3 put object failed"))?;
 
         Self::set_state_tx(&tx, address.hash, FragmentState::Stored).await?;
         Self::upsert_metering_tx(&tx, address.hash, fragment).await?;
@@ -3584,14 +3566,18 @@ impl ImmutableStore for PostgresImmutableStore {
 mod stage_obliterate_tests;
 
 #[cfg(test)]
+#[path = "fragment_delete_payload_tests.rs"]
+mod delete_payload_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use aws_sdk_s3::config::http::HttpResponse;
-    use aws_sdk_s3::error::ErrorMetadata;
-    use aws_sdk_s3::operation::get_object::GetObjectError;
-    use aws_sdk_s3::primitives::SdkBody;
-    use aws_sdk_s3::types::error::NoSuchKey;
+    use lore_aws::aws::error::AwsCallError;
+    use lore_aws::aws::error::ErrorPayload;
+    use lore_aws::aws::error::S3ErrorCode;
+    use lore_aws::aws::error::ServiceError;
+    use lore_aws::aws::error::ServiceErrorCode as _;
     use rand::random;
     use uuid::Uuid;
 
@@ -3744,18 +3730,12 @@ mod tests {
             .unwrap();
         // No provider call is available: this test drives the production
         // private staging helper; public route/association acceptance is separate.
-        let s3_config = aws_sdk_s3::config::Builder::new()
-            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .build();
+        let (s3, object) = super::unreached_test_s3("unused-staging-only").await;
         let store = PostgresImmutableStore {
             pool: crate::pool::build_pool(&url, 4, &TlsConfig::default()).unwrap(),
-            s3: S3Impl::new(
-                aws_sdk_s3::Client::from_conf(s3_config),
-                Duration::from_secs(30),
-                None,
-            ),
-            bucket: "unused-staging-only".to_owned(),
+            s3,
+            bucket: object.bucket.clone(),
+            object,
             instruments: crate::metrics::Instruments::new("staged-test"),
             fragment_route: FragmentLifecycleRoute::Legacy,
             staged_epoch_cleanup: None,
@@ -3823,25 +3803,20 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn service_error(error: GetObjectError, status: u16) -> AwsError<SdkError<GetObjectError>> {
-        AwsError::AwsSdkError(Box::new(SdkError::service_error(
-            error,
-            HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
-        )))
+    fn service_error(status: u16, code: &str) -> S3Error {
+        let status = http::StatusCode::from_u16(status).unwrap();
+        AwsError::Aws(AwsCallError::service(ServiceError {
+            status,
+            code: S3ErrorCode::from_wire(code, status),
+            message: None,
+            request_id: None,
+            payload: ErrorPayload::None,
+        }))
     }
 
     #[test]
     fn s3_payload_load_error_no_such_key_is_address_not_found() {
-        let error = service_error(
-            GetObjectError::NoSuchKey(
-                NoSuchKey::builder()
-                    .meta(ErrorMetadata::builder().code("NoSuchKey").build())
-                    .build(),
-            ),
-            404,
-        );
-
-        let error = s3_payload_load_error(error, random::<Hash>());
+        let error = s3_payload_load_error(service_error(404, "NoSuchKey"), random::<Hash>());
 
         assert!(
             error.is_address_not_found(),
@@ -3850,25 +3825,41 @@ mod tests {
     }
 
     #[test]
-    fn s3_payload_load_error_retryable_timeout_is_slow_down() {
-        let error = AwsError::AwsSdkError(Box::new(SdkError::timeout_error(
-            std::io::Error::other("injected timeout"),
-        )));
+    fn s3_payload_load_error_a_bare_get_404_is_internal_not_absent() {
+        // A GET names its missing key `NoSuchKey`. A 404 with no code is not that answer.
+        let error = s3_payload_load_error(service_error(404, ""), random::<Hash>());
 
-        let error = s3_payload_load_error(error, random::<Hash>());
+        assert!(error.is_internal(), "expected Internal, got {error:?}");
+    }
+
+    #[test]
+    fn s3_payload_load_error_retryable_timeout_is_slow_down() {
+        let error = s3_payload_load_error(AwsError::Aws(AwsCallError::Timeout), random::<Hash>());
 
         assert!(error.is_slow_down(), "expected SlowDown, got {error:?}");
     }
 
     #[test]
-    fn s3_payload_load_error_permanent_service_errors_are_internal() {
-        for (code, status) in [("AccessDenied", 403), ("NoSuchBucket", 404)] {
-            let error = service_error(
-                GetObjectError::generic(ErrorMetadata::builder().code(code).build()),
-                status,
-            );
+    fn s3_payload_load_error_a_shed_service_answer_is_slow_down() {
+        for (status, code) in [(503, "SlowDown"), (500, ""), (400, "ThrottlingException")] {
+            let error = s3_payload_load_error(service_error(status, code), random::<Hash>());
 
-            let error = s3_payload_load_error(error, random::<Hash>());
+            assert!(
+                error.is_slow_down(),
+                "expected {code} ({status}) to be SlowDown, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_payload_load_error_permanent_service_errors_are_internal() {
+        for (code, status) in [
+            ("AccessDenied", 403),
+            ("NoSuchBucket", 404),
+            ("NotImplemented", 501),
+            ("", 501),
+        ] {
+            let error = s3_payload_load_error(service_error(status, code), random::<Hash>());
 
             assert!(
                 error.is_internal(),
@@ -3878,12 +3869,43 @@ mod tests {
     }
 
     #[test]
-    fn s3_payload_load_error_non_sdk_error_is_internal() {
+    fn s3_payload_load_error_non_call_error_is_internal() {
         let error = s3_payload_load_error(AwsError::JoinError, random::<Hash>());
 
         assert!(error.is_internal(), "expected Internal, got {error:?}");
     }
 
+    #[test]
+    fn s3_head_error_a_bare_404_is_absent_and_a_named_bucket_miss_is_not() {
+        let absent = s3_head_error(service_error(404, ""), random::<Hash>());
+        assert!(
+            absent.is_address_not_found(),
+            "expected AddressNotFound, got {absent:?}"
+        );
+
+        let bucket = s3_head_error(service_error(404, "NoSuchBucket"), random::<Hash>());
+        assert!(bucket.is_internal(), "expected Internal, got {bucket:?}");
+    }
+
+    #[test]
+    fn s3_head_error_a_shed_answer_is_slow_down_and_a_501_is_internal() {
+        let shed = s3_head_error(service_error(503, ""), random::<Hash>());
+        assert!(shed.is_slow_down(), "expected SlowDown, got {shed:?}");
+
+        let unsupported = s3_head_error(service_error(501, ""), random::<Hash>());
+        assert!(
+            unsupported.is_internal(),
+            "expected Internal, got {unsupported:?}"
+        );
+    }
+
+    #[test]
+    fn s3_operation_error_follows_is_slow_down() {
+        assert!(s3_operation_error(service_error(503, "SlowDown"), "ctx").is_slow_down());
+        assert!(s3_operation_error(service_error(501, ""), "ctx").is_internal());
+        assert!(s3_operation_error(service_error(403, "AccessDenied"), "ctx").is_internal());
+        assert!(s3_operation_error(AwsError::JoinError, "ctx").is_internal());
+    }
     /// CR-031/WP-118: the fragment lifecycle schema lives under
     /// `domain/fragments/schema.rs`, migration-owned and mirrored into
     /// `migrations/0001_init.sql`. It must never be added to this legacy

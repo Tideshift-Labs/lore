@@ -206,8 +206,9 @@ const PACKAGE_FILES: [&str; 18] = [
 ///
 /// Since the 2026-12 upstream sync the client surface has two more homes:
 /// upstream's own S3/`DynamoDB` client (`lore_aws::aws`) and this package's copy
-/// of the AWS SDK client (`s3_sdk`). Both are named here for the same reason.
-const PRIVATE_CLIENT_TOKENS: [&str; 11] = [
+/// of the AWS SDK client (`s3_sdk`). Both are named here for the same reason. `s3_native`, the
+/// adapter onto upstream's client, is named too, so `domain/fragments/` cannot reach it either.
+const PRIVATE_CLIENT_TOKENS: [&str; 12] = [
     "aws_sdk_s3",
     "aws-sdk-s3",
     "aws_smithy",
@@ -216,6 +217,7 @@ const PRIVATE_CLIENT_TOKENS: [&str; 11] = [
     "lore_aws::clients",
     "lore_aws::s3",
     "s3_sdk",
+    "s3_native",
     "S3Impl",
     "ObjectStoreSettings",
     "PostgresImmutableStore",

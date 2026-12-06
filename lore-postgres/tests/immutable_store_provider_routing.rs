@@ -47,12 +47,11 @@ fn assert_verification_uncertainty_fails_closed(verify: &str) {
 }
 
 fn assert_resolved_client_attestation(constructor: &str) {
-    assert!(constructor.contains("client\n            .config()\n            .region()"));
-    assert!(constructor.contains("normalize_region(value.as_ref())"));
-    assert!(constructor.contains("let target_region = normalize_region(&region)"));
+    assert!(constructor.contains("normalize_region(client.region())"));
+    assert!(constructor.contains("let target_region = normalize_region(region)"));
     assert!(constructor.contains("if resolved_region != target_region"));
-    assert!(constructor.contains("normalize_endpoint_host(resolved_endpoint_url)"));
-    assert!(constructor.contains("let target_endpoint_host = normalize_dns_name(&endpoint_host)"));
+    assert!(constructor.contains("normalize_endpoint_host(client.endpoint().as_str())"));
+    assert!(constructor.contains("let target_endpoint_host = normalize_dns_name(endpoint_host)"));
     assert!(constructor.contains("if resolved_endpoint_host != target_endpoint_host"));
     assert!(constructor.contains("region: target_region"));
     assert!(constructor.contains("endpoint_host: target_endpoint_host"));
@@ -73,8 +72,10 @@ fn coordinated_put_returns_before_the_legacy_connection_transaction_and_raw_sdk_
         .find("self.pool.get()")
         .expect("legacy route remains explicitly present");
     let legacy_put = put
-        .find("self.s3\n            .put_object")
-        .expect("legacy raw PUT remains explicitly present");
+        .find(
+            "with_backoff(self.io_timeout, || {\n            self.s3\n                .put_object(",
+        )
+        .expect("legacy native PUT under the retry ladder remains explicitly present");
 
     assert!(put[delegated..legacy_checkout].contains(".put_coordinated("));
     assert!(route < delegated && delegated < legacy_checkout && legacy_checkout < legacy_put);
@@ -488,44 +489,89 @@ fn ambiguous_conditional_put_verifies_once_by_unmetered_get_before_any_remote_or
 }
 
 #[test]
-fn governed_provider_disables_sdk_retry_without_changing_the_legacy_client_policy() {
+fn governed_provider_builds_a_single_attempt_sender_and_never_clones_an_sdk_client() {
     let immutable = source("src/store/immutable_store.rs");
     let connect = function(&immutable, "pub async fn connect(");
-    assert!(connect.contains("build_object_client(&object)"));
+    assert!(connect.contains("crate::s3_native::build_native_s3(&object)"));
     assert!(connect.contains(".await") && connect.contains(".map_err("));
-    let builder = function(&immutable, "async fn build_object_client(");
-    assert!(builder.contains("let http_settings = HttpClientSettings::default();"));
     assert!(
-        !connect.contains("RetryMode::Disabled")
-            && !connect.contains("RetryConfig::disabled()")
-            && !builder.contains("RetryMode::Disabled")
-            && !builder.contains("RetryConfig::disabled()"),
-        "legacy construction must retain lore-aws's prior resolved retry policy"
+        !connect.contains("build_object_client")
+            && !connect.contains("aws_sdk_s3")
+            && !connect.contains("s3_sdk"),
+        "connect builds the native byte client and no SDK client"
     );
-
+    assert!(
+        !connect.contains("RetryMode::Disabled") && !connect.contains("RetryConfig::disabled()"),
+        "the store's own client keeps the ladder's retry policy"
+    );
     let governed = function(&immutable, "pub async fn with_fragment_provider(");
     assert!(governed.contains("if target.bucket != self.bucket"));
-    assert!(governed.contains(".sdk_client()\n            .config()\n            .to_builder()"));
-    assert!(governed.contains(".retry_config(RetryConfig::disabled())"));
-    assert!(governed.contains("aws_sdk_s3::Client::from_conf(provider_config)"));
+    assert!(governed.contains("crate::s3_native::build_one_shot(&self.object, None)"));
+    for forbidden in [
+        "aws_sdk_s3",
+        "RetryConfig",
+        "sdk_client",
+        "s3_sdk",
+        "self.s3.",
+        "count_connector_attempts",
+    ] {
+        assert!(
+            !governed.contains(forbidden),
+            "the governed route names {forbidden}; it must build its own single-attempt sender"
+        );
+    }
+}
+
+/// HR2: write-behind still stages first, and the drain still moves bytes through the governed
+/// port. Staging is pinned in `write_behind_source_pins.rs`
+/// (`d11_fallback_and_staging_are_mutually_exclusive_...`); the seam's drain capability is pinned in
+/// `lore-fragment-provider/tests/seam_source_pins.rs`. This pins the join this change touches: the
+/// one sender reaches the provider entry as its transport, and the entry is the store's only
+/// lifecycle provider, so the drain has no other way to reach the bucket.
+#[test]
+fn the_one_sender_reaches_the_bucket_only_as_the_provider_entry_transport() {
+    let immutable = source("src/store/immutable_store.rs");
+    let governed = function(&immutable, "pub async fn with_fragment_provider(");
+    let connect = governed
+        .find("FragmentProviderEntry::connect(")
+        .expect("entry connect");
+    let tail = &governed[connect..];
     assert!(
-        !governed.contains("self.s3.sdk_client().clone()"),
-        "the governed transport needs a distinct retry-disabled physical client"
+        tail.contains("runtime.in_flight_charges,\n            transport,\n        )"),
+        "the attested transport must be the entry's transport argument"
     );
+    assert!(governed.contains(
+        "self.with_fragment_lifecycle(\n            coordinator,\n            Arc::new(provider),"
+    ));
+    assert!(
+        !governed.contains("self.s3"),
+        "the governed route must not reach the legacy client"
+    );
+
+    // The staged write still goes through one put_staged arm that precedes the direct fallback.
+    let put_coordinated = function(&immutable, "async fn put_coordinated(");
+    let staged = put_coordinated.find("put_staged(").expect("staged arm");
+    let direct = put_coordinated
+        .find(".upload_coordinated_representation(")
+        .expect("direct fallback");
+    assert!(staged < direct);
 }
 
 #[test]
-fn governed_transport_attests_region_and_endpoint_from_the_cloned_sdk_config() {
+fn governed_transport_attests_region_and_endpoint_from_the_built_sender() {
     let immutable = source("src/store/immutable_store.rs");
     let governed = function(&immutable, "pub async fn with_fragment_provider(");
-    assert!(governed.contains("let resolved_endpoint_url = self"));
-    assert!(governed.contains(".s3\n            .resolved_endpoint_url()"));
-    assert!(
-        governed
-            .contains(".ok_or(PostgresFragmentProviderActivationError::MissingResolvedEndpoint)")
-    );
-    assert!(governed.contains("&resolved_endpoint_url"));
-
+    // The sender is built from the store's own settings, then bound to the boundary's target.
+    let build = governed
+        .find("build_one_shot(&self.object, None)")
+        .expect("sender build");
+    let bind = governed
+        .find("PostgresFragmentS3Transport::new(")
+        .expect("transport bind");
+    assert!(build < bind);
+    assert!(governed.contains("&target.bucket"));
+    assert!(governed.contains("&target.region"));
+    assert!(governed.contains("&target.endpoint_host"));
     let transport = source("src/store/fragment_transport.rs");
     let constructor = function(&transport, "pub(crate) async fn new(");
     assert_resolved_client_attestation(constructor);
@@ -605,5 +651,23 @@ fn the_readable_mismatch_refusal_reads_the_witness_and_applies_the_representatio
     assert!(
         read < apply,
         "the witnessed representation must be read before the rule is applied"
+    );
+}
+
+/// The clean-namespace inspector sends through the single-attempt native sender. It must not name
+/// an SDK client, its smithy layer, or the copied SDK module, and `build_object_client` is gone.
+#[test]
+fn clean_namespace_uses_no_sdk_client() {
+    let clean = source("src/store/immutable_store/clean_namespace.rs");
+    for forbidden in ["aws_sdk_s3", "aws_smithy", "s3_sdk", "build_object_client"] {
+        assert!(
+            !clean.contains(forbidden),
+            "clean_namespace.rs names {forbidden}"
+        );
+    }
+    assert!(clean.contains("crate::s3_native::build_one_shot(&object, None)"));
+    assert!(
+        !source("src/store/immutable_store.rs").contains("fn build_object_client"),
+        "the SDK client builder is deleted"
     );
 }

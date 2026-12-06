@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Structural pins over the private S3 adapter's opaque authorized inputs.
+//!
+//! The adapter wraps the single-attempt sender `s3_native::one_shot::OneShotS3`: no SDK client, no
+//! retry configuration and no connector counter. What it reports is the sender's own count.
 
 use std::path::PathBuf;
 
@@ -10,6 +13,13 @@ fn source() -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/store/fragment_transport.rs"),
     )
     .expect("fragment transport source")
+}
+
+fn one_shot_source() -> String {
+    std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/s3_native/one_shot.rs"),
+    )
+    .expect("one-shot source")
 }
 
 fn function<'a>(source: &'a str, marker: &str) -> &'a str {
@@ -37,96 +47,117 @@ fn direct_put_wire_body_comes_only_from_the_opaque_authorized_request() {
     let source = source();
     let issue = function(&source, "async fn issue_direct_put_request(");
     assert!(issue.contains("let Some(body) = request.body() else"));
-    assert!(issue.contains(".body(ByteStream::from(body.to_vec()))"));
+    assert!(issue.contains("Bytes::copy_from_slice(body)"));
     assert!(!issue.contains("operation.body"));
     assert!(!issue.contains("declared_blake3.to_vec()"));
     assert!(!issue.contains("declared_size.to_le_bytes()"));
 }
 
 #[test]
-fn a_direct_operation_without_authorized_direct_bytes_returns_zero_before_sdk_construction() {
+fn a_direct_operation_without_authorized_direct_bytes_is_refused_before_the_sender() {
     let source = source();
     let issue = function(&source, "async fn issue_direct_put_request(");
     let absent = issue
         .find("let Some(body) = request.body() else")
         .expect("body gate");
-    let zero = issue[absent..]
-        .find("provider_requests_issued: 0")
+    let refused = issue[absent..]
+        .find("return Self::refused();")
         .map(|offset| absent + offset)
-        .expect("zero-request refusal");
-    let sdk = issue
-        .find(".put_object()")
-        .expect("one SDK PUT construction");
-    assert!(absent < zero && zero < sdk);
-    assert_eq!(issue.matches(".put_object()").count(), 1);
+        .expect("refusal");
+    let send = issue
+        .find(".put_object_if_absent(")
+        .expect("one conditional PUT");
+    assert!(absent < refused && refused < send);
+    assert_eq!(issue.matches(".put_object_if_absent(").count(), 1);
+
+    let refused_fn = function(&source, "fn refused()");
+    assert!(refused_fn.contains("provider_requests_issued: 0"));
+    assert!(refused_fn.contains("ProviderAttemptOutcome::Decisive"));
 }
 
 #[test]
-fn retry_is_resolved_disabled_and_get_throttling_remains_transient() {
+fn the_adapter_has_no_sdk_no_retry_configuration_and_no_connector_counter() {
     let source = source();
-    let constructor = function(&source, "pub(crate) async fn new(");
-    assert!(constructor.contains("retry.has_retry() || retry.max_attempts() != 1"));
-    assert!(constructor.contains("PostgresFragmentTransportConfigError::RetryEnabled"));
+    for forbidden in [
+        "aws_sdk_s3",
+        "aws_smithy",
+        "RetryConfig",
+        "sdk_client",
+        "s3_sdk",
+        "count_connector_attempts",
+        ".send()",
+        "is_retryable_sdk_error",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "the governed adapter names {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn every_exchange_reports_the_senders_own_count_and_outcome() {
+    let source = source();
+    let exchange = function(&source, "fn exchange<");
+    assert!(exchange.contains("outcome: shot.outcome()"));
+    assert!(exchange.contains("provider_requests_issued: shot.issued"));
 
     let get = function(&source, "async fn issue_get_request(");
-    assert!(get.contains("is_retryable_sdk_error(&error)"));
-    assert!(get.contains("FragmentGetResponse::Throttled"));
-    assert!(get.contains("provider_requests_issued: counter.issued()"));
+    assert!(get.contains("let outcome = shot.outcome();"));
+    assert!(get.contains("provider_requests_issued: shot.issued"));
+    // A body that stops short is ambiguous, and is read before the throttle arm.
+    let body = get.find("TransportError::Body(_)").expect("body arm");
+    let throttle = get
+        .find("FragmentGetResponse::Throttled")
+        .expect("throttle arm");
+    assert!(body < throttle);
+    assert!(get.contains("FragmentGetResponse::AmbiguousFailure"));
+    assert!(get.contains("is_retryable(error)"));
 }
 
 #[test]
-fn every_sdk_send_is_scoped_by_final_connector_attempt_accounting() {
-    let source = source();
-    assert_eq!(source.matches(".send()").count(), 7);
-    assert_eq!(source.matches(".count_connector_attempts(").count(), 7);
-    for (marker, send_marker) in [
-        (".get_bucket_versioning()", ".send())"),
-        (".head_object()", ".send(),"),
-        (".list_object_versions()", ".send(),"),
-        (".delete_object()", ".send(),"),
-        (".put_object()", ".send(),"),
-        (".get_object()", ".send(),"),
-    ] {
-        let operation = source.find(marker).expect("SDK operation");
-        let before = &source[..operation];
-        let scope = before
-            .rfind(".count_connector_attempts(")
-            .expect("attempt scope before SDK operation");
-        let send = source[operation..]
-            .find(send_marker)
-            .map(|offset| operation + offset)
-            .expect("SDK send");
-        assert!(scope < operation && operation < send);
-    }
+fn the_senders_outcome_makes_a_service_answer_decisive_and_every_other_sent_failure_ambiguous() {
+    let one_shot = one_shot_source();
+    let outcome = function(&one_shot, "pub fn outcome(");
+    assert!(outcome.contains("Err(_) if self.issued == 0 => ProviderAttemptOutcome::Decisive"));
+    assert!(outcome.contains("Err(AwsCallError::Service(_)) => ProviderAttemptOutcome::Decisive"));
+    assert!(outcome.contains("Err(_) => ProviderAttemptOutcome::Ambiguous"));
 }
 
 #[test]
 fn startup_attests_versioning_off_with_one_unmetered_read_and_no_head_or_list_oracle() {
     let source = source();
     let constructor = function(&source, "pub(crate) async fn new(");
-    assert!(constructor.contains("attest_unversioned_bucket(client, bucket).await?"));
+    assert!(constructor.contains("attest_unversioned_bucket(client).await?"));
     assert!(constructor.contains("client: attestation.client"));
-    assert!(constructor.contains("bucket: attestation.bucket"));
+    assert!(constructor.contains("BucketMismatch"));
+    assert!(constructor.contains("RegionMismatch"));
+    assert!(constructor.contains("EndpointMismatch"));
+    // Every target check precedes the one request the attestation sends.
+    let attest = constructor.find("attest_unversioned_bucket(").unwrap();
+    for check in ["BucketMismatch", "RegionMismatch", "EndpointMismatch"] {
+        assert!(constructor.find(check).unwrap() < attest, "{check}");
+    }
 
     let probe = function(&source, "async fn attest_unversioned_bucket(");
-    assert_eq!(probe.matches(".get_bucket_versioning()").count(), 1);
-    assert_eq!(probe.matches(".count_connector_attempts(").count(), 1);
-    assert!(probe.contains("if counter.issued() != 1"));
+    assert_eq!(probe.matches(".bucket_versioning()").count(), 1);
+    assert!(probe.contains("shot.issued != 1"));
     assert!(probe.contains("BucketVersioningAttemptCount"));
     assert!(probe.contains("BucketVersioningProbeFailed"));
-    assert!(probe.contains("None => Ok(UnversionedBucketAttestation { client, bucket })"));
-    assert!(probe.contains("Some(BucketVersioningStatus::Enabled)"));
-    assert!(probe.contains("BucketVersioningEnabled"));
-    assert!(probe.contains("Some(BucketVersioningStatus::Suspended)"));
-    assert!(probe.contains("BucketVersioningSuspended"));
     assert!(
         probe.contains(
-            "Some(_) => Err(PostgresFragmentTransportConfigError::BucketVersioningUnknown)"
+            "BucketVersioning::NeverEnabled => Ok(UnversionedBucketAttestation { client })"
         )
     );
+    assert!(probe.contains("BucketVersioning::Enabled"));
+    assert!(probe.contains("BucketVersioningEnabled"));
+    assert!(probe.contains("BucketVersioning::Suspended"));
+    assert!(probe.contains("BucketVersioningSuspended"));
+    assert!(probe.contains("BucketVersioning::Other(_)"));
+    assert!(probe.contains("BucketVersioningUnknown"));
     for forbidden in [
-        ".head_object()",
-        ".list_object_versions()",
+        ".head_object(",
+        ".list_versions_page(",
         "ProviderAttemptLedger",
         "PostgresProviderChargeAuthority",
         "BudgetPin",
@@ -136,7 +167,7 @@ fn startup_attests_versioning_off_with_one_unmetered_read_and_no_head_or_list_or
             "versioning probe widened through {forbidden}"
         );
     }
-    assert!(!source.contains(".put_bucket_versioning()"));
+    assert!(!source.contains("put_bucket_versioning"));
 }
 
 #[test]
@@ -156,34 +187,12 @@ fn exact_delete_uses_one_unversioned_delete_without_prefix_head_list_or_version_
         .find("FragmentTransportOperation::DeleteExact { object_key }")
         .expect("exact delete arm");
     let arm = &issue[start..];
-    assert_eq!(arm.matches(".delete_object()").count(), 1);
-    assert_eq!(arm.matches(".count_connector_attempts(").count(), 1);
-    assert!(arm.contains(".key(object_key)"));
-    assert!(arm.contains("ProviderAttemptOutcome::Decisive"));
+    assert_eq!(arm.matches(".delete_object(object_key, None)").count(), 1);
     assert!(arm.contains("FragmentTransportResponse::Deleted"));
-    for forbidden in [
-        ".prefix(",
-        ".head_object()",
-        ".list_object_versions()",
-        ".version_id(",
-    ] {
+    for forbidden in [".head_object(", ".list_versions_page(", "Some(version"] {
         assert!(
             !arm.contains(forbidden),
             "exact unversioned deletion widened through {forbidden}"
         );
     }
-}
-
-#[test]
-fn response_errors_are_ambiguous_because_the_put_may_have_reached_the_provider() {
-    let source = source();
-    let classification = function(&source, "fn conditional_put_outcome<");
-    assert!(
-        classification.contains("SdkError::ServiceError(_) => ProviderAttemptOutcome::Decisive"),
-        "a parsed provider service response is decisive"
-    );
-    assert!(
-        classification.contains("SdkError::ResponseError(_) => ProviderAttemptOutcome::Ambiguous"),
-        "an HTTP response parsing failure cannot prove whether conditional PUT committed"
-    );
 }

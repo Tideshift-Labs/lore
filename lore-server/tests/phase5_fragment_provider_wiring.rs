@@ -514,12 +514,14 @@ fn boundary_and_physical_sdk_target_are_attested_before_gateway_construction() {
         "target.bucket != self.bucket",
         "FragmentProviderEntry::connect(",
     );
+    // The physical sender is built from the store's own settings, then bound to the target
+    // before the entry is connected. No SDK client is cloned or read for its config.
     assert_precedes(
         attach,
-        ".resolved_endpoint_url()",
+        "crate::s3_native::build_one_shot(&self.object",
         "FragmentProviderEntry::connect(",
     );
-    assert!(attach.contains(".s3\n            .sdk_client()\n            .config()"));
+    assert!(!attach.contains("sdk_client"));
     assert!(attach.contains("PostgresFragmentS3Transport::new("));
     assert_precedes(
         attach,

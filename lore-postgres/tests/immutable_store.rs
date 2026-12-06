@@ -57,12 +57,9 @@ use aws_sdk_s3::types::BucketVersioningStatus;
 use aws_sdk_s3::types::VersioningConfiguration;
 use bytes::Bytes;
 use bytes::BytesMut;
-use lore_postgres::s3_sdk::clients::AwsClientBuilder;
-use lore_postgres::s3_sdk::clients::HttpClientSettings;
-use lore_postgres::s3_sdk::clients::TimeoutConfig;
-use lore_postgres::s3_sdk::object_metadata::from_object_metadata;
-use lore_postgres::s3_sdk::object_metadata::to_object_metadata;
-use lore_postgres::s3_sdk::s3::S3Impl;
+use lore_aws::s3::S3Impl;
+use lore_postgres::s3_native::metadata::from_object_metadata;
+use lore_postgres::s3_native::metadata::to_object_metadata;
 use lore_postgres::store::immutable_store::ObjectStoreSettings;
 use lore_postgres::store::immutable_store::PostgresImmutableStore;
 use lore_storage::Address;
@@ -80,6 +77,9 @@ use lore_storage::StoreObliterateStats;
 use lore_storage::StoreRepositoryStats;
 use lore_storage::TypedBytesMut;
 use serial_test::serial;
+
+#[path = "support/sdk_admin.rs"]
+mod sdk_admin;
 
 // ─── env helpers ─────────────────────────────────────────────────────────────
 
@@ -159,27 +159,25 @@ async fn metering_fragment(pg_url: &str, hash: Hash) -> Option<Fragment> {
 }
 
 async fn make_s3(s3_endpoint: &str, s3_region: &str) -> S3Impl {
-    let builder = Box::pin(
-        AwsClientBuilder::builder()
-            .with_http_settings(&HttpClientSettings::default())
-            .maybe_endpoint(Some(s3_endpoint.to_string()))
-            .maybe_region(Some(s3_region.to_string()))
-            .with_timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(30))
-                    .build(),
-            )
-            .build_config(),
-    )
-    .await
-    .with_slow_operation_threshold(u64::MAX)
-    .s3_with_path_style(true);
-
-    Box::pin(builder.build())
+    let object = ObjectStoreSettings {
+        bucket: String::new(),
+        endpoint_url: Some(s3_endpoint.to_string()),
+        region: Some(s3_region.to_string()),
+        force_path_style: true,
+        slow_operation_threshold_millis: u64::MAX,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
+    };
+    lore_postgres::s3_native::build_native_s3(&object)
         .await
         .expect("build direct test S3 client")
+        .s3
 }
 
+/// Bucket administration: the native client has no such calls.
+async fn admin(s3_endpoint: &str, s3_region: &str) -> aws_sdk_s3::Client {
+    sdk_admin::admin_client(s3_endpoint, s3_region).await
+}
 fn object_key(hash: Hash) -> String {
     let mut destination = [0u8; 64];
     lore_revision::util::to_hex_str(hash.data(), &mut destination).to_string()
@@ -401,7 +399,7 @@ async fn round_trip_byte_perfect() {
         .await
         .expect("head object written by put");
     assert_eq!(
-        from_object_metadata(object.metadata()),
+        from_object_metadata(Some(object.metadata())),
         Ok(frag_in),
         "the S3 object must carry the authoritative fragment metadata"
     );
@@ -559,7 +557,7 @@ async fn malformed_object_fragment_metadata_is_an_error() {
     let partition: Partition = rand::random();
     let address: Address = rand::random();
     let (_, payload) = put_fragment(store.clone(), partition, address, 384).await;
-    let malformed = std::collections::HashMap::from([(
+    let malformed = lore_postgres::s3_native::metadata::from_pairs(&[(
         "lore-fragment".to_string(),
         "not:a:fragment".to_string(),
     )]);
@@ -623,7 +621,7 @@ async fn payload_put_overwrites_untrusted_rowless_orphan_objects() {
     };
     let store = make_store(&pg, &ep, &bucket, &region).await;
     let s3 = make_s3(&ep, &region).await;
-    let malformed = std::collections::HashMap::from([(
+    let malformed = lore_postgres::s3_native::metadata::from_pairs(&[(
         "lore-fragment".to_string(),
         "not:a:fragment".to_string(),
     )]);
@@ -897,7 +895,7 @@ async fn concurrent_same_hash_first_writes_converge_object_and_projection() {
         .head_object(&bucket, &object_key(hash))
         .await
         .expect("head winning object");
-    let winner_fragment = from_object_metadata(object.metadata())
+    let winner_fragment = from_object_metadata(Some(object.metadata()))
         .expect("winning object must carry valid fragment metadata");
     assert!(
         winner_fragment == fragment_a || winner_fragment == fragment_b,
@@ -1517,11 +1515,12 @@ async fn obliterate_deletes_more_than_one_thousand_object_versions() {
         return;
     };
     let s3 = make_s3(&ep, &region).await;
+    let admin = admin(&ep, &region).await;
     let isolated_bucket = format!(
         "lore-versions-{}",
         &object_key(rand::random::<Hash>())[..20]
     );
-    s3.sdk_client()
+    admin
         .create_bucket()
         .bucket(&isolated_bucket)
         .send()
@@ -1530,7 +1529,7 @@ async fn obliterate_deletes_more_than_one_thousand_object_versions() {
     let versioning_enabled = VersioningConfiguration::builder()
         .status(BucketVersioningStatus::Enabled)
         .build();
-    s3.sdk_client()
+    admin
         .put_bucket_versioning()
         .bucket(&isolated_bucket)
         .versioning_configuration(versioning_enabled)
@@ -1554,8 +1553,7 @@ async fn obliterate_deletes_more_than_one_thousand_object_versions() {
         .expect("append object version");
     }
 
-    let before = s3
-        .sdk_client()
+    let before = admin
         .list_object_versions()
         .bucket(&isolated_bucket)
         .prefix(&key)
@@ -1573,20 +1571,14 @@ async fn obliterate_deletes_more_than_one_thousand_object_versions() {
             Arc::new(StoreObliterateStats::default()),
         )
         .await;
-    let after = s3
-        .sdk_client()
+    let after = admin
         .list_object_versions()
         .bucket(&isolated_bucket)
         .prefix(&key)
         .send()
         .await
         .expect("list versions after obliteration");
-    let cleanup = s3
-        .sdk_client()
-        .delete_bucket()
-        .bucket(&isolated_bucket)
-        .send()
-        .await;
+    let cleanup = admin.delete_bucket().bucket(&isolated_bucket).send().await;
 
     result.expect("obliterate versioned payload");
     assert!(after.versions().is_empty(), "historical versions remain");
@@ -2266,7 +2258,7 @@ async fn rebuild_metering_projection_rolls_back_on_malformed_object() {
         };
     delete_metering_row(&pg, valid_address.hash).await;
     delete_metering_row(&pg, corrupt_address.hash).await;
-    let malformed = std::collections::HashMap::from([(
+    let malformed = lore_postgres::s3_native::metadata::from_pairs(&[(
         "lore-fragment".to_string(),
         "not:a:fragment".to_string(),
     )]);
@@ -2334,4 +2326,64 @@ async fn fresh_schema_does_not_create_the_old_fragment_metadata_table() {
     );
     assert_eq!(state_table.as_deref(), Some("lore_fragment_state"));
     assert_eq!(metering_table.as_deref(), Some("lore_fragment_metering"));
+}
+
+/// `obliterate` deletes only its own key. A listing is by prefix, so the staged and epoch keys of
+/// the same hash (`<hash>.s<epoch>`) come back with it. If the payload delete took every listed
+/// entry, it would delete the wrong object or never finish, so this fails by timing out.
+#[tokio::test]
+#[ignore = "needs live Postgres + S3 env (see module docs); run with -- --ignored"]
+#[serial]
+async fn obliterate_deletes_only_its_own_key_not_a_prefix_neighbour() {
+    let (pg, ep, bucket, region) = env_config()
+        .expect("LORE_TEST_PG_URL / LORE_TEST_S3_ENDPOINT / LORE_TEST_S3_BUCKET must be set");
+    let s = make_store(&pg, &ep, &bucket, &region).await;
+    let native = lore_postgres::s3_native::build_native_s3(&ObjectStoreSettings {
+        bucket: bucket.clone(),
+        endpoint_url: Some(ep.clone()),
+        region: Some(region.clone()),
+        force_path_style: true,
+        slow_operation_threshold_millis: u64::MAX,
+        timeout_millis: 30_000,
+        validate_bucket_on_startup: false,
+    })
+    .await
+    .expect("native client");
+
+    let partition: Partition = rand::random();
+    let address: Address = rand::random();
+    put_fragment(s.clone(), partition, address, 1024).await;
+    let neighbour = format!("{}.s1", object_key(address.hash));
+    native
+        .s3
+        .put_object(&bucket, &neighbour, Bytes::from_static(b"neighbour"), None)
+        .await
+        .expect("put the prefix neighbour");
+
+    let stats = Arc::new(StoreObliterateStats::default());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        s.clone().obliterate(partition, address, stats),
+    )
+    .await
+    .expect("obliterate must finish: it lists a neighbour it must not delete")
+    .expect("obliterate");
+
+    assert!(
+        native.s3.head_object(&bucket, &neighbour).await.is_ok(),
+        "the neighbour key must survive"
+    );
+    assert!(
+        native
+            .s3
+            .head_object(&bucket, &object_key(address.hash))
+            .await
+            .is_err(),
+        "the obliterated key must be gone"
+    );
+    native
+        .s3
+        .delete_object(&bucket, &neighbour, None)
+        .await
+        .expect("remove the neighbour");
 }

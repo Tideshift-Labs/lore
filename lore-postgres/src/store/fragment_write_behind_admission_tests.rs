@@ -1085,18 +1085,13 @@ async fn admission_min_free_space_refuses_without_direct_fallback() {
         panic!("the fixture store is coordinated");
     };
     let url = std::env::var("LORE_TEST_PG_URL").unwrap();
-    let s3_config = aws_sdk_s3::config::Builder::new()
-        .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .build();
+    let (s3, object) =
+        crate::store::immutable_store::unreached_test_s3("unused-test-transport").await;
     let floored = PostgresImmutableStore {
         pool: crate::pool::build_pool(&url, 2, &TlsConfig::default()).unwrap(),
-        s3: S3Impl::new(
-            aws_sdk_s3::Client::from_conf(s3_config),
-            Duration::from_secs(30),
-            None,
-        ),
-        bucket: "unused-test-transport".into(),
+        s3,
+        bucket: object.bucket.clone(),
+        object,
         instruments: crate::metrics::Instruments::new("admission-test"),
         fragment_route: FragmentLifecycleRoute::Legacy,
         staged_epoch_cleanup: None,
