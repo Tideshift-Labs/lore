@@ -1,16 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Tideshift Labs
 // SPDX-License-Identifier: MIT
+//! The governed S3 transport against a local stub server.
+//!
+//! Two tiers. The constructor tests need nothing: the transport binds its sender to a target and
+//! attests the bucket as never versioned with exactly one request, and every refusal must happen
+//! before a request, or after exactly one. The live test is `#[ignore]` because a
+//! `FragmentTransportRequest` can only be minted by a real `FragmentProviderEntry`, which needs the
+//! charge-authority Postgres fixture of `tests/run-fragment-retry-conformance-live.ps1`.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use aws_sdk_s3::config::Credentials;
-use aws_smithy_types::retry::RetryConfig;
-use aws_smithy_types::timeout::TimeoutConfig;
+use lore_aws::aws::creds::CachedCredentials;
+use lore_aws::aws::creds::Credentials;
+use lore_aws::aws::creds::StaticProvider;
+use lore_aws::aws::http::HttpClient;
+use lore_aws::clients::HttpClientSettings;
 use lore_fragment_provider::BudgetPin;
 use lore_fragment_provider::CellProviderBoundary;
 use lore_fragment_provider::FragmentAttemptLedger;
@@ -18,6 +25,8 @@ use lore_fragment_provider::FragmentDatabaseIdentity;
 use lore_fragment_provider::FragmentDirectPutOperation;
 use lore_fragment_provider::FragmentDispatchRuntimeConfig;
 use lore_fragment_provider::FragmentDispatchTls;
+use lore_fragment_provider::FragmentGetAttempt;
+use lore_fragment_provider::FragmentGetOperation;
 use lore_fragment_provider::FragmentProcessPoolInventory;
 use lore_fragment_provider::FragmentProviderAttempt;
 use lore_fragment_provider::FragmentProviderEntry;
@@ -26,237 +35,227 @@ use lore_fragment_provider::InFlightPutBound;
 use lore_fragment_provider::ProviderAttemptClass;
 use lore_fragment_provider::ProviderCapabilities;
 use lore_fragment_provider::ProviderTrafficClass;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::net::TcpStream;
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
-use crate::s3_sdk::clients::AwsClientBuilder;
-use crate::s3_sdk::clients::HttpClientSettings;
+
+#[path = "../../../tests/support/s3_stub.rs"]
+mod s3_stub;
+
+use s3_stub::Reply;
+use s3_stub::Stub;
 
 const BOUNDARY: &str = "retry-conformance-boundary";
 const BUCKET: &str = "retry-conformance-fragments";
 const REGION: &str = "us-east-1";
 const HOST: &str = "127.0.0.1";
-const BODY: &[u8] = b"real SDK retry conformance payload";
+const BODY: &[u8] = b"governed transport conformance payload";
 const TIMEOUT: Duration = Duration::from_secs(20);
+const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
-struct FaultEndpoint {
-    url: String,
-    received: Arc<AtomicU32>,
-    stop: oneshot::Sender<()>,
-    task: AbortOnDropHandle<()>,
+fn never_enabled() -> Reply {
+    Reply::ok(&format!("<VersioningConfiguration xmlns=\"{NS}\"/>"))
 }
 
-impl FaultEndpoint {
-    async fn start() -> Self {
-        let listener = TcpListener::bind((HOST, 0))
-            .await
-            .expect("bind owned endpoint");
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let received = Arc::new(AtomicU32::new(0));
-        let observed = Arc::clone(&received);
-        let (stop, mut stopped) = oneshot::channel();
-        let task = AbortOnDropHandle::new(lore_base::lore_spawn!(async move {
-            loop {
-                let mut stream = tokio::select! {
-                    _ = &mut stopped => break,
-                    accepted = listener.accept() => accepted.expect("accept SDK request").0,
-                };
-                timeout(TIMEOUT, async {
-                    read_put(&mut stream).await;
-                    let ordinal = observed.fetch_add(1, Ordering::SeqCst);
-                    let (status, body) = if ordinal == 0 {
-                        ("503 Service Unavailable", "<Error><Code>SlowDown</Code><Message>retry fixture</Message></Error>")
-                    } else {
-                        ("200 OK", "")
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\nETag: \"retry-fixture\"\r\n\r\n{body}",
-                        body.len(),
-                    );
-                    stream.write_all(response.as_bytes()).await.expect("write S3 response");
-                    stream.shutdown().await.expect("close S3 response");
-                }).await.expect("bounded endpoint request");
-            }
-        }));
-        Self {
-            url,
-            received,
-            stop,
-            task,
-        }
-    }
-
-    async fn finish(self) -> u32 {
-        let _ = self.stop.send(());
-        timeout(TIMEOUT, self.task)
-            .await
-            .expect("endpoint stopped")
-            .expect("endpoint joined");
-        self.received.load(Ordering::SeqCst)
-    }
+fn versioning_status(status: &str) -> Reply {
+    Reply::ok(&format!(
+        "<VersioningConfiguration xmlns=\"{NS}\"><Status>{status}</Status></VersioningConfiguration>"
+    ))
 }
 
-async fn read_put(stream: &mut TcpStream) {
-    let mut bytes = Vec::new();
-    let header_end = loop {
-        if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            break index + 4;
-        }
-        let mut chunk = [0; 4096];
-        let count = stream.read(&mut chunk).await.expect("read request headers");
-        assert_ne!(count, 0, "request headers ended early");
-        bytes.extend_from_slice(&chunk[..count]);
-        assert!(bytes.len() < 64 * 1024, "bounded request headers");
-    };
-    let headers = std::str::from_utf8(&bytes[..header_end]).expect("HTTP headers");
-    assert!(
-        headers.starts_with("PUT /retry-conformance-fragments/"),
-        "{headers}"
-    );
-    let length: usize = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .expect("replayable SDK byte body has Content-Length");
-    assert!(length < 64 * 1024, "bounded fixture body");
-    if headers
-        .lines()
-        .any(|line| line.eq_ignore_ascii_case("expect: 100-continue"))
-    {
-        stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await
-            .unwrap();
-    }
-    while bytes.len() < header_end + length {
-        let mut chunk = [0; 4096];
-        let count = stream.read(&mut chunk).await.expect("consume request body");
-        assert_ne!(count, 0, "request body ended early");
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-    assert!(
-        bytes[header_end..]
-            .windows(BODY.len())
-            .any(|part| part == BODY),
-        "each replay carries the payload"
-    );
+fn one_shot_to(stub: &Stub, bucket: &str, region: &str) -> OneShotS3 {
+    OneShotS3::new(
+        HttpClient::new(&HttpClientSettings::default()).unwrap(),
+        Arc::new(CachedCredentials::new(Arc::new(StaticProvider::new(
+            Credentials::new("AKID", "SECRET", None, None),
+        )))),
+        Arc::from(region),
+        stub.url(),
+        TIMEOUT,
+        bucket.to_owned(),
+        true,
+    )
 }
 
-async fn retry_enabled_client(endpoint: &str) -> aws_sdk_s3::Client {
-    let builder = AwsClientBuilder::builder()
-        .with_http_settings(&HttpClientSettings::default())
-        .with_credentials_provider(Credentials::new(
-            "retry-fixture",
-            "retry-fixture-secret",
-            None,
-            None,
-            "retry-conformance",
-        ))
-        .maybe_region(Some(REGION.to_owned()))
-        .endpoint(endpoint)
-        .with_timeout_config(TimeoutConfig::builder().operation_timeout(TIMEOUT).build())
-        .build_config();
-    let builder = Box::pin(builder).await.s3_with_path_style(true);
-    let s3 = Box::pin(builder.build())
-        .await
-        .expect("build real NetHttpClient-backed SDK client");
-    let config = s3
-        .sdk_client()
-        .config()
-        .to_builder()
-        .retry_config(
-            RetryConfig::standard()
-                .with_max_attempts(2)
-                .with_initial_backoff(Duration::from_millis(1)),
-        )
-        .build();
-    aws_sdk_s3::Client::from_conf(config)
+fn one_shot(stub: &Stub) -> OneShotS3 {
+    one_shot_to(stub, BUCKET, REGION)
+}
+
+async fn bind(
+    stub: &Stub,
+    bucket: &str,
+    region: &str,
+    host: &str,
+) -> Result<PostgresFragmentS3Transport, PostgresFragmentTransportConfigError> {
+    PostgresFragmentS3Transport::new(one_shot(stub), bucket, region, host).await
 }
 
 #[tokio::test]
-async fn resolved_sdk_retries_are_rejected_before_any_http_request() {
-    let endpoint = FaultEndpoint::start().await;
-    let client = retry_enabled_client(&endpoint.url).await;
-    assert_eq!(client.config().retry_config().unwrap().max_attempts(), 2);
-    let result = timeout(
-        TIMEOUT,
-        PostgresFragmentS3Transport::new(
-            client,
-            BUCKET.to_owned(),
-            REGION.to_owned(),
-            HOST.to_owned(),
-            &endpoint.url,
+async fn a_never_versioned_bucket_attests_with_exactly_one_request() {
+    let stub = Stub::start(vec![never_enabled()]);
+
+    let transport = bind(&stub, BUCKET, REGION, HOST).await;
+
+    assert!(transport.is_ok());
+    let seen = stub.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "GET");
+    assert_eq!(seen[0].path(), format!("/{BUCKET}"));
+    assert_eq!(seen[0].query_params(), ["versioning"]);
+}
+
+#[tokio::test]
+async fn an_enabled_suspended_or_unknown_versioning_status_is_refused() {
+    let cases = [
+        (
+            "Enabled",
+            PostgresFragmentTransportConfigError::BucketVersioningEnabled,
         ),
-    )
-    .await
-    .expect("bounded constructor");
-    assert!(matches!(
-        result,
-        Err(PostgresFragmentTransportConfigError::RetryEnabled)
-    ));
+        (
+            "Suspended",
+            PostgresFragmentTransportConfigError::BucketVersioningSuspended,
+        ),
+        (
+            "Paused",
+            PostgresFragmentTransportConfigError::BucketVersioningUnknown,
+        ),
+    ];
+    for (status, expected) in cases {
+        let stub = Stub::start(vec![versioning_status(status)]);
+
+        let result = bind(&stub, BUCKET, REGION, HOST).await;
+
+        assert_eq!(result.err(), Some(expected), "status {status}");
+        assert_eq!(stub.settled_count().await, 1, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_versioning_probe_is_refused_after_exactly_one_request() {
+    for reply in [
+        Reply::status(503, "<Error><Code>SlowDown</Code></Error>"),
+        Reply::status(500, ""),
+        // An empty body must not attest a bucket as never versioned.
+        Reply::ok(""),
+    ] {
+        let stub = Stub::start(vec![reply]);
+
+        let result = bind(&stub, BUCKET, REGION, HOST).await;
+
+        assert_eq!(
+            result.err(),
+            Some(PostgresFragmentTransportConfigError::BucketVersioningProbeFailed)
+        );
+        assert_eq!(stub.settled_count().await, 1, "the probe must not resend");
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_endpoint_refuses_the_probe() {
+    let stub = Stub::start(vec![never_enabled()]);
+    let client = one_shot(&stub);
+    drop(stub);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let result = PostgresFragmentS3Transport::new(client, BUCKET, REGION, HOST).await;
+
     assert_eq!(
-        endpoint.finish().await,
-        0,
-        "retry rejection precedes even startup versioning HTTP"
+        result.err(),
+        Some(PostgresFragmentTransportConfigError::BucketVersioningProbeFailed)
     );
 }
 
-// Observe the real adapter's report without replacing its SDK or altering the count.
-struct ObservedTransport {
-    inner: PostgresFragmentS3Transport,
-    reported: Arc<AtomicU32>,
-}
+#[tokio::test]
+async fn a_target_that_disagrees_with_the_client_is_refused_before_any_request() {
+    let cases = [
+        (
+            "other-bucket",
+            REGION,
+            HOST,
+            PostgresFragmentTransportConfigError::BucketMismatch,
+        ),
+        (
+            BUCKET,
+            "eu-west-1",
+            HOST,
+            PostgresFragmentTransportConfigError::RegionMismatch,
+        ),
+        (
+            BUCKET,
+            "-bad-",
+            HOST,
+            PostgresFragmentTransportConfigError::InvalidTargetRegion,
+        ),
+        (
+            BUCKET,
+            REGION,
+            "storage.example.com",
+            PostgresFragmentTransportConfigError::EndpointMismatch,
+        ),
+        (
+            BUCKET,
+            REGION,
+            "bad host!",
+            PostgresFragmentTransportConfigError::InvalidTargetEndpoint,
+        ),
+    ];
+    for (bucket, region, host, expected) in cases {
+        let stub = Stub::start(vec![never_enabled()]);
 
-impl FragmentTransportPort for ObservedTransport {
-    fn issue<'a>(
-        &'a self,
-        request: FragmentTransportRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = FragmentTransportExchange> + Send + 'a>> {
-        self.inner.issue(request)
+        let result = bind(&stub, bucket, region, host).await;
+
+        assert_eq!(result.err(), Some(expected), "{expected:?}");
+        assert_eq!(
+            stub.settled_count().await,
+            0,
+            "{expected:?}: nothing on the wire"
+        );
     }
 }
 
-impl FragmentGetPort for ObservedTransport {
-    fn issue_get<'a>(
-        &'a self,
-        request: FragmentGetRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = FragmentGetExchange> + Send + 'a>> {
-        self.inner.issue_get(request)
-    }
+#[tokio::test]
+async fn a_client_signing_for_an_invalid_region_is_refused_before_any_request() {
+    let stub = Stub::start(vec![never_enabled()]);
+
+    let result = PostgresFragmentS3Transport::new(
+        one_shot_to(&stub, BUCKET, "us east"),
+        BUCKET,
+        REGION,
+        HOST,
+    )
+    .await;
+
+    assert_eq!(
+        result.err(),
+        Some(PostgresFragmentTransportConfigError::InvalidResolvedRegion)
+    );
+    assert_eq!(stub.settled_count().await, 0);
 }
 
-impl FragmentDirectPutPort for ObservedTransport {
-    fn issue_direct_put<'a>(
-        &'a self,
-        request: FragmentDirectPutRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = FragmentTransportExchange> + Send + 'a>> {
-        Box::pin(async move {
-            let report = self.inner.issue_direct_put(request).await;
-            self.reported
-                .store(report.provider_requests_issued, Ordering::SeqCst);
-            report
-        })
-    }
-}
+// ---------------------------------------------------------------------------------------------
+// Live tier: the real provider entry, charge authority and ledger, over the stub S3.
+// ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "run with tests/run-fragment-retry-conformance-live.ps1"]
-async fn real_sdk_hidden_retry_is_counted_and_closes_the_governed_ledger() {
-    timeout(Duration::from_secs(60), hidden_retry_case())
+async fn governed_transport_never_resends_and_maps_every_operation() {
+    timeout(Duration::from_secs(120), governed_matrix())
         .await
-        .expect("bounded retry conformance");
+        .expect("bounded transport conformance");
 }
 
-async fn hidden_retry_case() {
+fn now_millis() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+async fn governed_matrix() {
     let admin_url = std::env::var("LORE_TEST_RETRY_PG_URL").expect("owned runner admin URL");
     let runtime_url =
         std::env::var("LORE_TEST_RETRY_RUNTIME_URL").expect("owned runner runtime URL");
@@ -272,19 +271,45 @@ async fn hidden_retry_case() {
     }));
     let row = admin.query_one("SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT oid FROM pg_database WHERE datname=current_database())", &[]).await.unwrap();
     let identity = FragmentDatabaseIdentity::new(&row.get::<_, String>(0), row.get(1)).unwrap();
-    let endpoint = FaultEndpoint::start().await;
-    let reported = Arc::new(AtomicU32::new(0));
-    // Deliberately bypass ONLY construction inside this private test descendant. Every
-    // admission, charge, SDK send, connector count, and ledger decision stays production code.
-    let transport = ObservedTransport {
-        inner: PostgresFragmentS3Transport {
-            client: retry_enabled_client(&endpoint.url).await,
-            bucket: BUCKET.to_owned(),
-            region: REGION.to_owned(),
-            endpoint_host: HOST.to_owned(),
-        },
-        reported: Arc::clone(&reported),
-    };
+
+    // Replies are consumed in request order. Request 0 is the startup attestation.
+    let stub = Stub::start(vec![
+        never_enabled(),
+        // 1: put -> 503
+        Reply::status(
+            503,
+            "<Error><Code>SlowDown</Code><Message>shed</Message></Error>",
+        ),
+        // 2: put -> 412
+        Reply::status(
+            412,
+            "<Error><Code>PreconditionFailed</Code><Message>there</Message></Error>",
+        ),
+        // 3: head -> bare 404
+        Reply::status(404, ""),
+        // 4: list versions -> 503
+        Reply::status(503, "<Error><Code>SlowDown</Code></Error>"),
+        // 5: delete exact -> 503
+        Reply::status(503, "<Error><Code>SlowDown</Code></Error>"),
+        // 6: get -> NoSuchKey
+        Reply::status(
+            404,
+            "<Error><Code>NoSuchKey</Code><Message>none</Message></Error>",
+        ),
+        // 7: get -> bare 404
+        Reply::status(404, ""),
+        // 8: get -> a body that ends before its declared length
+        Reply::ok("short").with_header("content-length", "100"),
+        // 9: get -> 503
+        Reply::status(503, "<Error><Code>SlowDown</Code></Error>"),
+        // 10: put -> created
+        Reply::ok(""),
+    ]);
+    let transport = PostgresFragmentS3Transport::new(one_shot(&stub), BUCKET, REGION, HOST)
+        .await
+        .expect("attest the stub bucket");
+    assert_eq!(stub.requests().len(), 1);
+
     let entry = FragmentProviderEntry::connect(
         FragmentDispatchRuntimeConfig {
             postgres_url: runtime_url,
@@ -306,30 +331,28 @@ async fn hidden_retry_case() {
             tls: FragmentDispatchTls::PinnedRootCa(ca),
         },
         CellProviderBoundary::new(BOUNDARY, BUCKET, REGION, HOST).unwrap(),
-        ProviderCapabilities::none(),
+        ProviderCapabilities::none().with_listing(),
         InFlightPutBound::new(1, TIMEOUT).unwrap(),
         InFlightChargeBound::new(1, TIMEOUT).unwrap(),
         transport,
     )
     .await
     .expect("activate real attested provider entry");
-    let logical_uuid = uuid::Uuid::now_v7();
-    let logical = logical_uuid.to_string();
-    let mut ledger = FragmentAttemptLedger::new(BOUNDARY, &logical).unwrap();
-    let deadline = i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-        + 60_000;
-    let attempt = |ordinal| FragmentProviderAttempt {
+
+    let deadline = now_millis() + 60_000;
+    let new_ledger = || {
+        let logical = uuid::Uuid::now_v7().to_string();
+        (
+            FragmentAttemptLedger::new(BOUNDARY, &logical).unwrap(),
+            logical,
+        )
+    };
+    let attempt = |class: ProviderAttemptClass, logical: &str| FragmentProviderAttempt {
         traffic_class: ProviderTrafficClass::Repair,
-        attempt_class: ProviderAttemptClass::PutObject,
-        logical_request_id: logical.clone(),
+        attempt_class: class,
+        logical_request_id: logical.to_owned(),
         attempt_id: uuid::Uuid::now_v7().to_string(),
-        attempt_ordinal: ordinal,
+        attempt_ordinal: 1,
         deadline_unix_ms: deadline,
         budget_pin: BudgetPin {
             revision: "retry-conformance-r1".to_owned(),
@@ -337,57 +360,197 @@ async fn hidden_retry_case() {
         },
         put_body: None,
     };
-    let operation = || FragmentDirectPutOperation {
-        object_key: "retry-proof".to_owned(),
-        metadata: Vec::new(),
+    let put_operation = |key: &str| FragmentDirectPutOperation {
+        object_key: key.to_owned(),
+        metadata: vec![("lore-fragment".to_owned(), "8:38:38".to_owned())],
         declared_size: BODY.len() as u64,
         declared_blake3: *blake3::hash(BODY).as_bytes(),
     };
-    let first = entry
-        .admit_put(attempt(1), operation())
+    let mut charged = 0_i64;
+
+    // 1: a shed PUT is one request, a definite failure, and charges once.
+    let (mut ledger, logical) = new_ledger();
+    let put = entry
+        .admit_put(
+            attempt(ProviderAttemptClass::PutObject, &logical),
+            put_operation("k-503"),
+        )
         .await
         .unwrap()
         .execute_direct_put(&mut ledger, BODY)
         .await
-        .expect_err("hidden retry must fail closed");
-    assert_eq!(
-        format!("{:?}", ledger.poisoned().expect("ledger poisoned")),
-        "TransportIssuedUnauthorizedRequests"
-    );
-    assert!(format!("{first:?}").contains("TransportIssuedUnauthorizedRequests"));
-    assert_eq!(
-        endpoint.received.load(Ordering::SeqCst),
-        2,
-        "independent endpoint sees retry"
-    );
-    assert_eq!(
-        reported.load(Ordering::SeqCst),
-        2,
-        "below-SDK count sees both sends"
-    );
-    assert_eq!(ledger.committed_grant_count(), 1);
-    assert_eq!(ledger.attempt_count(), 1, "only one attempt was authorized");
-    let before = ledger.clone();
-    let second = entry
-        .admit_put(attempt(2), operation())
+        .expect("a 503 is an answer, not a ledger failure");
+    charged += 1;
+    assert_eq!(put.outcome, ProviderAttemptOutcome::Decisive);
+    assert_eq!(put.response, FragmentTransportResponse::DefiniteFailure);
+    assert!(ledger.poisoned().is_none(), "the count matched the grant");
+    assert_eq!(stub.requests().len(), 2, "a 503 is never resent");
+
+    // 2: a 412 reads as precondition failed, and the request carried `If-None-Match: *`.
+    let (mut ledger, logical) = new_ledger();
+    let put = entry
+        .admit_put(
+            attempt(ProviderAttemptClass::PutObject, &logical),
+            put_operation("k-412"),
+        )
         .await
         .unwrap()
         .execute_direct_put(&mut ledger, BODY)
         .await
-        .expect_err("closed ledger refuses reuse");
-    assert_eq!(second, first, "reuse retains the original poison reason");
-    assert_eq!(ledger, before, "reuse changes no ledger counters");
-    let grants: i64 = admin.query_one("SELECT count(*) FROM object_store_retention.object_dispatch_provider_charge_grants WHERE logical_request_id=$1", &[&logical_uuid]).await.unwrap().get(0);
+        .unwrap();
+    charged += 1;
+    assert_eq!(put.outcome, ProviderAttemptOutcome::Decisive);
     assert_eq!(
-        grants, 1,
-        "real authority charged once despite SDK retry and refused reuse"
+        put.response,
+        FragmentTransportResponse::PutPreconditionFailed
     );
+    let seen = stub.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].method, "PUT");
+    assert_eq!(seen[2].path(), format!("/{BUCKET}/k-412"));
+    assert_eq!(
+        seen[2].headers.get("if-none-match").map(String::as_str),
+        Some("*")
+    );
+    assert_eq!(seen[2].body, BODY);
+
+    // 3: a HEAD 404 is NotFound.
+    let (mut ledger, logical) = new_ledger();
+    let head = entry
+        .admit_operation(
+            attempt(ProviderAttemptClass::HeadObject, &logical),
+            FragmentTransportOperation::Head {
+                object_key: "k-head".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .execute(&mut ledger)
+        .await
+        .unwrap();
+    charged += 1;
+    assert_eq!(head.response, FragmentTransportResponse::NotFound);
+    assert_eq!(head.outcome, ProviderAttemptOutcome::Decisive);
+    assert_eq!(stub.requests().len(), 4);
+
+    // 4: a shed list is one request.
+    let (mut ledger, logical) = new_ledger();
+    let list = entry
+        .admit_operation(
+            attempt(ProviderAttemptClass::ListObjectVersions, &logical),
+            FragmentTransportOperation::ListVersions {
+                object_key: "k-list".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .execute(&mut ledger)
+        .await
+        .unwrap();
+    charged += 1;
+    assert_eq!(list.response, FragmentTransportResponse::DefiniteFailure);
+    assert_eq!(stub.requests().len(), 5, "a shed list is never resent");
+
+    // 5: a shed delete is one request and does not claim to have deleted.
+    let (mut ledger, logical) = new_ledger();
+    let delete = entry
+        .admit_operation(
+            attempt(ProviderAttemptClass::DeleteObject, &logical),
+            FragmentTransportOperation::DeleteExact {
+                object_key: "k-del".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .execute(&mut ledger)
+        .await
+        .unwrap();
+    charged += 1;
+    assert_eq!(delete.response, FragmentTransportResponse::DefiniteFailure);
+    let seen = stub.requests();
+    assert_eq!(seen.len(), 6, "a shed delete is never resent");
+    assert_eq!(seen[5].method, "DELETE");
+
+    // GET is unmetered: no grant is charged.
+    let get = |ordinal: u32| FragmentGetAttempt {
+        logical_request_id: uuid::Uuid::now_v7().to_string(),
+        attempt_id: uuid::Uuid::now_v7().to_string(),
+        attempt_ordinal: ordinal,
+    };
+    let operation = FragmentGetOperation {
+        object_key: "k-get".to_owned(),
+    };
+
+    // 6: NoSuchKey is NotFound.
+    let got = entry.get(&get(1), &operation).await.unwrap();
+    assert_eq!(got.response, FragmentGetResponse::NotFound);
+    assert_eq!(got.outcome, ProviderAttemptOutcome::Decisive);
+    assert_eq!(stub.requests().len(), 7);
+
+    // 7: a bare 404 on GET is NOT "not found": it names no code.
+    let got = entry.get(&get(1), &operation).await.unwrap();
+    assert_eq!(got.response, FragmentGetResponse::DefiniteFailure);
+    assert_eq!(stub.requests().len(), 8);
+
+    // 8: a body that stops short is ambiguous.
+    let got = entry.get(&get(1), &operation).await.unwrap();
+    assert_eq!(got.response, FragmentGetResponse::AmbiguousFailure);
+    assert_eq!(got.outcome, ProviderAttemptOutcome::Ambiguous);
+    assert_eq!(stub.requests().len(), 9);
+
+    // 9: a shed GET is Throttled and is not resent.
+    let got = entry.get(&get(1), &operation).await.unwrap();
+    assert_eq!(got.response, FragmentGetResponse::Throttled);
+    assert_eq!(stub.requests().len(), 10);
+
+    // 10: a created PUT.
+    let (mut ledger, logical) = new_ledger();
+    let put = entry
+        .admit_put(
+            attempt(ProviderAttemptClass::PutObject, &logical),
+            put_operation("k-ok"),
+        )
+        .await
+        .unwrap()
+        .execute_direct_put(&mut ledger, BODY)
+        .await
+        .unwrap();
+    charged += 1;
+    assert_eq!(put.response, FragmentTransportResponse::PutCreated);
+    assert_eq!(stub.requests().len(), 11);
+
+    // 11: the endpoint goes away. The request may have left, so the outcome is ambiguous.
+    drop(stub);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (mut ledger, logical) = new_ledger();
+    let put = entry
+        .admit_put(
+            attempt(ProviderAttemptClass::PutObject, &logical),
+            put_operation("k-gone"),
+        )
+        .await
+        .unwrap()
+        .execute_direct_put(&mut ledger, BODY)
+        .await
+        .unwrap();
+    charged += 1;
+    assert_eq!(put.outcome, ProviderAttemptOutcome::Ambiguous);
+    assert!(ledger.poisoned().is_none(), "one request, one grant");
+
+    let grants: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM object_store_retention.object_dispatch_provider_charge_grants",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        grants, charged,
+        "every metered attempt charged exactly once"
+    );
+
     drop(entry);
-    assert_eq!(
-        endpoint.finish().await,
-        2,
-        "closed ledger sends no further HTTP"
-    );
     drop(admin);
     timeout(TIMEOUT, connection).await.unwrap().unwrap();
 }

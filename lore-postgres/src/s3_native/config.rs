@@ -35,13 +35,17 @@ use crate::store::immutable_store::ObjectStoreSettings;
 const S3_SERVICE: &str = "s3";
 
 /// Why the native client could not be built.
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NativeS3BuildError {
     #[error(
-        "no S3 region is configured: set the object store's region setting, AWS_REGION or \
-         AWS_DEFAULT_REGION"
+        "no S3 region is configured: set object_store.region in the postgres plugin config, or \
+         AWS_REGION or AWS_DEFAULT_REGION"
     )]
     MissingRegion,
+    #[error(
+        "no S3 endpoint is configured: set object_store.endpoint_url in the postgres plugin config"
+    )]
+    MissingEndpoint,
     #[error("the S3 endpoint {endpoint:?} is not a URL: {detail}")]
     InvalidEndpoint { endpoint: String, detail: String },
     #[error("the S3 endpoint {0:?} is not http or https")]
@@ -92,20 +96,13 @@ pub async fn build_native_s3_with_credentials(
     object: &ObjectStoreSettings,
     credentials: Option<Arc<dyn ProvideCredentials>>,
 ) -> Result<NativeS3, NativeS3BuildError> {
-    let region = require_region(resolve_region(object.region.as_deref()))?;
-    let endpoint = resolve_endpoint(
-        configured_endpoint(object.endpoint_url.as_deref(), S3_SERVICE),
-        &region,
-    )?;
-
-    let http = HttpClient::new(&HttpClientSettings::default())
-        .map_err(|error| NativeS3BuildError::Transport(error.to_string()))?;
-    let credentials = match credentials {
-        Some(provider) => Arc::new(CachedCredentials::new(provider)),
-        None => default_credentials_chain(&region)
-            .map_err(|error| NativeS3BuildError::Transport(error.to_string()))?,
-    };
-    let timeout = Duration::from_millis(object.timeout_millis);
+    let Parts {
+        http,
+        credentials,
+        region,
+        endpoint,
+        timeout,
+    } = parts(object, credentials)?;
 
     let core = Arc::new(ClientCore::new(
         http.clone(),
@@ -149,6 +146,81 @@ pub async fn build_native_s3_with_credentials(
         bucket: object.bucket.clone(),
         region,
         endpoint,
+    })
+}
+
+/// Build only the single-attempt sender from `object`, with the default credential chain when
+/// `credentials` is `None`.
+///
+/// For the governed fragment transport. It sends nothing: no bucket check, no credential fetch.
+/// The transport's own versioning attestation is its first request.
+///
+/// The endpoint must be configured explicitly, as the SDK path required. No AWS default is
+/// derived from the region for the governed route.
+pub fn build_one_shot(
+    object: &ObjectStoreSettings,
+    credentials: Option<Arc<dyn ProvideCredentials>>,
+) -> Result<OneShotS3, NativeS3BuildError> {
+    if configured_endpoint(object.endpoint_url.as_deref(), S3_SERVICE).is_none() {
+        return Err(NativeS3BuildError::MissingEndpoint);
+    }
+    let Parts {
+        http,
+        credentials,
+        region,
+        endpoint,
+        timeout,
+    } = parts(object, credentials)?;
+    Ok(OneShotS3::new(
+        http,
+        credentials,
+        region,
+        endpoint,
+        timeout,
+        object.bucket.clone(),
+        object.force_path_style,
+    ))
+}
+
+/// What both clients are built from.
+struct Parts {
+    http: HttpClient,
+    credentials: Arc<CachedCredentials>,
+    region: Arc<str>,
+    endpoint: Url,
+    timeout: Duration,
+}
+
+/// Resolve region, endpoint, transport, credentials and budget from `object`. Sends nothing.
+fn parts(
+    object: &ObjectStoreSettings,
+    credentials: Option<Arc<dyn ProvideCredentials>>,
+) -> Result<Parts, NativeS3BuildError> {
+    // A blank setting is no setting: it must not hide AWS_REGION.
+    let explicit = object
+        .region
+        .as_deref()
+        .filter(|region| !region.trim().is_empty());
+    let region = require_region(resolve_region(explicit))?;
+    let endpoint = resolve_endpoint(
+        configured_endpoint(object.endpoint_url.as_deref(), S3_SERVICE),
+        &region,
+    )?;
+
+    let http = HttpClient::new(&HttpClientSettings::default())
+        .map_err(|error| NativeS3BuildError::Transport(error.to_string()))?;
+    let credentials = match credentials {
+        Some(provider) => Arc::new(CachedCredentials::new(provider)),
+        None => default_credentials_chain(&region)
+            .map_err(|error| NativeS3BuildError::Transport(error.to_string()))?,
+    };
+
+    Ok(Parts {
+        http,
+        credentials,
+        region,
+        endpoint,
+        timeout: Duration::from_millis(object.timeout_millis),
     })
 }
 

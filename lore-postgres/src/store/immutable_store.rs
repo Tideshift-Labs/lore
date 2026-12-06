@@ -38,7 +38,6 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-use aws_smithy_types::retry::RetryConfig;
 use bytes::Bytes;
 use bytes::BytesMut;
 use deadpool_postgres::PoolError;
@@ -230,18 +229,16 @@ pub trait StagedEpochCleanup: Send + Sync {
     async fn purge_exact(&self, target: &FragmentPurgeTarget) -> Result<(), StoreError>;
 }
 
-/// Closed configuration refusals from the retry-disabled physical S3 adapter.
+/// Closed configuration refusals from the single-attempt physical S3 adapter.
 ///
 /// These are startup classifications, not provider outcomes. No variant
-/// carries a credential, endpoint, bucket, region, or SDK configuration value.
+/// carries a credential, endpoint, bucket, region, or client configuration value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PostgresFragmentTransportConfigError {
-    #[error("fragment provider S3 client has no resolved retry configuration")]
-    MissingRetryConfiguration,
-    #[error("fragment provider S3 client automatic retry is not disabled")]
-    RetryEnabled,
-    #[error("fragment provider S3 client has no trustworthy resolved region")]
-    MissingResolvedRegion,
+    #[error("fragment provider S3 client is bound to a different bucket than its target")]
+    BucketMismatch,
+    #[error("fragment provider S3 client has an invalid signing region")]
+    InvalidResolvedRegion,
     #[error("fragment provider target has an invalid normalized region")]
     InvalidTargetRegion,
     #[error("fragment provider target region does not match resolved S3 client")]
@@ -269,8 +266,10 @@ pub enum PostgresFragmentTransportConfigError {
 pub enum PostgresFragmentProviderActivationError {
     #[error("fragment provider bucket does not match immutable store bucket")]
     BucketMismatch,
-    #[error("fragment provider requires an explicit resolved S3 endpoint")]
-    MissingResolvedEndpoint,
+    /// The single-attempt client could not be built from `object_store`. A missing
+    /// `object_store.region` lands here, at startup, before any request.
+    #[error("fragment provider S3 client could not be built: {0}")]
+    ObjectClient(#[source] crate::s3_native::NativeS3BuildError),
     #[error("fragment provider S3 transport configuration failed: {0}")]
     Transport(
         #[from]
@@ -296,6 +295,10 @@ pub struct PostgresImmutableStore {
     pool: Pool,
     s3: S3Impl,
     bucket: String,
+    /// The object-store settings this store was built from. The governed route builds its
+    /// single-attempt client from these, so it signs for the same region, sends to the same
+    /// endpoint and uses the same timeout as the byte client.
+    object: ObjectStoreSettings,
     instruments: crate::metrics::Instruments,
     fragment_route: FragmentLifecycleRoute,
     staged_epoch_cleanup: Option<Arc<dyn StagedEpochCleanup>>,
@@ -421,9 +424,8 @@ impl PostgresImmutableStore {
         crate::pool::ensure_schema(&pool, SCHEMA).await?;
 
         // Build the legacy S3-compatible byte client with its existing retry
-        // policy. Coordinated mode derives its separate retry-disabled client
-        // from this client's resolved configuration only when that route is
-        // selected.
+        // policy. Coordinated mode builds its separate single-attempt client
+        // from the same settings only when that route is selected.
         let s3 = build_object_client(&object)
             .await
             .map_err(|error| format!("failed to build S3 client: {error}"))?;
@@ -432,7 +434,8 @@ impl PostgresImmutableStore {
         Ok(Self {
             pool,
             s3,
-            bucket: object.bucket,
+            bucket: object.bucket.clone(),
+            object,
             instruments: crate::metrics::Instruments::new("immutable"),
             fragment_route: FragmentLifecycleRoute::Legacy,
             staged_epoch_cleanup: None,
@@ -534,11 +537,13 @@ impl PostgresImmutableStore {
             .map_err(domain_store_err)
     }
 
-    /// Build the one governed provider entry around a distinct SDK client, then
-    /// select the coordinator route. The new client clones the legacy client's
-    /// resolved configuration and overrides only automatic retry, so credentials,
-    /// endpoint, region, timeouts, and path-style behavior cannot drift. Server
-    /// boot calls this only after readiness chose complete+enabled lifecycle mode.
+    /// Build the one governed provider entry around a single-attempt native
+    /// client, then select the coordinator route. The client is built from the
+    /// same `object_store` settings as the byte client, so endpoint, region,
+    /// credentials source, timeout and path style cannot drift. It has no retry
+    /// path at all. A missing `object_store.region` fails here, at startup.
+    /// Server boot calls this only after readiness chose complete+enabled
+    /// lifecycle mode.
     pub async fn with_fragment_provider(
         self,
         coordinator: PostgresFragmentCoordinator,
@@ -551,23 +556,13 @@ impl PostgresImmutableStore {
         if target.bucket != self.bucket {
             return Err(PostgresFragmentProviderActivationError::BucketMismatch);
         }
-        let resolved_endpoint_url = self
-            .s3
-            .resolved_endpoint_url()
-            .ok_or(PostgresFragmentProviderActivationError::MissingResolvedEndpoint)?;
-        let provider_config = self
-            .s3
-            .sdk_client()
-            .config()
-            .to_builder()
-            .retry_config(RetryConfig::disabled())
-            .build();
+        let client = crate::s3_native::build_one_shot(&self.object, None)
+            .map_err(PostgresFragmentProviderActivationError::ObjectClient)?;
         let transport = super::fragment_transport::PostgresFragmentS3Transport::new(
-            aws_sdk_s3::Client::from_conf(provider_config),
-            target.bucket,
-            target.region,
-            target.endpoint_host,
-            &resolved_endpoint_url,
+            client,
+            &target.bucket,
+            &target.region,
+            &target.endpoint_host,
         )
         .await?;
         let provider = FragmentProviderEntry::connect(

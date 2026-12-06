@@ -44,5 +44,6 @@ pub use config::NativeS3;
 pub use config::NativeS3BuildError;
 pub use config::build_native_s3;
 pub use config::build_native_s3_with_credentials;
+pub use config::build_one_shot;
 pub use one_shot::OneShot;
 pub use one_shot::OneShotS3;

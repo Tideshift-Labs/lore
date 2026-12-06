@@ -367,4 +367,13 @@ For detailed historical context, gotchas, and design invariants, see the [Append
   `connection_acquire_timeout_millis=0` shed reaches it through the stub. Upstream's signer signs
   only `host`, `content-type`, `range` and `x-amz-*`: `if-none-match` is sent but not in
   `SignedHeaders`. The live MinIO test is `#[ignore]` (`LORE_TEST_S3_ENDPOINT/BUCKET/ACCESS_KEY/
-  SECRET_KEY`).
+  SECRET_KEY`).  The governed transport (`store/fragment_transport.rs`) wraps that sender. Its constructor tests use
+  the same stub through `#[path]` (`tests/support/s3_stub.rs`, the one copy). Its `issue*` paths
+  cannot be unit-tested: a `FragmentTransportRequest` is minted only by a real
+  `FragmentProviderEntry`, so the per-operation matrix is the `#[ignore]` test
+  `governed_transport_never_resends_and_maps_every_operation`, run by
+  `tests/run-fragment-retry-conformance-live.ps1` (owned PG container, stub S3, no MinIO; set
+  `LORE_TEST_CARGO_JOBS=2` to cap cargo). The budget fixture in that script fixes the boundary and
+  bucket names (`retry-conformance-*`) and the test needs `ProviderCapabilities::with_listing()`
+  for list calls. A mutant that only the live matrix catches (Get body cut mapped to Throttled) is
+  invisible to the non-live gates.

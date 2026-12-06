@@ -1,20 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Tideshift Labs
 // SPDX-License-Identifier: MIT
 //! S3 adapter behind `lore-fragment-provider`'s unforgeable request port.
+//!
+//! Every provider request goes through [`OneShotS3`], which issues at most one HTTP request per
+//! call and reports the count. There is no retry code path under this adapter, so the "retry
+//! disabled" property holds by construction rather than by a configuration read.
+//!
+//! This adapter changes only which client a governed request uses. Write-behind still stages a
+//! fragment on the shared NFS spool first, and the drain worker moves it to the object store
+//! through this port.
 
 use std::future::Future;
 use std::pin::Pin;
 
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::BucketVersioningStatus;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
+use bytes::Bytes;
+use lore_aws::aws::error::AwsCallError;
+use lore_aws::aws::error::TransportError;
 use lore_fragment_provider::FragmentDirectPutPort;
 use lore_fragment_provider::FragmentDirectPutRequest;
 use lore_fragment_provider::FragmentGetExchange;
 use lore_fragment_provider::FragmentGetPort;
 use lore_fragment_provider::FragmentGetRequest;
 use lore_fragment_provider::FragmentGetResponse;
+use lore_fragment_provider::FragmentObjectVersion;
 use lore_fragment_provider::FragmentTransportExchange;
 use lore_fragment_provider::FragmentTransportOperation;
 use lore_fragment_provider::FragmentTransportPort;
@@ -23,89 +31,96 @@ use lore_fragment_provider::FragmentTransportResponse;
 use lore_fragment_provider::ProviderAttemptOutcome;
 
 use super::immutable_store::PostgresFragmentTransportConfigError;
-use crate::s3_sdk::aws_error::is_retryable_sdk_error;
-use crate::s3_sdk::net_http_client::HttpRequestAttemptCounter;
+use crate::s3_native::OneShot;
+use crate::s3_native::OneShotS3;
+use crate::s3_native::bucket::BucketVersioning;
+use crate::s3_native::classify::is_get_not_found;
+use crate::s3_native::classify::is_head_not_found;
+use crate::s3_native::classify::is_precondition_failed;
+use crate::s3_native::classify::is_retryable;
+use crate::s3_native::metadata::from_pairs;
+use crate::s3_native::metadata::to_pairs;
 
 #[cfg(test)]
 mod tests;
 
-/// A retry-disabled S3 client that can be invoked only with a request minted by
-/// the fragment-provider seam after admission and charge.
+/// A single-attempt S3 client that can be invoked only with a request minted by the
+/// fragment-provider seam after admission and charge.
 pub(crate) struct PostgresFragmentS3Transport {
-    client: aws_sdk_s3::Client,
-    bucket: String,
+    client: OneShotS3,
     region: String,
     endpoint_host: String,
 }
 
-/// Proof that the exact retry-disabled client observed the exact bucket as
-/// never versioned.
+/// Proof that the exact single-attempt client observed its exact bucket as never versioned.
 ///
-/// The fields are private and the only constructor is the startup
-/// `GetBucketVersioning` probe below. Production transport construction must
-/// consume this value, so a caller cannot substitute an unprobed client or a
-/// different bucket after attestation.
+/// The field is private and the only constructor is the startup `GetBucketVersioning` probe below.
+/// Production transport construction must consume this value, so a caller cannot substitute an
+/// unprobed client or a different bucket after attestation.
 struct UnversionedBucketAttestation {
-    client: aws_sdk_s3::Client,
-    bucket: String,
+    client: OneShotS3,
 }
 
 impl PostgresFragmentS3Transport {
+    /// Bind `client` to the cell's provider target.
+    ///
+    /// The client's bucket, signing region and endpoint host must all equal the target's. Then the
+    /// bucket must attest as never versioned with exactly one request.
     pub(crate) async fn new(
-        client: aws_sdk_s3::Client,
-        bucket: String,
-        region: String,
-        endpoint_host: String,
-        resolved_endpoint_url: &str,
+        client: OneShotS3,
+        bucket: &str,
+        region: &str,
+        endpoint_host: &str,
     ) -> Result<Self, PostgresFragmentTransportConfigError> {
-        let retry = client
-            .config()
-            .retry_config()
-            .ok_or(PostgresFragmentTransportConfigError::MissingRetryConfiguration)?;
-        if retry.has_retry() || retry.max_attempts() != 1 {
-            return Err(PostgresFragmentTransportConfigError::RetryEnabled);
+        if client.bucket() != bucket {
+            return Err(PostgresFragmentTransportConfigError::BucketMismatch);
         }
-        let resolved_region = client
-            .config()
-            .region()
-            .and_then(|value| normalize_region(value.as_ref()))
-            .ok_or(PostgresFragmentTransportConfigError::MissingResolvedRegion)?;
-        let target_region = normalize_region(&region)
+        let resolved_region = normalize_region(client.region())
+            .ok_or(PostgresFragmentTransportConfigError::InvalidResolvedRegion)?;
+        let target_region = normalize_region(region)
             .ok_or(PostgresFragmentTransportConfigError::InvalidTargetRegion)?;
         if resolved_region != target_region {
             return Err(PostgresFragmentTransportConfigError::RegionMismatch);
         }
-        let resolved_endpoint_host = normalize_endpoint_host(resolved_endpoint_url)
+        let resolved_endpoint_host = normalize_endpoint_host(client.endpoint().as_str())
             .ok_or(PostgresFragmentTransportConfigError::MissingResolvedEndpoint)?;
-        let target_endpoint_host = normalize_dns_name(&endpoint_host)
+        let target_endpoint_host = normalize_dns_name(endpoint_host)
             .ok_or(PostgresFragmentTransportConfigError::InvalidTargetEndpoint)?;
         if resolved_endpoint_host != target_endpoint_host {
             return Err(PostgresFragmentTransportConfigError::EndpointMismatch);
         }
-        let attestation = attest_unversioned_bucket(client, bucket).await?;
+        let attestation = attest_unversioned_bucket(client).await?;
         Ok(Self {
             client: attestation.client,
-            bucket: attestation.bucket,
             region: target_region,
             endpoint_host: target_endpoint_host,
         })
     }
 
     fn target_matches(&self, target: lore_fragment_provider::FragmentTransportTarget<'_>) -> bool {
-        target.bucket() == self.bucket
+        target.bucket() == self.client.bucket()
             && target.region() == self.region
             && target.endpoint_host() == self.endpoint_host
     }
 
-    fn exchange(
-        counter: &HttpRequestAttemptCounter,
-        outcome: ProviderAttemptOutcome,
+    /// The exchange for a one-shot call: its count and outcome, and `response`.
+    fn exchange<T>(
+        shot: &OneShot<T>,
         response: FragmentTransportResponse,
     ) -> FragmentTransportExchange {
         FragmentTransportExchange {
-            outcome,
-            provider_requests_issued: counter.issued(),
+            outcome: shot.outcome(),
+            provider_requests_issued: shot.issued,
             response,
+        }
+    }
+
+    /// The exchange for a request this adapter refused before sending anything.
+    fn refused() -> FragmentTransportExchange {
+        FragmentTransportExchange {
+            outcome: ProviderAttemptOutcome::Decisive,
+            provider_requests_issued: 0,
+            response: FragmentTransportResponse::DefiniteFailure,
         }
     }
 
@@ -114,141 +129,62 @@ impl PostgresFragmentS3Transport {
         request: FragmentTransportRequest<'_>,
     ) -> FragmentTransportExchange {
         if !self.target_matches(request.target()) {
-            return FragmentTransportExchange {
-                outcome: ProviderAttemptOutcome::Decisive,
-                provider_requests_issued: 0,
-                response: FragmentTransportResponse::DefiniteFailure,
-            };
+            return Self::refused();
         }
         match request.operation() {
             FragmentTransportOperation::Head { object_key } => {
-                let counter = HttpRequestAttemptCounter::default();
-                let result = counter
-                    .count_connector_attempts(
-                        self.client
-                            .head_object()
-                            .bucket(&self.bucket)
-                            .key(object_key)
-                            .send(),
-                    )
-                    .await;
-                match result {
-                    Ok(output) => Self::exchange(
-                        &counter,
-                        ProviderAttemptOutcome::Decisive,
-                        FragmentTransportResponse::Head {
-                            metadata: output.metadata().map_or_default(|metadata| {
-                                metadata
-                                    .iter()
-                                    .map(|(key, value)| (key.clone(), value.clone()))
-                                    .collect()
-                            }),
-                            content_length: output
-                                .content_length()
-                                .and_then(|size| u64::try_from(size).ok())
-                                .unwrap_or_default(),
-                        },
-                    ),
-                    Err(error) => {
-                        let response = if error
-                            .as_service_error()
-                            .is_some_and(|service| service.is_not_found())
-                        {
-                            FragmentTransportResponse::NotFound
-                        } else {
-                            FragmentTransportResponse::DefiniteFailure
-                        };
-                        Self::exchange(&counter, sdk_outcome(&error), response)
-                    }
-                }
+                let shot = self.client.head_object(object_key).await;
+                let response = match &shot.result {
+                    Ok(head) => FragmentTransportResponse::Head {
+                        metadata: to_pairs(&head.metadata),
+                        content_length: head.content_length.unwrap_or_default(),
+                    },
+                    Err(error) if is_head_not_found(error) => FragmentTransportResponse::NotFound,
+                    Err(_) => FragmentTransportResponse::DefiniteFailure,
+                };
+                Self::exchange(&shot, response)
             }
             FragmentTransportOperation::ListVersions { object_key } => {
-                let counter = HttpRequestAttemptCounter::default();
-                let result = counter
-                    .count_connector_attempts(
-                        self.client
-                            .list_object_versions()
-                            .bucket(&self.bucket)
-                            .prefix(object_key)
-                            .send(),
-                    )
-                    .await;
-                match result {
-                    Ok(output) => Self::exchange(
-                        &counter,
-                        ProviderAttemptOutcome::Decisive,
-                        FragmentTransportResponse::Versions(
-                            output
-                                .versions()
-                                .iter()
-                                .filter(|version| version.key() == Some(object_key.as_str()))
-                                .filter_map(|version| {
-                                    Some(lore_fragment_provider::FragmentObjectVersion {
-                                        version_id: version.version_id()?.to_string(),
-                                        is_latest: version.is_latest().unwrap_or(false),
-                                    })
+                // One page, as the SDK path sent one `ListObjectVersions` call. Delete markers are
+                // not versions here: the SDK's `versions()` excluded them too.
+                let shot = self.client.list_versions_page(Some(object_key), None).await;
+                let response = match &shot.result {
+                    Ok(page) => FragmentTransportResponse::Versions(
+                        page.versions_of(object_key)
+                            .filter(|version| !version.is_delete_marker)
+                            .filter_map(|version| {
+                                Some(FragmentObjectVersion {
+                                    version_id: version.version_id.clone()?,
+                                    is_latest: version.is_latest,
                                 })
-                                .collect(),
-                        ),
+                            })
+                            .collect(),
                     ),
-                    Err(error) => Self::exchange(
-                        &counter,
-                        sdk_outcome(&error),
-                        FragmentTransportResponse::DefiniteFailure,
-                    ),
-                }
+                    Err(_) => FragmentTransportResponse::DefiniteFailure,
+                };
+                Self::exchange(&shot, response)
             }
             FragmentTransportOperation::DeleteVersion {
                 object_key,
                 version_id,
             } => {
-                let counter = HttpRequestAttemptCounter::default();
-                let result = counter
-                    .count_connector_attempts(
-                        self.client
-                            .delete_object()
-                            .bucket(&self.bucket)
-                            .key(object_key)
-                            .version_id(version_id)
-                            .send(),
-                    )
+                let shot = self
+                    .client
+                    .delete_object(object_key, Some(version_id))
                     .await;
-                match result {
-                    Ok(_) => Self::exchange(
-                        &counter,
-                        ProviderAttemptOutcome::Decisive,
-                        FragmentTransportResponse::Deleted,
-                    ),
-                    Err(error) => Self::exchange(
-                        &counter,
-                        sdk_outcome(&error),
-                        FragmentTransportResponse::DefiniteFailure,
-                    ),
-                }
+                let response = match &shot.result {
+                    Ok(()) => FragmentTransportResponse::Deleted,
+                    Err(_) => FragmentTransportResponse::DefiniteFailure,
+                };
+                Self::exchange(&shot, response)
             }
             FragmentTransportOperation::DeleteExact { object_key } => {
-                let counter = HttpRequestAttemptCounter::default();
-                let result = counter
-                    .count_connector_attempts(
-                        self.client
-                            .delete_object()
-                            .bucket(&self.bucket)
-                            .key(object_key)
-                            .send(),
-                    )
-                    .await;
-                match result {
-                    Ok(_) => Self::exchange(
-                        &counter,
-                        ProviderAttemptOutcome::Decisive,
-                        FragmentTransportResponse::Deleted,
-                    ),
-                    Err(error) => Self::exchange(
-                        &counter,
-                        sdk_outcome(&error),
-                        FragmentTransportResponse::DefiniteFailure,
-                    ),
-                }
+                let shot = self.client.delete_object(object_key, None).await;
+                let response = match &shot.result {
+                    Ok(()) => FragmentTransportResponse::Deleted,
+                    Err(_) => FragmentTransportResponse::DefiniteFailure,
+                };
+                Self::exchange(&shot, response)
             }
         }
     }
@@ -258,57 +194,28 @@ impl PostgresFragmentS3Transport {
         request: FragmentDirectPutRequest<'_>,
     ) -> FragmentTransportExchange {
         if !self.target_matches(request.target()) {
-            return FragmentTransportExchange {
-                outcome: ProviderAttemptOutcome::Decisive,
-                provider_requests_issued: 0,
-                response: FragmentTransportResponse::DefiniteFailure,
-            };
+            return Self::refused();
         }
         let Some(body) = request.body() else {
-            return FragmentTransportExchange {
-                outcome: ProviderAttemptOutcome::Decisive,
-                provider_requests_issued: 0,
-                response: FragmentTransportResponse::DefiniteFailure,
-            };
+            return Self::refused();
         };
         let operation = request.operation();
-        let counter = HttpRequestAttemptCounter::default();
-        // boxed: future is ~21 KB on the stack
-        let result = Box::pin(
-            counter.count_connector_attempts(
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(&operation.object_key)
-                    .if_none_match("*")
-                    .set_metadata(Some(operation.metadata.iter().cloned().collect()))
-                    .body(ByteStream::from(body.to_vec()))
-                    .send(),
-            ),
-        )
-        .await;
-        match result {
-            Ok(_) => Self::exchange(
-                &counter,
-                ProviderAttemptOutcome::Decisive,
-                FragmentTransportResponse::PutCreated,
-            ),
-            Err(error) => {
-                let precondition = error
-                    .as_service_error()
-                    .and_then(ProvideErrorMetadata::code)
-                    .is_some_and(|code| code == "PreconditionFailed");
-                Self::exchange(
-                    &counter,
-                    conditional_put_outcome(&error),
-                    if precondition {
-                        FragmentTransportResponse::PutPreconditionFailed
-                    } else {
-                        FragmentTransportResponse::DefiniteFailure
-                    },
-                )
+        let shot = self
+            .client
+            .put_object_if_absent(
+                &operation.object_key,
+                Bytes::copy_from_slice(body),
+                &from_pairs(&operation.metadata),
+            )
+            .await;
+        let response = match &shot.result {
+            Ok(()) => FragmentTransportResponse::PutCreated,
+            Err(error) if is_precondition_failed(error) => {
+                FragmentTransportResponse::PutPreconditionFailed
             }
-        }
+            Err(_) => FragmentTransportResponse::DefiniteFailure,
+        };
+        Self::exchange(&shot, response)
     }
 
     async fn issue_get_request(&self, request: FragmentGetRequest<'_>) -> FragmentGetExchange {
@@ -319,91 +226,62 @@ impl PostgresFragmentS3Transport {
                 response: FragmentGetResponse::DefiniteFailure,
             };
         }
-        let counter = HttpRequestAttemptCounter::default();
-        let result = counter
-            .count_connector_attempts(
-                self.client
-                    .get_object()
-                    .bucket(&self.bucket)
-                    .key(&request.operation().object_key)
-                    .send(),
-            )
+        let shot = self
+            .client
+            .get_object(&request.operation().object_key)
             .await;
-        match result {
-            Ok(output) => {
-                let metadata = output.metadata().map_or_default(|metadata| {
-                    metadata
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect()
-                });
-                match output.body.collect().await {
-                    Ok(body) => FragmentGetExchange {
-                        outcome: ProviderAttemptOutcome::Decisive,
-                        provider_requests_issued: counter.issued(),
-                        response: FragmentGetResponse::Found {
-                            bytes: body.into_bytes().to_vec(),
-                            metadata,
-                        },
-                    },
-                    Err(_) => FragmentGetExchange {
-                        outcome: ProviderAttemptOutcome::Ambiguous,
-                        provider_requests_issued: counter.issued(),
-                        response: FragmentGetResponse::AmbiguousFailure,
-                    },
-                }
+        let outcome = shot.outcome();
+        let response = match &shot.result {
+            Ok(object) => FragmentGetResponse::Found {
+                bytes: object.bytes.to_vec(),
+                metadata: to_pairs(&object.metadata),
+            },
+            Err(error) if is_get_not_found(error) => FragmentGetResponse::NotFound,
+            // The answer started and its body did not arrive whole. The SDK path read the body
+            // after `send()` returned and reported this case as ambiguous, not as a throttle.
+            Err(AwsCallError::Transport(TransportError::Body(_))) => {
+                FragmentGetResponse::AmbiguousFailure
             }
-            Err(error) => {
-                let response = if error
-                    .as_service_error()
-                    .is_some_and(|service| service.is_no_such_key())
-                {
-                    FragmentGetResponse::NotFound
-                } else if is_retryable_sdk_error(&error) {
-                    FragmentGetResponse::Throttled
-                } else if sdk_outcome(&error) == ProviderAttemptOutcome::Ambiguous {
-                    FragmentGetResponse::AmbiguousFailure
-                } else {
-                    FragmentGetResponse::DefiniteFailure
-                };
-                FragmentGetExchange {
-                    outcome: sdk_outcome(&error),
-                    provider_requests_issued: counter.issued(),
-                    response,
-                }
+            Err(error) if is_retryable(error) => FragmentGetResponse::Throttled,
+            Err(_) if outcome == ProviderAttemptOutcome::Ambiguous => {
+                FragmentGetResponse::AmbiguousFailure
             }
+            Err(_) => FragmentGetResponse::DefiniteFailure,
+        };
+        FragmentGetExchange {
+            outcome,
+            provider_requests_issued: shot.issued,
+            response,
         }
     }
 }
 
 /// Perform the sole bucket-level provider read used by runtime activation.
 ///
-/// This probe is unmetered and does not enter the dispatch database or charge
-/// authority. The retry-disabled client must reach the connector exactly once.
-/// Source construction exposes no bucket-versioning mutation operation; an
-/// external IAM policy remains responsible for denying that permission.
+/// This probe is unmetered and does not enter the dispatch database or charge authority. It must
+/// issue exactly one request. Source construction exposes no bucket-versioning mutation operation;
+/// an external IAM policy remains responsible for denying that permission.
 async fn attest_unversioned_bucket(
-    client: aws_sdk_s3::Client,
-    bucket: String,
+    client: OneShotS3,
 ) -> Result<UnversionedBucketAttestation, PostgresFragmentTransportConfigError> {
-    let counter = HttpRequestAttemptCounter::default();
-    let result = counter
-        .count_connector_attempts(client.get_bucket_versioning().bucket(&bucket).send())
-        .await;
-    if counter.issued() != 1 {
+    let shot = client.bucket_versioning().await;
+    if shot.issued != 1 {
         return Err(PostgresFragmentTransportConfigError::BucketVersioningAttemptCount);
     }
-    let output =
-        result.map_err(|_err| PostgresFragmentTransportConfigError::BucketVersioningProbeFailed)?;
-    match output.status() {
-        None => Ok(UnversionedBucketAttestation { client, bucket }),
-        Some(BucketVersioningStatus::Enabled) => {
+    let status = shot
+        .result
+        .map_err(|_err| PostgresFragmentTransportConfigError::BucketVersioningProbeFailed)?;
+    match status {
+        BucketVersioning::NeverEnabled => Ok(UnversionedBucketAttestation { client }),
+        BucketVersioning::Enabled => {
             Err(PostgresFragmentTransportConfigError::BucketVersioningEnabled)
         }
-        Some(BucketVersioningStatus::Suspended) => {
+        BucketVersioning::Suspended => {
             Err(PostgresFragmentTransportConfigError::BucketVersioningSuspended)
         }
-        Some(_) => Err(PostgresFragmentTransportConfigError::BucketVersioningUnknown),
+        BucketVersioning::Other(_) => {
+            Err(PostgresFragmentTransportConfigError::BucketVersioningUnknown)
+        }
     }
 }
 
@@ -489,25 +367,5 @@ impl FragmentGetPort for PostgresFragmentS3Transport {
         request: FragmentGetRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = FragmentGetExchange> + Send + 'a>> {
         Box::pin(self.issue_get_request(request))
-    }
-}
-
-fn sdk_outcome<E, R>(error: &SdkError<E, R>) -> ProviderAttemptOutcome {
-    match error {
-        SdkError::ServiceError(_) => ProviderAttemptOutcome::Decisive,
-        _ => ProviderAttemptOutcome::Ambiguous,
-    }
-}
-
-// Reason: `ResponseError` names the same outcome the wildcard already covers, but it is named
-// on purpose - an HTTP response parsing failure cannot prove whether the conditional PUT reached
-// the provider, so it is ambiguous for its own reason, not by falling through a catch-all.
-// `tests/fragment_transport_source_pins.rs` pins this arm's presence.
-#[allow(clippy::match_same_arms)]
-fn conditional_put_outcome<E, R>(error: &SdkError<E, R>) -> ProviderAttemptOutcome {
-    match error {
-        SdkError::ServiceError(_) => ProviderAttemptOutcome::Decisive,
-        SdkError::ResponseError(_) => ProviderAttemptOutcome::Ambiguous,
-        _ => ProviderAttemptOutcome::Ambiguous,
     }
 }
