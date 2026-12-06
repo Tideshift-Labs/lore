@@ -20,6 +20,7 @@
 pub mod domain;
 pub mod metrics;
 pub mod pool;
+pub mod s3_native;
 pub mod s3_sdk;
 pub mod statement_cache;
 pub mod store;

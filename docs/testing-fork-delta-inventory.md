@@ -356,3 +356,15 @@ For detailed historical context, gotchas, and design invariants, see the [Append
   it solely so tests can use `lore_base::lore_spawn!` (the workspace `clippy.toml`, resolved from the
   nearest ancestor since the crate has no `clippy.toml` of its own, forbids raw
   `tokio::spawn`/`JoinSet::spawn` even in tests).
+
+- **Native S3 adapter [SERVER, `lore-postgres/src/s3_native/`]**: unit tests sit in each file
+  (`--lib s3_native`: classifier table, XML fixtures, config, metadata pins). The single-attempt
+  sender is tested against a local `TcpListener` stub in `lore-postgres/tests/s3_native_one_shot.rs`
+  (`--test s3_native_one_shot`), asserting `issued` AND the request count the stub saw. The stub
+  must be a `std` listener converted with `TcpListener::from_std` inside a `lore_spawn!` task. A
+  HEAD answer has no body, so use GET to test error codes. `Build`-class errors return before
+  `send_once`'s `never_sent` check, so only a `max_connections=1` +
+  `connection_acquire_timeout_millis=0` shed reaches it through the stub. Upstream's signer signs
+  only `host`, `content-type`, `range` and `x-amz-*`: `if-none-match` is sent but not in
+  `SignedHeaders`. The live MinIO test is `#[ignore]` (`LORE_TEST_S3_ENDPOINT/BUCKET/ACCESS_KEY/
+  SECRET_KEY`).
