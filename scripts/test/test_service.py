@@ -980,7 +980,7 @@ def udp_sockets(pid: int) -> set[str]:
     platform.system() != "Linux", reason="reads the service's sockets from /proc"
 )
 def test_the_service_closes_connections_no_command_has_used_for_the_timeout(
-    new_lore_repo, lore_service_runner, global_dir_name
+    new_lore_repo, lore_service_runner, global_dir_name, request
 ):
     """The service keeps the connections a command opened for the next command,
     which reuses them, and closes them once no command has used them for
@@ -990,6 +990,10 @@ def test_the_service_closes_connections_no_command_has_used_for_the_timeout(
     Read from the service's UDP sockets, one for each storage connection, so a
     connection the service closed but still holds would show as open.
     """
+    if request.config.getoption("--use-grpc"):
+        # FORK-LOCAL (Tideshift): `--use-grpc` makes every command speak gRPC (TCP), on the
+        # session's own server too (tried), so the push opens no QUIC (UDP) socket to count.
+        pytest.skip("counts QUIC (UDP) sockets; --use-grpc sends storage over TCP")
     config = Path(global_dir_name) / "config" / "config.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(

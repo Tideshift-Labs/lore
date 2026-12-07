@@ -218,12 +218,14 @@ class ManagedAuth:
             self.identities[token] = (subject, {})
         return token
 
-    def grant(self, token, repository, *, admin=False):
+    def grant(self, token, repository, *, admin=False, actions=()):
+        """Grant read and write on `repository`, with admin if `admin`, and `actions` besides
+        (for example `obliterate`, which the server checks as its own action)."""
         resource = "urc-" + uuid.UUID(repository).hex
         with self.lock:
             self.identities[token][1][resource] = (
                 ("read", "write", "admin") if admin else ("read", "write")
-            )
+            ) + tuple(actions)
 
     def subject(self, token):
         with self.lock:

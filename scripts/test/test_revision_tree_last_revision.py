@@ -24,6 +24,20 @@ from thin_client import (
 from lore import Lore
 
 
+@pytest.fixture
+def new_lore_repo(new_lore_repo, lore_remote_url):
+    """FORK-LOCAL (Tideshift): repositories on the main server, which `lore_grpc_target` names.
+
+    Under `--use-grpc` the fork puts repositories on the managed server, where a wire call to
+    the main server finds no revision. Without the flag this changes nothing."""
+
+    def create(*args, **kwargs):
+        kwargs.setdefault("remote_url", lore_remote_url)
+        return new_lore_repo(*args, **kwargs)
+
+    return create
+
+
 def _by_path(nodes):
     """Index a tree walk by path; asserts uniqueness so a missing entry
     surfaces at lookup time rather than as an arbitrary duplicate."""

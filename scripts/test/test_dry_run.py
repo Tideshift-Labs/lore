@@ -119,7 +119,11 @@ def test_dry_run_layer_add_creates_no_remote_branch(new_lore_repo):
 @pytest.mark.parametrize("scope", ["branch", "repository"])
 def test_dry_run_metadata_set_changes_no_remote_metadata(new_lore_repo, scope):
     """`metadata set --dry-run` stores no value on the remote, where `metadata set` does."""
-    repo = _committed_repository(new_lore_repo)
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on setting repository metadata
+    # asks for admin as well as write, so that scope grants admin (upstream: write-only).
+    repo = _committed_repository(
+        lambda name: new_lore_repo(name, repository_admin=scope == "repository")
+    )
     set_metadata = getattr(repo, f"{scope}_metadata_set")
     get_metadata = getattr(repo, f"{scope}_metadata_get")
 

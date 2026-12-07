@@ -1188,7 +1188,11 @@ def test_link_archived_parent_branch_does_not_disturb_link_resolution(new_lore_r
 @pytest.mark.smoke
 def test_link_branch_archive_warns_of_refusing_link(new_lore_repo):
     """A link refusing the archive is a warning naming its repository: the archive succeeds."""
-    repo, link_repo = make_parent_with_link(new_lore_repo)
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on protecting a branch asks for
+    # admin, so these repositories grant admin (upstream: write-only).
+    repo, link_repo = make_parent_with_link(
+        lambda *args, **kwargs: new_lore_repo(*args, repository_admin=True, **kwargs)
+    )
 
     repo.branch_create("feature")
     repo.push()

@@ -232,6 +232,10 @@ class MockOidcProvider:
         self.refresh_token_lifetime: int | None = None
         # The advertised `revocation_endpoint`; `None` leaves it out.
         self.revocation_endpoint: str | None = None
+        # FORK-LOCAL (Tideshift): a `resources` claim every token carries that names none of
+        # its own. The fork refuses GlobalGrantsAuthorizer, so its OIDC test server authorizes
+        # from that claim, and a test that reaches a repository with a login token sets it.
+        self.login_resources: list[dict] | None = None
         self._logins = 0
         self._minted: set[str] = set()
         self._server: _Server | None = None
@@ -270,6 +274,7 @@ class MockOidcProvider:
             self.refresh_tokens.clear()
             self.lose_refresh_answers = False
             self.revocation_endpoint = None
+            self.login_resources = None
 
     def reset_requests(self) -> None:
         with self._lock:
@@ -564,6 +569,8 @@ class MockOidcProvider:
         }
         if user.identity is not None:
             claims["identity"] = user.identity
+        if resources is None:
+            resources = self.login_resources
         if resources is not None:
             claims["resources"] = resources
         token = self._sign(claims)

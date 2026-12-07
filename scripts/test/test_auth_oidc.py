@@ -60,11 +60,20 @@ OIDC_CONFIG = """
 [server.auth]
 jwt_issuer = "{issuer}"
 jwt_audience = ["{audience}"]
+# FORK-LOCAL (Tideshift): `[server.auth]` alone selects GlobalGrantsAuthorizer, which the
+# fork refuses at startup. Authorize from the token's `resources` claim instead.
+resource_claim = "resources"
 
 [server.auth.oidc]
 client_id = "{client_id}"
 scopes = ["openid"]
 """
+
+
+# FORK-LOCAL (Tideshift): the fork's OIDC test server authorizes from the token's `resources`
+# claim (see OIDC_CONFIG), so a test whose login token reaches a repository sets this on the
+# provider: a grant of every repository, as GlobalGrantsAuthorizer gave any verified token.
+EVERY_REPOSITORY = [{"resource_id": "urc-*", "permission": ["read", "write"]}]
 
 
 @pytest.fixture(scope="module")
@@ -487,6 +496,7 @@ def test_a_push_after_login_sends_the_login_token_unexchanged(oidc_env, make_rep
     Tier 1: the login token authorizes the push itself, and the provider is
     asked for no exchange."""
     provider = oidc_env.provider
+    provider.login_resources = EVERY_REPOSITORY
     repo = make_repo()
     repo.run(urc_args=["auth", "login", oidc_env.remote_url, "--no-browser"])
     repo.repository_create()
@@ -515,6 +525,7 @@ def test_an_expired_login_is_refreshed_without_interaction(oidc_env, make_repo):
     refresh token comes back, still answers. `auth info` refreshes too, and
     reports the new token and the new refresh token's deadline."""
     provider = oidc_env.provider
+    provider.login_resources = EVERY_REPOSITORY
     provider.token_lifetime = -60
     provider.refresh_token_lifetime = 86400
     repo = make_repo()

@@ -36,13 +36,14 @@ def push_and_presign(
     # FORK-LOCAL (Tideshift): under `--use-grpc` the repository lives on the
     # managed, signed server, because the fork's managed push needs a signed
     # credential. Vend there (`ports` are `managed_cli_ports`), as a service
-    # account granted the repository (`identity` is `managed_cli_identity`): an
-    # auth-on server lets only service accounts vend, which the authless server
-    # upstream uses grants to every caller. The redemption URL needs no token.
+    # account granted the repository (`identity` is `managed_cli_identity`).
+    # Vending asks for the `presign` action (upstream 483c96ff and its
+    # follow-up), which the authless server upstream uses grants to every
+    # caller. The redemption URL needs no token.
     auth, _remote, token = identity
     resource = "urc-" + repo.get_id().replace("-", "")
     service = auth.sign(
-        auth.subject(token), {resource: ("read",)}, service_account=True
+        auth.subject(token), {resource: ("read", "presign")}, service_account=True
     )
 
     connection = http.client.HTTPConnection(hostname, ports["http"])

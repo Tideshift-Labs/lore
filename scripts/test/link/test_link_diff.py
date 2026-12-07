@@ -658,15 +658,17 @@ def test_thin_client_diff_partitions_each_link_under_its_own_repository(
 
 @pytest.mark.smoke
 def test_thin_client_three_way_diff_partitions_pin_moved_over_unchanged_content(
-    new_lore_repo, lore_grpc_target
+    new_authless_lore_repo, lore_grpc_target
 ):
     """A branch that moves a link's pin to a revision with the same mounted
     content diverges from main in a 3-way diff. The content walk finds nothing
     under the link, and the stream must still announce the linked repository,
     as it does to a caller who may not read it."""
     link_path = "libs/shared"
+    # FORK-LOCAL (Tideshift): on the main server `lore_grpc_target` names. Under `--use-grpc`
+    # `new_lore_repo` puts repositories on the managed server instead.
     repo, link_repo, _, pin_v2 = parent_linking_the_first_of_two_pins(
-        new_lore_repo,
+        lambda name=None, **kwargs: new_authless_lore_repo(name=name, **kwargs),
         link_path,
         STABLE_MOUNTED_FILES,
         {"outside/v2.txt": "v2\n"},

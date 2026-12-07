@@ -129,7 +129,9 @@ def test_obliterate(new_lore_repo, scratch_dir):
 def test_obliterate_warns_before_reporting_deletion_and_still_removes_content(
     new_lore_repo, by_path, superseded
 ):
-    repo: Lore = new_lore_repo("ObliterateLatestWarning")
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the managed identity holds read and write
+    # only, and the server checks obliterate as its own action, so grant it.
+    repo: Lore = new_lore_repo("ObliterateLatestWarning", repository_actions=("obliterate",))
     repo.write_commit_push("First", {"probe.txt": "current content\n"}, offline=True)
     repo.push()
     info = repo.file_info("probe.txt")[0]
@@ -178,7 +180,9 @@ def test_obliterate_warns_before_reporting_deletion_and_still_removes_content(
 def test_clone_and_sync_materialize_available_files_after_obliteration(
     new_lore_repo, scratch_dir
 ):
-    repo: Lore = new_lore_repo("ObliterateContinue")
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the managed identity holds read and write
+    # only, and the server checks obliterate as its own action, so grant it.
+    repo: Lore = new_lore_repo("ObliterateContinue", repository_actions=("obliterate",))
     repo.write_commit_push(
         "Base",
         {"base.txt": "base content\n", "changed.txt": "changed in revision 1\n"},
@@ -241,7 +245,9 @@ def test_clone_and_sync_materialize_available_files_after_obliteration(
 def test_obliterate_dry_run_removes_nothing(new_lore_repo, scratch_dir):
     """`file obliterate --dry-run` keeps the content in the local store and on the remote,
     where `file obliterate` removes it."""
-    repo: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the managed identity holds read and write
+    # only, and the server checks obliterate as its own action, so grant it.
+    repo: Lore = new_lore_repo(repository_actions=("obliterate",))
     repo.write_commit_push("First", {"secret.txt": b"secret content\n"})
 
     output = repo.file_obliterate(path="secret.txt", dry_run=True)
@@ -266,8 +272,10 @@ def test_obliterate_removes_only_the_addressed_instance(new_lore_repo):
     """Obliterating one address keeps byte-identical content at other addresses, in the
     same repository and in another one."""
     shared = b"byte-identical wherever it lives"
-    repo_a: Lore = new_lore_repo()
-    repo_b: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the managed identity holds read and write
+    # only, and the server checks obliterate as its own action, so grant it.
+    repo_a: Lore = new_lore_repo(repository_actions=("obliterate",))
+    repo_b: Lore = new_lore_repo(repository_actions=("obliterate",))
     repo_a.write_commit_push("seed a", {"twin.txt": shared, "sibling.txt": shared})
     # Off the branch head, so the obliterate does not warn and leave the clone failing.
     repo_a.write_commit_push("replace twin", {"twin.txt": b"different content now"})

@@ -1079,7 +1079,9 @@ def test_link_add_refuses_a_url_in_a_repository_without_a_remote(
     new_lore_repo, monkeypatch
 ):
     monkeypatch.delenv("LORE_REMOTE_URL", raising=False)
-    parent: Lore = new_lore_repo(create_repo=False)
+    # FORK-LOCAL (Tideshift): an empty `remote_url` keeps `--use-grpc` from giving the
+    # repository the managed server as its remote; without the flag it changes nothing.
+    parent: Lore = new_lore_repo(create_repo=False, remote_url="")
     parent.repository_create(offline=True)
 
     with pytest.raises(LoreException) as refused:

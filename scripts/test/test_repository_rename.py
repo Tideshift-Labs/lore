@@ -19,6 +19,21 @@ from lore import Lore
 NOT_FOUND_CODES = (NOT_FOUND, REPOSITORY_NOT_FOUND)
 
 
+@pytest.fixture
+def new_lore_repo(new_lore_repo, lore_remote_url):
+    """FORK-LOCAL (Tideshift): repositories on the session's own server, never the managed one.
+
+    Under `--use-grpc` the fork puts repositories on a managed server that registers them
+    through the auth service's RebacApi, and upstream answers a rename there `UNIMPLEMENTED`
+    (83835958): RebacApi has no rename. Without the flag this changes nothing."""
+
+    def create(*args, **kwargs):
+        kwargs.setdefault("remote_url", lore_remote_url)
+        return new_lore_repo(*args, **kwargs)
+
+    return create
+
+
 def remote_url_of(repo: Lore, name: str) -> str:
     """The URL of the repository `name` on `repo`'s remote."""
     remote = repo.remote.rstrip("/")

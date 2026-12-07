@@ -183,7 +183,10 @@ def new_lore_repo(
         environment_vars: dict[str, str] | None = None,
         repository_admin=False,
         remote_name=None,
+        repository_actions=(),
     ):
+        # `repository_actions` are actions the managed identity holds besides read and write
+        # (and admin), such as `obliterate`. Without the managed identity they change nothing.
         # `remote_name` places the repository under a chosen name (for example a
         # scoped `org/project`) on whichever server this fixture would pick by
         # default, the managed one included. A full `remote_path` instead pins
@@ -210,7 +213,9 @@ def new_lore_repo(
         ):
             managed, remote_url, token = request.getfixturevalue("managed_cli_identity")
             repo_id = repo_id or Lore.generate_id()
-            managed.grant(token, repo_id, admin=repository_admin)
+            managed.grant(
+                token, repo_id, admin=repository_admin, actions=repository_actions
+            )
             environment_vars = {
                 **(environment_vars or {}),
                 **managed.environment(global_dir_name),

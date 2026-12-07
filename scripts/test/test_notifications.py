@@ -178,11 +178,13 @@ class TestNotifications:
 
     def test_repository_renamed_event(
         self,
-        new_lore_repo,
+        new_authless_lore_repo,
     ):
         """A rename notifies with both names, and a repeat of it, which finds the
         new name already in place, with the new name alone."""
-        repo: Lore = new_lore_repo("repository_renamed_test")
+        # FORK-LOCAL (Tideshift): on the session's own server. Under `--use-grpc` the managed
+        # server registers through RebacApi, which upstream answers a rename `UNIMPLEMENTED`.
+        repo: Lore = new_authless_lore_repo(name="repository_renamed_test")
         new_name = f"{repo.name}-renamed"
         after_rename = f": {repo.name} -> {new_name}\n"
         after_repeat = f": {new_name}\n"

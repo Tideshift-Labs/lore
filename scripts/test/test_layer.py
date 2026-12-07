@@ -21,6 +21,7 @@ from lore_parsers import (
 from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
 from test_utils import (
     commit_unstaged_below_a_staged_deletion,
+    is_workflow_journal,
     revision_metadata_keys,
     status_by_path,
 )
@@ -536,7 +537,11 @@ def test_layer_branch_archive_continues_past_refusing_layer(new_lore_repo):
 @pytest.mark.smoke
 def test_layer_branch_archive_warns_of_refusing_layer(new_lore_repo):
     """A layer refusing the archive is a warning naming its repository: the archive succeeds."""
-    repo, layer_repo = _setup_repo_with_layer(new_lore_repo)
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on protecting a branch asks for
+    # admin, so these repositories grant admin (upstream: write-only).
+    repo, layer_repo = _setup_repo_with_layer(
+        lambda *args, **kwargs: new_lore_repo(*args, repository_admin=True, **kwargs)
+    )
 
     repo.branch_create("feature")
     repo.push()
@@ -3510,7 +3515,12 @@ def test_layer_reset_keeps_the_spelling_of_a_directory_holding_a_mount(new_lore_
 
     repo.reset(".")
 
-    entries = sorted(entry for entry in os.listdir(repo.path) if entry != ".lore")
+    # FORK-LOCAL (Tideshift): the fork's attempt journal is not repository content.
+    entries = sorted(
+        entry
+        for entry in os.listdir(repo.path)
+        if entry != ".lore" and not is_workflow_journal(entry)
+    )
     assert entries == ["dir"], (
         f"reset should keep the directory's spelling, left {entries}"
     )
