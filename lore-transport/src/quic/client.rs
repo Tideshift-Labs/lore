@@ -1032,7 +1032,7 @@ impl QuicConnection {
                 .connection
                 .open_bi()
                 .await
-                .map_err(|_err| QuicClientError::StreamOpen)?;
+                .map_err(|err| refused_or(Some(&err), QuicClientError::StreamOpen))?;
             connection.push_stream(send, recv, self);
             lore_trace!("Created initial connect bidirectional stream");
         }
@@ -2822,7 +2822,7 @@ async fn add_stream(connection: Arc<QuicConnection>) -> Result<u32, QuicClientEr
                     lore_debug!("Unable to open base stream: {err}");
                 }
             })
-            .map_err(|_err| QuicClientError::StreamOpen)?;
+            .map_err(|err| refused_or(Some(&err), QuicClientError::StreamOpen))?;
         connection_lock.push_stream(send, recv, &connection);
 
         connection
@@ -3169,7 +3169,10 @@ async fn send_command_tracked<
             let connection_lock = connection.connection.read().await;
             if connection_lock.reader.is_empty() {
                 lore_debug!("No quic stream available when sending command");
-                return Err(SendFailure::not_dispatched(QuicClientError::StreamOpen));
+                return Err(SendFailure::not_dispatched(refused_or(
+                    connection_lock.connection.close_reason().as_ref(),
+                    QuicClientError::StreamOpen,
+                )));
             }
 
             // The write boundary. Everything above is a caller's intent; from here the id is framed
@@ -3243,7 +3246,10 @@ async fn send_command_tracked<
             let (tx, rx) = oneshot::channel();
             let queued = writer.pending.observed().then(Instant::now);
             if !writer.pending.wait_for(command_id, tx, queued) {
-                return Err(SendFailure::not_dispatched(QuicClientError::Terminated));
+                return Err(SendFailure::not_dispatched(refused_or(
+                    connection_lock.connection.close_reason().as_ref(),
+                    QuicClientError::Terminated,
+                )));
             }
             (writer, rx, stream_index as u32, inflight)
         };
@@ -3316,9 +3322,10 @@ async fn send_command_tracked<
 /// lost connection does (upstream 16bfdaaa, 680a7622), and `send_with_reconnect` reconnects.
 fn write_failure(err: quinn::WriteError) -> SendFailure {
     match err {
-        quinn::WriteError::ConnectionLost(_) | quinn::WriteError::ClosedStream => {
-            SendFailure::response_lost(QuicClientError::Terminated)
+        quinn::WriteError::ConnectionLost(lost) => {
+            SendFailure::response_lost(refused_or(Some(&lost), QuicClientError::Terminated))
         }
+        quinn::WriteError::ClosedStream => SendFailure::response_lost(QuicClientError::Terminated),
         quinn::WriteError::Stopped(_) => {
             lore_warn!("QUIC write: {err}");
             SendFailure::response_lost(QuicClientError::Terminated)
@@ -3327,6 +3334,29 @@ fn write_failure(err: quinn::WriteError) -> SendFailure {
             lore_warn!("{}: {err}", QuicClientError::WriteChunks);
             SendFailure::response_lost(QuicClientError::WriteChunks)
         }
+    }
+}
+
+/// FORK-LOCAL (Tideshift): the error for a command that found its connection gone, `lost` being
+/// why it went, when known.
+///
+/// A peer close with a TLS alert code is a refused handshake, such as our client certificate
+/// under mutual TLS. With TLS 1.3 it arrives after the client already treats the connection as
+/// up, so a stream open or a write can see it before the stream reader does. The reader reports
+/// it as the non-retryable [`QuicClientError::CrytpoError`]; these sites must too. As
+/// `Terminated` or `StreamOpen` it reconnected, the replacement looked up for the same reason,
+/// and the resend failed with a transport error instead of a disconnect. Any other loss keeps
+/// `otherwise`.
+#[lore_macro::test_pub]
+fn refused_or(
+    lost: Option<&quinn::ConnectionError>,
+    otherwise: QuicClientError,
+) -> QuicClientError {
+    match lost {
+        Some(quinn::ConnectionError::ConnectionClosed(close)) if close.error_code.is_crypto() => {
+            QuicClientError::CrytpoError
+        }
+        _ => otherwise,
     }
 }
 

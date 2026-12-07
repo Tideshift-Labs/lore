@@ -755,10 +755,10 @@ async fn server_with_mtls_rejects_clients_with_invalid_certs() {
             })
             .await
             .expect_err("request over a rejected connection must fail");
-        assert!(matches!(
-            client_error,
-            ReplicationStoreClientError::ConnectionFailed
-        ));
+        assert!(
+            matches!(client_error, ReplicationStoreClientError::ConnectionFailed),
+            "a refused certificate must surface as ConnectionFailed, got {client_error:?}"
+        );
     }))
     .await
     .expect("Test task failed");

@@ -591,6 +591,47 @@ async fn classify_maps_session_rebind_required_to_failed_not_reconnect() {
     accept_task.abort();
 }
 
+/// A peer close with a TLS alert code (a refused client certificate under mutual TLS) is the
+/// non-retryable `CrytpoError` on the send path too, as the stream reader already reports it.
+/// Any other loss keeps the site's own error, which reconnects.
+#[test]
+fn refused_or_reports_only_a_peer_crypto_close_as_a_crypto_error() {
+    let close = |error_code| {
+        quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code,
+            frame_type: None,
+            reason: bytes::Bytes::new(),
+        })
+    };
+    // 0x30 is TLS `unknown_ca` (RFC 8446), what a server refusing our certificate sends.
+    let refused = close(quinn::TransportErrorCode::crypto(0x30));
+    let not_crypto = close(quinn::TransportErrorCode::PROTOCOL_VIOLATION);
+
+    assert!(matches!(
+        refused_or(Some(&refused), QuicClientError::Terminated),
+        QuicClientError::CrytpoError
+    ));
+    assert!(matches!(
+        refused_or(Some(&refused), QuicClientError::StreamOpen),
+        QuicClientError::CrytpoError
+    ));
+    assert!(matches!(
+        refused_or(Some(&not_crypto), QuicClientError::Terminated),
+        QuicClientError::Terminated
+    ));
+    assert!(matches!(
+        refused_or(
+            Some(&quinn::ConnectionError::TimedOut),
+            QuicClientError::StreamOpen
+        ),
+        QuicClientError::StreamOpen
+    ));
+    assert!(matches!(
+        refused_or(None, QuicClientError::Terminated),
+        QuicClientError::Terminated
+    ));
+}
+
 fn receive_buffer_size(socket: &std::net::UdpSocket) -> usize {
     socket2::SockRef::from(socket)
         .recv_buffer_size()
