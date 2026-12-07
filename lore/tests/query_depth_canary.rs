@@ -25,8 +25,9 @@
 //! green. Do not trust an incremental build for this check.
 //!
 //! The offset of 19 is measured for the desktop's clone path only. The block covers the entries the
-//! desktop's commit, clone, sync and push paths await. It does not cover lock, merge or metadata
-//! entries; if one of those becomes the deepest, add it here and measure again.
+//! desktop's commit, exact-selection commit, clone, sync and push paths await. It does not cover
+//! lock, merge or metadata entries; if one of those becomes the deepest, add it here and measure
+//! again. The `Send` proof of a spawned future is a different query: `send_depth_canary.rs`.
 //!
 //! The test only builds the future. It never polls it, so it does no I/O.
 
@@ -67,8 +68,24 @@ fn client_futures_stay_below_the_desktop_query_depth() {
             std::sync::Arc::new(lore_transport::attempt_store::VolatileAttemptStore::new()),
         )
         .await;
+        let _ = lore::revision::commit_exact_selection(
+            LoreGlobalArgs::default(),
+            exact_selection_options(),
+            None,
+        )
+        .await;
     };
     // Building the block is enough: rustc lays its state machine out when it compiles this
     // function, and that is the query that overflows. The test never polls the future.
     drop(future);
+}
+
+/// Options for an exact-selection commit that selects nothing.
+fn exact_selection_options() -> lore_revision::exact_selection::ExactSelectionOptions {
+    lore_revision::exact_selection::ExactSelectionOptions {
+        message: String::new(),
+        files: Vec::new(),
+        revision_metadata: Vec::new(),
+        stats: false,
+    }
 }
