@@ -14,6 +14,7 @@ from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_js
 from test_utils import (
     assert_verifies,
     current_revision,
+    is_workflow_journal,
     link_entries,
     read_text,
     registered_links,
@@ -538,7 +539,9 @@ def mounted_files(repo: Lore, link_path: str) -> dict[str, str]:
     """The files the mount at `link_path` holds at its top, with their contents."""
     files = {}
     for entry in os.scandir(os.path.join(repo.path, link_path)):
-        if entry.is_file():
+        # FORK-LOCAL (Tideshift): at the working-tree root (`link_path` ""), the fork's
+        # attempt journal is not repository content.
+        if entry.is_file() and not is_workflow_journal(entry.name):
             with open(entry.path) as f:
                 files[entry.name] = f.read()
     return files

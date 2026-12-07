@@ -118,11 +118,36 @@ def find_offenders(root: Path) -> list[str]:
     return offenders
 
 
+# Upstream-owned files that carry a lib `#[cfg(test)]` module in a `test = false` crate, keyed
+# `crate: path`. Upstream b2c99013 (`service status`, in v0.15.0) added them, so their tests
+# do not run upstream either. They are upstream's to move into `tests/unit`; a fork move
+# would only add merge conflicts. Any other file stays an offender, and an entry that no
+# longer offends fails the gate so the list cannot go stale.
+UPSTREAM_OFFENDERS = frozenset(
+    {
+        "lore: src/service/initialization.rs",
+        "lore-client: src/cli/commands/service.rs",
+        "lore-revision: src/service_state.rs",
+    }
+)
+
+
+def _offender_file(offender: str) -> str:
+    """`crate: path:line` without its line."""
+    return offender.rsplit(":", 1)[0]
+
+
 def test_no_cfg_test_in_test_disabled_crates():
     offenders = find_offenders(WORKSPACE_ROOT)
-    assert not offenders, (
+    fork_offenders = [o for o in offenders if _offender_file(o) not in UPSTREAM_OFFENDERS]
+    assert not fork_offenders, (
         "cfg(test) in a crate with `[lib] test = false` (these tests never run):\n  "
-        + "\n  ".join(offenders)
+        + "\n  ".join(fork_offenders)
+    )
+    stale = UPSTREAM_OFFENDERS - {_offender_file(o) for o in offenders}
+    assert not stale, (
+        "Upstream moved these tests; remove them from UPSTREAM_OFFENDERS:\n  "
+        + "\n  ".join(sorted(stale))
     )
 
 

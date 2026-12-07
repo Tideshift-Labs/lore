@@ -35,7 +35,7 @@ import pytest
 import status_util
 from error_types import CommitFailed
 from status_util import verify_operations_in_status, Operation
-from test_utils import posix_join, to_posix, working_tree_files
+from test_utils import is_workflow_journal, posix_join, to_posix, working_tree_files
 from lore_parsers import parse_status_json
 
 from lore import Lore, FileDescription
@@ -3661,8 +3661,15 @@ class TestMoveMerge:
 
         files = set()
         for root, directories, names in os.walk(joined.path):
-            directories[:] = [d for d in directories if d not in (".urc", ".lore")]
+            # FORK-LOCAL (Tideshift): the fork's attempt journal is not repository content.
+            directories[:] = [
+                d
+                for d in directories
+                if d not in (".urc", ".lore") and not is_workflow_journal(d)
+            ]
             for name in names:
+                if is_workflow_journal(name):
+                    continue
                 files.add(
                     to_posix(os.path.relpath(os.path.join(root, name), joined.path))
                 )

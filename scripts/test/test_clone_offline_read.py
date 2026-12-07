@@ -44,9 +44,17 @@ library level by `lore-revision/tests/info.rs`.
 import logging
 
 import pytest
-from lore_parsers import parse_error_json, parse_jsonl
+from lore_parsers import parse_jsonl
 
 from lore import Lore
+
+
+def parse_error_logs(output: str) -> list[dict]:
+    """The error-level log events of `--json` output.
+
+    Upstream dd24a640 removed the legacy `error` event. `revision info` now reports a
+    delta it could not read as an error-level `log` event and still succeeds."""
+    return [event for event in parse_jsonl(output, "log") if event.get("level") == "error"]
 
 logger = logging.getLogger(__name__)
 
@@ -134,9 +142,9 @@ def test_fresh_clone_offline_revision_info_delta_lists_files(new_lore_repo):
     bug. The tree block gates every delta, node and path read, so a workspace
     holding the state block but not the tree still answers zero rows here.
 
-    A delta read that fails now also emits a non-terminal `LoreEvent::Error`
-    while leaving the terminal status successful, so the healthy path must
-    report no error event either.
+    A delta read that fails now also emits an error-level log event while
+    leaving the terminal status successful, so the healthy path must report no
+    error log either.
     """
     clone, tip_signature = _seed_and_clone(new_lore_repo)
 
@@ -156,10 +164,10 @@ def test_fresh_clone_offline_revision_info_delta_lists_files(new_lore_repo):
     # the error event carries the exact storage address that could not be read,
     # which is the most useful thing to put in the failure message; letting a
     # row assertion fire first would throw that diagnostic away.
-    errors = parse_error_json(output)
+    errors = parse_error_logs(output)
     assert errors == [], (
         f"Offline revision info --delta on a healthy fresh clone reported an "
-        f"error event: {errors}"
+        f"error log: {errors}"
     )
 
     delta_entries = parse_jsonl(output, "revisionInfoDelta")

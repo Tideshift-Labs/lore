@@ -31,6 +31,7 @@ from link_helpers import (
 from lore_parsers import parse_status_json
 from test_utils import (
     has_staged_anchor,
+    is_workflow_journal,
     link_entries,
     read_text,
     registered_links,
@@ -407,7 +408,12 @@ def test_link_reset_puts_back_the_spelling_of_a_mount(new_lore_repo):
 
     repo.reset(".")
 
-    entries = sorted(entry for entry in os.listdir(repo.path) if entry != ".lore")
+    # FORK-LOCAL (Tideshift): the fork's attempt journal is not repository content.
+    entries = sorted(
+        entry
+        for entry in os.listdir(repo.path)
+        if entry != ".lore" and not is_workflow_journal(entry)
+    )
     assert entries == ["Linked", "outside.txt"], (
         f"reset should put back the mount's spelling, left {entries}"
     )
@@ -437,7 +443,12 @@ def test_link_sync_moves_a_mount_held_in_another_case(new_lore_repo):
 
     other.sync()
 
-    entries = sorted(entry for entry in os.listdir(other.path) if entry != ".lore")
+    # FORK-LOCAL (Tideshift): the fork's attempt journal is not repository content.
+    entries = sorted(
+        entry
+        for entry in os.listdir(other.path)
+        if entry != ".lore" and not is_workflow_journal(entry)
+    )
     assert entries == ["LINKED", "outside.txt"], (
         f"the sync should move the mount to the revision's spelling, left {entries}"
     )

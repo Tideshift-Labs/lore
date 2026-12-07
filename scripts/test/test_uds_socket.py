@@ -116,6 +116,13 @@ def uds_env(
     "LORE_UDS_SOCKET routes the process that reads it, and a relayed command runs "
     "in the service"
 )
+# FORK-LOCAL (Tideshift): the machine server M forwards its mutable store to U
+# (`mutable_store.mode = "remote"`), and the fork refuses to start a writable server so
+# configured: U refuses domain-owned key types on its generic mutable-store RPCs, so pushes
+# through M would fail.
+@pytest.mark.skip(
+    reason='FORK-LOCAL: the fork refuses a writable server with mutable_store.mode = "remote"'
+)
 def test_clone_and_push_through_the_machine_socket(uds_env, new_lore_repo, scratch_dir):
     """The owner creates a repository on U and pushes to it directly. A second
     client, with a token store of its own and LORE_UDS_SOCKET set, logs in,

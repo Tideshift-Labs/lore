@@ -275,7 +275,11 @@ def reclone_retained_scan(repo: Lore, clone: Lore, file_count: int) -> tuple[int
     """Clones `repo` again into `clone`'s directory, whose metadata the caller removed, checks
     that every file was retained, and answers the hash checks and recorded-time matches of one
     scan after. One scan only: a second would record whatever the first measured."""
-    output = repo.run(["repository", "clone", repo.remote_path, clone.path], json=True)
+    # FORK-LOCAL (Tideshift): the fork asks for `--allow-non-empty` to clone over files.
+    output = repo.run(
+        ["repository", "clone", repo.remote_path, clone.path, "--allow-non-empty"],
+        json=True,
+    )
     clone_end = parse_jsonl(output, "repositoryCloneEnd")
     assert clone_end, "clone must emit a repositoryCloneEnd event"
     count = clone_end[-1]["count"]

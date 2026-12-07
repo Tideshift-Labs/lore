@@ -162,7 +162,8 @@ def test_sync(new_lore_repo):
     # If cloning in a directory with existing files they will be reused as long as
     # content is identical to expected files. Without the --force flag the clone will
     # fail if files don't match
-    clone = repo.clone(clone.path, clone.name)
+    # FORK-LOCAL (Tideshift): the fork asks for `--allow-non-empty` to clone over files.
+    clone = repo.clone(clone.path, clone.name, allow_non_empty=True)
 
     # Verify files contents, mode and last modified timestamp
 
@@ -178,13 +179,13 @@ def test_sync(new_lore_repo):
     with clone.open_file(unicode_file, "w+b") as modify_file:
         modify_file.write(os.urandom(32))
     with pytest.raises(FileAlreadyExist):
-        clone = repo.clone(clone.path, clone.name)
+        clone = repo.clone(clone.path, clone.name, allow_non_empty=True)
 
     time.sleep(1)
     shutil.rmtree(clone.dot_path(), ignore_errors=True)
     shutil.rmtree(clone.dot_path(), ignore_errors=True)
     time.sleep(1)
-    clone = repo.clone(clone.path, clone.name, force=True)
+    clone = repo.clone(clone.path, clone.name, force=True, allow_non_empty=True)
 
     # Verify files contents, mode and last modified timestamp
 

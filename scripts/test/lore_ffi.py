@@ -52,6 +52,7 @@ from ctypes import (
     c_int32,
     c_size_t,
     c_uint8,
+    c_uint16,
     c_uint32,
     c_uint64,
     c_void_p,
@@ -255,6 +256,14 @@ class LoreErrorDetail(Structure):
         ("error_code", c_int32),
         ("message", LoreString),
         ("trace_locations", LoreTraceLocationArray),
+        # FORK-LOCAL (Tideshift): the fork appends the unresolved-outcome fields
+        # (error 248) and the unreachable QUIC host fields (error 28), in the
+        # header's order.
+        ("operation", LoreString),
+        ("attempt_id", LoreString),
+        ("unreachable_host", LoreString),
+        ("unreachable_port", c_uint16),
+        ("unreachable_tcp_url", LoreString),
     ]
 
 

@@ -934,7 +934,16 @@ def test_link_add_in_a_dirty_moved_directory_stages_its_whole_move(new_lore_repo
     assert moved["flagStaged"] is True and moved["flagDirty"] is False, (
         f"b's whole move must be staged, nothing below it left marked: {moved}"
     )
-    marked = sorted(path for path in entries if path.startswith("b/"))
+    # FORK-LOCAL (Tideshift): the fork's status reports an independent change below a staged
+    # directory move (26e2e0ba), so the link added in b is listed as its own staged add. Upstream
+    # does not walk below the move. The files that moved with b are still not listed.
+    link = entries.get("b/lib")
+    assert link is not None and (link["action"], link["type"], link["flagStaged"]) == (
+        "add",
+        "link",
+        True,
+    ), f"the link added in b is an independent staged add: {entries}"
+    marked = sorted(path for path in entries if path.startswith("b/") and path != "b/lib")
     assert marked == [], (
         f"the files that moved with b must take staged moves: {entries}"
     )

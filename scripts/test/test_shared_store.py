@@ -479,7 +479,7 @@ def test_registry(new_lore_repo, scratch_dir):
             additional_shared_store_path,
             # Scheme-agnostic: `str.strip("lore://")` strips a character set, so
             # it left `grpc://` in place under --use-grpc.
-            _strip_protocol(repo.remote).replace(":", "_"),
+            strip_protocol(repo.remote).replace(":", "_"),
         )
     )
     expected_list.entries[additional_shared_store_path] = SharedStoreListEntry(

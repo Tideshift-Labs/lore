@@ -2348,8 +2348,12 @@ class Lore:
         no_tracking: bool = False,
         max_capacity: int | None = None,
         max_size: int | None = None,
+        allow_non_empty: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
+        # FORK-LOCAL (Tideshift): the fork refuses a clone that would write files into a folder
+        # holding other entries unless `--allow-non-empty` is given (77535c86). A test that
+        # clones over existing files on purpose passes `allow_non_empty=True`.
         asked_vfs = vfs
         # A bare, untracked or dry-run clone has no virtual form, so it stays as asked.
         if not (bare or no_tracking or kwargs.get("dry_run")):
@@ -2400,7 +2404,8 @@ class Lore:
             )
             + (["--no-tracking"] if no_tracking else [])
             + (["--max-capacity", str(max_capacity)] if max_capacity else [])
-            + (["--max-size", str(max_size)] if max_size else []),
+            + (["--max-size", str(max_size)] if max_size else [])
+            + (["--allow-non-empty"] if allow_non_empty else []),
             **kwargs,
         )
         new_repo = Lore(

@@ -10,7 +10,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.test.failure_evidence import FailureEvidence
+# The plugin is named `scripts.test.failure_evidence`, which resolves only with the
+# repository root on sys.path. `python -m pytest` from the root adds it; the `pytest`
+# entry point (`uv run pytest`, as CI runs it) does not.
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+
+from scripts.test.failure_evidence import FailureEvidence  # noqa: E402
 
 
 class FailureEvidenceTests(unittest.TestCase):
