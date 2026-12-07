@@ -55,7 +55,7 @@ pub async fn authorize_unmergeable(
 
 /// FORK-LOCAL (Tideshift): the checks of [`authorize_unmergeable`] without its administration
 /// check, for a governed write (CR-029). That write proves repository administration before the
-/// governed prepare (`admin` with a verified token, `write` without one, which is
+/// governed prepare (`write` and `admin` with a verified token, `write` without one, which is
 /// [`RepositoryAdministration::Permitted`]), so it never calls the auth service after a prepare
 /// record exists. Refuses, with `invalid_argument`, a change of [`UNMERGEABLE`] that leaves the key
 /// holding a value that isn't text. `proposed` holds each key once, as on the ungoverned path

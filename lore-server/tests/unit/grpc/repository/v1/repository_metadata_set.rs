@@ -815,7 +815,7 @@ mod authorization {
     async fn a_service_account_with_wildcard_admin_sets_metadata() {
         let (result, current, _, updated) = set_with_claim_token(43, |_| AuthorizationToken {
             is_service_account: Some(true),
-            ..claim_token("urc-*".into(), &["admin"])
+            ..claim_token("urc-*".into(), &["write", "admin"])
         })
         .await;
         assert_eq!(
@@ -823,6 +823,20 @@ mod authorization {
             updated
         );
         assert_eq!(current, updated);
+    }
+
+    /// `admin` without `write` is refused, as upstream refuses any metadata
+    /// write without `write` at entry.
+    #[tokio::test]
+    async fn a_service_account_with_wildcard_admin_without_write_is_refused() {
+        let (result, current, original, _) = set_with_claim_token(47, |_| AuthorizationToken {
+            is_service_account: Some(true),
+            ..claim_token("urc-*".into(), &["admin"])
+        })
+        .await;
+        let err = result.expect_err("admin without write must not set metadata");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(current, original);
     }
 
     #[tokio::test]

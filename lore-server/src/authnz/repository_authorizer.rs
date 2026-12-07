@@ -297,26 +297,42 @@ impl dyn RepositoryAuthorizer {
         repository_id: RepositoryId,
         action: Action,
     ) -> Result<(), Status> {
-        // FORK-LOCAL (Tideshift): both questions share one auth budget.
+        self.require_actions(token, repository_id, &[action]).await
+    }
+
+    /// FORK-LOCAL (Tideshift): [`require_action`](Self::require_action) for
+    /// every action of `actions`, in order. The first action the caller lacks
+    /// answers `permission_denied`. The reachability check and every action
+    /// check share one auth budget, and an authorizer that enumerates grants
+    /// is asked once.
+    pub async fn require_actions(
+        &self,
+        token: Option<&VerifiedToken<'_>>,
+        repository_id: RepositoryId,
+        actions: &[Action],
+    ) -> Result<(), Status> {
+        // FORK-LOCAL (Tideshift): all questions share one auth budget.
         with_auth_budget(async {
-            let permitted = match self.granted_access(token, repository_id).await? {
-                Some(grants) => grants.permits(action),
-                None => match self
-                    .check_repository_access(token, repository_id, action)
-                    .await
-                {
-                    Ok(()) => true,
-                    Err(status) if is_denial(&status) => false,
-                    // A check that failed (the fork's auth timeout included)
-                    // is the failure, not a denial.
-                    Err(status) => return Err(status),
-                },
-            };
-            if permitted {
-                Ok(())
-            } else {
-                Err(Status::permission_denied("Permission denied"))
+            let grants = self.granted_access(token, repository_id).await?;
+            for &action in actions {
+                let permitted = match &grants {
+                    Some(grants) => grants.permits(action),
+                    None => match self
+                        .check_repository_access(token, repository_id, action)
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(status) if is_denial(&status) => false,
+                        // A check that failed (the fork's auth timeout included)
+                        // is the failure, not a denial.
+                        Err(status) => return Err(status),
+                    },
+                };
+                if !permitted {
+                    return Err(Status::permission_denied("Permission denied"));
+                }
             }
+            Ok(())
         })
         .await
     }

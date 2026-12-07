@@ -137,23 +137,24 @@ pub async fn handler(
         return Err(Status::invalid_argument("Missing repository ID"));
     }
 
-    // FORK-LOCAL (Tideshift): repository settings are an admin act, as the
-    // platform's own rail rates them. Any grant is not enough. Without a
-    // verified token (a server with no auth) there is no identity to hold
-    // `admin`; upstream's administration rule
-    // (`RepositoryAdministration::Permitted`) then accepts `write`.
+    // Every metadata write takes `write`, as upstream asks at entry.
+    // FORK-LOCAL (Tideshift): a token caller also needs `admin`. Repository
+    // settings are an admin act, as the platform's own rail rates them.
+    // Without a verified token (a server with no auth) there is no identity to
+    // hold `admin`; upstream's administration rule
+    // (`RepositoryAdministration::Permitted`) then accepts `write` alone.
     //
     // After admission (R-BLOCK-2) and before the governed prepare write: a
     // refused or failed check leaves no receipt.
     {
         let token = get_verified_token(&extensions);
-        let action = if token.is_some() {
-            Action::Admin
+        let actions: &[Action] = if token.is_some() {
+            &[Action::Write, Action::Admin]
         } else {
-            Action::Write
+            &[Action::Write]
         };
         authorizer
-            .require_action(token.as_ref(), repository_id.into(), action)
+            .require_actions(token.as_ref(), repository_id.into(), actions)
             .await?;
     }
     // The digest is recomputed here from the exact validated wire values, never
@@ -223,7 +224,7 @@ pub async fn handler(
             // FORK-LOCAL (Tideshift): CR-029 answers every auth check, and an
             // auth-service outage, before the governed prepare. The check above
             // the prepare already proved what `authorize_unmergeable` asks
-            // (`admin`, or `write` without a token, is
+            // (`write` and `admin`, or `write` without a token, is
             // `RepositoryAdministration::Permitted`), so the governed path keeps
             // only its shape checks and never calls the auth service here.
             if governed.is_some() {

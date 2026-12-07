@@ -510,11 +510,25 @@ mod admin_required {
     async fn a_service_account_with_wildcard_admin_sets_metadata() {
         let token = Box::new(|_| AuthorizationToken {
             is_service_account: Some(true),
-            ..claim_token("urc-*".into(), &["admin"])
+            ..claim_token("urc-*".into(), &["write", "admin"])
         });
         let (result, current, _, updated) = set_metadata(53, Some(token), &[]).await;
         assert!(result.expect("a wildcard admin service token sets metadata"));
         assert_eq!(current, updated);
+    }
+
+    /// `admin` without `write` is refused, as upstream refuses any metadata
+    /// write without `write` at entry.
+    #[tokio::test]
+    async fn a_service_account_with_wildcard_admin_without_write_is_refused() {
+        let token = Box::new(|_| AuthorizationToken {
+            is_service_account: Some(true),
+            ..claim_token("urc-*".into(), &["admin"])
+        });
+        let (result, current, original, _) = set_metadata(57, Some(token), &[]).await;
+        let err = result.expect_err("admin without write must not set metadata");
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(current, original);
     }
 
     #[tokio::test]

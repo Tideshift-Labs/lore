@@ -62,9 +62,10 @@ const WRITERS: [(Tier, &[&str]); 3] = [
     (Tier::AuthClient, &["read", "write"]),
 ];
 
-/// A caller that passes the fork admin gate: `admin` on a per-repository tier, with `write` kept so
-/// the callers differ from [`WRITERS`] only in the grant under test.
-const ADMINS: [(Tier, &[&str]); 2] = [
+/// A caller that passes the fork admin gate: `admin` beside `write` on each tier, so the callers
+/// differ from [`WRITERS`] only in the grant under test.
+const ADMINS: [(Tier, &[&str]); 3] = [
+    (Tier::Global, &["admin", "write"]),
     (Tier::Resource, &["admin", "write"]),
     (Tier::AuthClient, &["admin", "write"]),
 ];
@@ -423,26 +424,12 @@ async fn administration_without_write_changes_nothing() {
                 with_fixture(metadata("a", None), async |fixture| {
                     let caller = Some((tier, actions));
                     let denied = Code::PermissionDenied;
-                    // FORK-LOCAL: metadata set requires Admin for token callers (fork admin gate); upstream 0681b609 lets Write change non-unmergeable keys
-                    // The fork gate asks for `admin` alone, so an admin without `write` writes and
-                    // an owner-only caller (no `admin` grant) is refused.
-                    if actions.contains(&"admin") {
-                        for proposed in [metadata("a", Some("psd")), metadata("b", None)] {
-                            fixture
-                                .write(surface, caller, &proposed)
-                                .await
-                                .unwrap_or_else(|err| {
-                                    panic!("{surface:?} {tier:?} {actions:?}: {err}")
-                                });
-                        }
-                    } else {
-                        fixture
-                            .refused(surface, caller, &metadata("a", Some("psd")), denied)
-                            .await;
-                        fixture
-                            .refused(surface, caller, &metadata("b", None), denied)
-                            .await;
-                    }
+                    fixture
+                        .refused(surface, caller, &metadata("a", Some("psd")), denied)
+                        .await;
+                    fixture
+                        .refused(surface, caller, &metadata("b", None), denied)
+                        .await;
                 })
                 .await;
             }

@@ -3402,10 +3402,13 @@ mod governed_unmergeable_after_prepare {
 
     use super::*;
 
-    /// Answers the questions of the pre-prepare admin check (`require_action`: three questions) and fails every later one, as an auth service that goes
-    /// down right after it does. Counts every question.
+    /// Answers the questions of the pre-prepare admin check (`require_actions`: four questions)
+    /// and fails every later one, as an auth service that goes down right after it does. Counts
+    /// every question.
     struct OutageAfterTheFirstCheck {
         asked: AtomicUsize,
+        /// The actions asked of [`RepositoryAuthorizer::check_repository_access`], in order.
+        actions: std::sync::Mutex<Vec<Action>>,
     }
 
     #[async_trait]
@@ -3414,8 +3417,9 @@ mod governed_unmergeable_after_prepare {
             &self,
             _token: Option<&VerifiedToken<'_>>,
             _repository_id: lore_revision::lore::RepositoryId,
-            _action: Action,
+            action: Action,
         ) -> Result<(), Status> {
+            self.actions.lock().unwrap().push(action);
             if self.asked.fetch_add(1, Ordering::SeqCst) < PRE_PREPARE_QUESTIONS {
                 Ok(())
             } else {
@@ -3436,9 +3440,14 @@ mod governed_unmergeable_after_prepare {
         }
     }
 
-    /// What the fork admin check before the governed prepare asks (`require_action`: a read check
-    /// and the enumerated grants, which this authorizer does not give, then the `admin` action).
-    const PRE_PREPARE_QUESTIONS: usize = 3;
+    /// What the fork admin check before the governed prepare asks (`require_actions`: the
+    /// enumerated grants, which this authorizer does not give, and a read check, then the `write`
+    /// and `admin` actions).
+    const PRE_PREPARE_QUESTIONS: usize = 4;
+
+    /// The actions the pre-prepare check asks, in order: the read check of reachability, then
+    /// `write` and `admin`.
+    const PRE_PREPARE_ACTIONS: [Action; 3] = [Action::Read, Action::Write, Action::Admin];
 
     fn metadata(list: Option<&str>) -> Metadata {
         let mut metadata = Metadata::new();
@@ -3463,9 +3472,13 @@ mod governed_unmergeable_after_prepare {
 
     /// Runs one governed (carried-admission) metadata set that moves the stored metadata to
     /// `proposed`, on `surface` (`false` = v0, `true` = v1), through an authorizer that fails after
-    /// its first answer. Answers the handler's result (`None` where it panicked at the unreachable
-    /// coordinator, which a handler past every check does) and how many auth questions it asked.
-    async fn governed_set(v1: bool, proposed: fn() -> Metadata) -> (Option<Status>, usize) {
+    /// the pre-prepare check's answers ([`PRE_PREPARE_QUESTIONS`]). Answers the handler's result (`None` where it panicked at the unreachable
+    /// coordinator, which a handler past every check does), how many auth questions it asked, and the
+    /// actions it asked about.
+    async fn governed_set(
+        v1: bool,
+        proposed: fn() -> Metadata,
+    ) -> (Option<Status>, usize, Vec<Action>) {
         use futures::FutureExt;
 
         let repository_id = rand::random::<lore_revision::lore::RepositoryId>();
@@ -3474,6 +3487,7 @@ mod governed_unmergeable_after_prepare {
             .unwrap();
         let authorizer = Arc::new(OutageAfterTheFirstCheck {
             asked: AtomicUsize::new(0),
+            actions: std::sync::Mutex::new(Vec::new()),
         });
         let domain = Arc::new(lore_server::domain::test_support::context(true));
         let asked = authorizer.clone();
@@ -3527,7 +3541,12 @@ mod governed_unmergeable_after_prepare {
                 std::panic::AssertUnwindSafe(call).catch_unwind().await.ok()
             })
             .await;
-        (outcome.flatten(), asked.asked.load(Ordering::SeqCst))
+        let actions = asked.actions.lock().unwrap().clone();
+        (
+            outcome.flatten(),
+            asked.asked.load(Ordering::SeqCst),
+            actions,
+        )
     }
 
     /// A governed change of the unmergeable key asks the auth service nothing after the
@@ -3536,11 +3555,12 @@ mod governed_unmergeable_after_prepare {
     #[tokio::test]
     async fn a_governed_change_of_the_list_asks_the_auth_service_nothing_after_prepare() {
         for v1 in [false, true] {
-            let (answered, asked) = governed_set(v1, || metadata(Some("psd"))).await;
+            let (answered, asked, actions) = governed_set(v1, || metadata(Some("psd"))).await;
             assert_eq!(
                 asked, PRE_PREPARE_QUESTIONS,
                 "v1={v1}: only the pre-prepare check may ask"
             );
+            assert_eq!(actions, PRE_PREPARE_ACTIONS, "v1={v1}");
             assert!(
                 answered.is_none(),
                 "v1={v1}: the request must reach the coordinator, not fail on auth: {answered:?}"
@@ -3565,8 +3585,9 @@ mod governed_unmergeable_after_prepare {
         }
         for v1 in [false, true] {
             for proposed in [binary as fn() -> Metadata, twice] {
-                let (answered, asked) = governed_set(v1, proposed).await;
+                let (answered, asked, actions) = governed_set(v1, proposed).await;
                 assert_eq!(asked, PRE_PREPARE_QUESTIONS, "v1={v1}");
+                assert_eq!(actions, PRE_PREPARE_ACTIONS, "v1={v1}");
                 assert_eq!(
                     answered.map(|status| status.code()),
                     Some(Code::InvalidArgument),

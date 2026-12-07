@@ -90,18 +90,19 @@ pub async fn handler(
         return Err(Status::invalid_argument("Missing repository id"));
     }
 
-    // FORK-LOCAL (Tideshift): admin, not any grant; `write` without a verified
-    // token (no-auth server). See the v0 handler. After admission and before
-    // the governed prepare write: a refused or failed check leaves no receipt.
+    // FORK-LOCAL (Tideshift): `write` and `admin` for a token caller; `write`
+    // alone without a verified token (no-auth server). See the v0 handler.
+    // After admission and before the governed prepare write: a refused or
+    // failed check leaves no receipt.
     {
         let token = get_verified_token(&extensions);
-        let action = if token.is_some() {
-            Action::Admin
+        let actions: &[Action] = if token.is_some() {
+            &[Action::Write, Action::Admin]
         } else {
-            Action::Write
+            &[Action::Write]
         };
         authorizer
-            .require_action(token.as_ref(), repository_id.into(), action)
+            .require_actions(token.as_ref(), repository_id.into(), actions)
             .await?;
     }
     // Same family and same digest as v0: CR-029 freezes one canonical intent
