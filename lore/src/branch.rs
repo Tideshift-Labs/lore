@@ -1100,9 +1100,18 @@ pub async fn push_managed_refusing_others_locks(
     observer: Option<Arc<dyn lore_revision::managed_push::ManagedPushObserver>>,
     refuse_locked_by_others: bool,
 ) -> i32 {
+    let managed = LoreManagedBranchPushArgs {
+        args,
+        refuse_locked_by_others,
+    };
+    // FORK-LOCAL (Tideshift, WP-120): a push only the service may act through, such as one of a
+    // virtual clone, is relayed to it whether or not relaying is on, as `push` is: run here it
+    // would wait without end for the shared store the service holds open for the mount.
+    let forced = crate::call_delegation::managed_args_require_service(&globals, &managed);
+    let relays = forced || service_in_use().await;
     if lore_transport::has_managed_caller()
         || lore_transport::current_caller_operation().is_some()
-        || (service_in_use().await && observer.is_some())
+        || (relays && observer.is_some())
     {
         return reject_undelegatable(
             globals,
@@ -1112,24 +1121,31 @@ pub async fn push_managed_refusing_others_locks(
         )
         .await;
     }
-    if service_in_use().await {
+    if forced {
+        // Only arguments cross IPC, as for the relay below.
+        let relay = std::pin::pin!(crate::call_delegation::forced_service_call(
+            globals,
+            managed.into(),
+            callback,
+        ));
+        return relay.await;
+    }
+    if relays {
         // Only arguments cross IPC. The daemon opens and owns the complete
         // workflow; no caller-side observer, journal or fence is discarded.
         // A call a move of the external root hands back did not run in the daemon, and runs here.
-        let relayed = crate::remote::call::run_service_call(
-            None,
-            globals,
-            LoreManagedBranchPushArgs {
-                args,
-                refuse_locked_by_others,
-            }
-            .into(),
-            callback,
-        )
-        .await;
+        let relayed =
+            crate::remote::call::run_service_call(None, globals, managed.into(), callback).await;
         return crate::call_delegation::relayed_status(relayed).await;
     }
-    push_managed_local(globals, args, callback, observer, refuse_locked_by_others).await
+    push_managed_local(
+        globals,
+        managed.args,
+        callback,
+        observer,
+        managed.refuse_locked_by_others,
+    )
+    .await
 }
 
 async fn push_managed_local(

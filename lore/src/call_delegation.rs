@@ -318,6 +318,17 @@ fn args_require_service<ArgsType: LoreArgs>(
     args.requires_service() || instance_requires_service_given(globals, false)
 }
 
+/// FORK-LOCAL (Tideshift, WP-120): the forced-relay decision [`dispatch_call`] makes, for a
+/// caller that relays a command of its own, the managed push: whether `args` must run in the
+/// service ([`args_require_service`]), such as a push of a virtual clone, which only the service
+/// that serves its mount may act through. Relay it with [`forced_service_call`].
+pub(crate) fn managed_args_require_service<ArgsType: LoreArgs>(
+    globals: &LoreGlobalArgs,
+    args: &ArgsType,
+) -> bool {
+    args_require_service(globals, args, running_as_service())
+}
+
 /// Whether `command` must run in the Lore service rather than here: either `command` is a
 /// clone or a create whose `vfs` resolves to FUSE, which would otherwise be refused rather
 /// than set up as a mount outside the service that must serve it, or
@@ -360,7 +371,7 @@ fn command_requires_service_given(
 /// Not an `async fn`, which would hold a second copy of its arguments: the closure holds them while
 /// the connect runs, and then the call on the service or the boxed fallback does.
 #[inline]
-fn forced_service_call(
+pub(crate) fn forced_service_call(
     globals: LoreGlobalArgs,
     command: LoreCommand,
     callback: LoreEventCallback,

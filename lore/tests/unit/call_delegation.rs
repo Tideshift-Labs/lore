@@ -773,6 +773,48 @@ async fn fuse_instance_without_a_service_to_reach_or_start_reports_where_to_name
     );
 }
 
+/// FORK-LOCAL (Tideshift, WP-120): the managed push, which relays a command of its own rather
+/// than through `dispatch_call`, takes the same forced relay for a FUSE instance: with no service
+/// to reach or start it fails with `ServiceUnavailable` and never admits a workflow here. Run
+/// here, it would wait without end for the shared store the service holds open for the mount.
+#[tokio::test]
+async fn a_managed_push_in_a_fuse_instance_without_a_service_never_runs_here() {
+    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let root = repository_with_config("fuse-managed-push", "[vfs]\nvfs_type = \"Fuse\"\n");
+    let globals = globals_for(&root);
+    let callback = lore_revision::event::convert_event_callback(LoreEventCallbackConfig {
+        user_context: 0,
+        func: None,
+    });
+
+    let status = lore::branch::push_managed(
+        globals,
+        lore::branch::LoreBranchPushArgs {
+            branch: "main".into(),
+            fast_forward_merge: 0,
+        },
+        callback,
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        lore_base::error::ServiceUnavailable {
+            reason: String::new(),
+        }
+        .ffi_code(),
+        "a managed push in a FUSE instance without a service must not run here"
+    );
+    assert!(
+        !root
+            .path()
+            .join(lore_revision::repository_fence::WORKFLOW_DIRECTORY)
+            .exists(),
+        "a managed push that must run in the service admitted a workflow here"
+    );
+}
+
 /// A call in a FUSE instance, which only the service may run, never runs here when the service
 /// socket answers it with the move reply: it fails with `ServiceUnavailable`.
 #[tokio::test]
