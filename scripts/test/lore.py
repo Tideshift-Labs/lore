@@ -3109,10 +3109,15 @@ class Lore:
 
     def read_files(self) -> dict[str, str]:
         """The text of every file the working tree holds, by path."""
+        # FORK-LOCAL (Tideshift): the fork's attempt journal is not repository content, so it
+        # is left out at any depth, as `test_utils.working_tree_files` does.
+        from test_utils import is_workflow_journal
+
         return {
             path.as_posix(): pathlib.Path(self.path, path).read_text()
             for path in self.list_paths()
             if self.file_exists(path)
+            and not any(is_workflow_journal(part) for part in path.parts)
         }
 
     def unresolved_paths(self, **kwargs: Unpack[GlobalOptions]) -> set[str]:

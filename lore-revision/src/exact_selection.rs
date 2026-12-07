@@ -1603,21 +1603,28 @@ pub async fn commit_exact_selection(
             state::file_modified_time_clear(repository.clone(), &path).await;
         }
     }
-    stage_state(
-        repository.clone(),
-        token,
-        LoreArray::from_vec(absolute_paths),
-        StageOptions {
-            case_change: StageCaseChange::Rename,
-            ..Default::default()
-        },
-        state_current.clone(),
-        state_staged.clone(),
-        current_revision,
-        false,
-    )
-    .await
-    .map_err(|err| ExactSelectionError::internal("staging exact selection", err))?;
+    // FORK-LOCAL (Tideshift): the stage future is type-erased here. A caller that spawns this
+    // commit (as lorehub-desktop does) proves the whole future `Send`, and on Linux that proof
+    // walks through the FUSE provider and lore-io past rustc's default recursion limit (E0275).
+    // `Box::pin` alone does not help: `Pin<Box<T>>: Send` still walks `T`. The coercion to
+    // `dyn Future + Send` proves it once, here. See `lore/tests/send_depth_canary.rs`.
+    let stage_future: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+        Box::pin(stage_state(
+            repository.clone(),
+            token,
+            LoreArray::from_vec(absolute_paths),
+            StageOptions {
+                case_change: StageCaseChange::Rename,
+                ..Default::default()
+            },
+            state_current.clone(),
+            state_staged.clone(),
+            current_revision,
+            false,
+        ));
+    stage_future
+        .await
+        .map_err(|err| ExactSelectionError::internal("staging exact selection", err))?;
 
     #[cfg(feature = "test-util")]
     let _ = AFTER_EXACT_STAGE.try_with(|hook| {
@@ -1711,30 +1718,34 @@ pub async fn commit_exact_selection(
     // Upstream v0.15.0 (2af98098): the linked branches a commit moves, rolled back where the
     // revision pinning them is not published.
     let link_commits: Arc<commit::LinkCommits> = Arc::default();
-    let committed = with_operation(repository.file_system(), async |operation| {
-        commit::commit_staged_revision(
-            &operation,
-            repository.clone(),
-            token.share(),
-            state_current.clone(),
-            state_staged.clone(),
-            state_staged.committed_revision(),
-            vec![(RelativePath::new(), crate::node::ROOT_NODE)],
-            metadata.clone(),
-            Arc::new(HashMap::new()),
-            current_branch,
-            reporting,
-            // FORK-LOCAL (Tideshift, INV-CX): a selected path the working tree no longer holds
-            // refuses the commit rather than being settled into it (provisional, OPEN-S5R-1).
-            commit::MissingPaths::Refuse,
-            Vec::new(),
-            None,
-            Some(admission.clone()),
-            &link_commits,
-        )
-        .await
-    })
-    .await;
+    // FORK-LOCAL (Tideshift): type-erased for the same reason as the stage future above; the
+    // commit walk is the other deep branch of this function's `Send` proof.
+    let commit_future: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> = Box::pin(
+        with_operation(repository.file_system(), async |operation| {
+            commit::commit_staged_revision(
+                &operation,
+                repository.clone(),
+                token.share(),
+                state_current.clone(),
+                state_staged.clone(),
+                state_staged.committed_revision(),
+                vec![(RelativePath::new(), crate::node::ROOT_NODE)],
+                metadata.clone(),
+                Arc::new(HashMap::new()),
+                current_branch,
+                reporting,
+                // FORK-LOCAL (Tideshift, INV-CX): a selected path the working tree no longer holds
+                // refuses the commit rather than being settled into it (provisional, OPEN-S5R-1).
+                commit::MissingPaths::Refuse,
+                Vec::new(),
+                None,
+                Some(admission.clone()),
+                &link_commits,
+            )
+            .await
+        }),
+    );
+    let committed = commit_future.await;
     let (signature, modified_times) = match committed {
         Ok(committed) => committed,
         Err(err) => {

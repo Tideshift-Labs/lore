@@ -21,6 +21,19 @@ if TYPE_CHECKING:
 
 _LORE_DIRECTORIES = frozenset({".urc", ".lore"})
 
+# FORK-LOCAL (Tideshift): the fork's attempt journal, the `.lore-workflow` directory and the
+# `.lore-workflow.bootstrap.lock` file beside it. They are not repository content and a fresh
+# clone does not hold the same entries, so tree listings leave them out, as test_push,
+# test_merge, test_file and test_view_change do. Only these two names, as the client's own
+# `is_workflow_path` excludes: a journal temporary directory left behind is a bug to see.
+_WORKFLOW_JOURNAL = frozenset({".lore-workflow", ".lore-workflow.bootstrap.lock"})
+
+
+def is_workflow_journal(name: str) -> bool:
+    """Whether `name`, one path component, is the fork's attempt journal."""
+    return name in _WORKFLOW_JOURNAL
+
+
 ZERO_HASH = "0" * 64
 
 
@@ -60,8 +73,11 @@ def working_tree_files(
     found = []
     for directory, sub_directories, file_names in os.walk(base / root):
         sub_directories[:] = [
-            name for name in sub_directories if name not in _LORE_DIRECTORIES
+            name
+            for name in sub_directories
+            if name not in _LORE_DIRECTORIES and not is_workflow_journal(name)
         ]
+        file_names = [name for name in file_names if not is_workflow_journal(name)]
         for name in file_names + (sub_directories if directories else []):
             found.append(to_posix(Path(directory, name).relative_to(base)))
     return sorted(found)
