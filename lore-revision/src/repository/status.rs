@@ -881,15 +881,27 @@ async fn report_staged_changes(
 }
 
 /// Whether `change` is a file the walk compared below a staged-moved directory at its new place
-/// (FORK-LOCAL, Tideshift 26e2e0ba): kept under its own name, staged with the directory's move
-/// alone, and with no content change the states record. Its `from` side stands at the path the
-/// directory left, so the two sides' paths differ, which no other kept change has.
+/// (FORK-LOCAL, Tideshift 26e2e0ba): kept under its own name and staged with the directory's move.
+/// Its `from` side stands at the path the directory left, so the two sides' paths differ, which no
+/// other kept change has.
+///
+/// Two stagings qualify. The directory's move alone, with no content change the states record
+/// (`lore stage move`). Or the move with the file's new content (`StagedMove | StagedModify`): a
+/// stage inside a directory moved while dirty takes an edited file that way (upstream 1e99d30c,
+/// `state/node/mark.rs`), and upstream reports the directory's move alone for it too.
+///
+/// Deliberate: a staged edit there is not listed on its own; the directory's move stands for it
+/// and the commit takes it. An edit made on disk after the stage is still listed where the status
+/// reads the working tree ([`moved_with_its_directory_and_changed`]).
 fn moves_with_its_directory(change: &NodeChange) -> bool {
+    use crate::change::Flags;
     let to = change.to.flags;
+    let staged = to & NodeFlags::StagedBits;
+    let moved_alone = staged == NodeFlags::StagedMove && !change.flags.contains(Flags::Modify);
+    let moved_with_its_content = staged == NodeFlags::StagedMove | NodeFlags::StagedModify;
     change.action == FileAction::Keep
         && to.contains(NodeFlags::File)
-        && to & NodeFlags::StagedBits == NodeFlags::StagedMove
-        && !change.flags.contains(crate::change::Flags::Modify)
+        && (moved_alone || moved_with_its_content)
         && change.from.mapping.path != change.to.mapping.path
 }
 

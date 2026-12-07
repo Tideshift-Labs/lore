@@ -8114,6 +8114,96 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// A stage of a file edited inside a directory `lore dirty move` moved stages the directory's
+    /// move with the file's new content (`StagedMove | StagedModify`). Every status then reports
+    /// what it reports after `lore stage move` of the directory and the same stage, as upstream
+    /// does; one that reads no working tree reports the directory's move alone. The commit takes
+    /// the staged content.
+    // FORK-LOCAL (Tideshift): pins `moves_with_its_directory` (status.rs), which the 2026-12
+    // upstream sync left hiding only a move staged with no content.
+    #[tokio::test]
+    async fn a_stage_of_an_edit_inside_a_dirty_moved_directory_reports_what_a_staged_move_does() {
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                let staged_scan = lore_revision::repository::status::StatusOptions {
+                    staged: true,
+                    ..scan_status_options()
+                };
+                let mut reported = Vec::new();
+                for dirty_move in [false, true] {
+                    let (repository, tempdir) = committed_repository("", &[]).await;
+                    let root = tempdir.to_path_buf();
+                    std::fs::create_dir_all(root.join("d")).expect("Create directory failed");
+                    test_file_write(root.join("d/k.txt").as_path(), b"k");
+                    test_file_write(root.join("d/m.txt").as_path(), b"m");
+                    stage_paths(&repository, &root, &["."], true, false).await;
+                    commit::commit_boxed(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        CommitOptions::new("Directory".to_string()),
+                    )
+                    .await
+                    .expect("Commit failed");
+                    std::fs::rename(root.join("d"), root.join("e")).expect("Move failed");
+                    let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+                    if dirty_move {
+                        file::dirty::dirty_move(repository.clone(), at("d"), at("e"))
+                            .await
+                            .expect("Dirty move failed");
+                    } else {
+                        file::stage::stage_move(
+                            repository.clone(),
+                            repository
+                                .try_write_token()
+                                .expect("The repository was opened for writing"),
+                            at("d"),
+                            at("e"),
+                            StageOptions::default(),
+                        )
+                        .await
+                        .expect("Stage of the move failed");
+                    }
+                    test_file_write(root.join("e/k.txt").as_path(), EDITED);
+                    stage_paths(&repository, &root, &["e/k.txt"], false, false).await;
+
+                    assert_eq!(
+                        status_reported(&repository, None, false).await,
+                        [("V d -> e/".to_string(), true)],
+                        "dirty move {dirty_move}: no working tree read"
+                    );
+                    reported.push((
+                        status_reported_with(&repository, None, staged_scan.clone()).await,
+                        status_reported_with(&repository, None, dirty_flags_status_options()).await,
+                    ));
+
+                    commit::commit_boxed(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        CommitOptions::new("Moved and edited".to_string()),
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("dirty move {dirty_move}: {error}"));
+                    assert_eq!(
+                        committed_at(&repository, "e/k.txt").await,
+                        EDITED,
+                        "dirty move {dirty_move}"
+                    );
+                    assert_eq!(committed_at(&repository, "e/m.txt").await, b"m");
+                }
+                assert_eq!(
+                    reported[1], reported[0],
+                    "(scan, dirty flags) after a dirty move, then after a staged move"
+                );
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A dirty copy into a directory the ignore file names marks a new node, which the tree does
     /// not track, so an ordinary status leaves it out and an ordinary stage stages nothing of it,
     /// where a copy into a directory no rule names is reported and staged. A dirty move there keeps
