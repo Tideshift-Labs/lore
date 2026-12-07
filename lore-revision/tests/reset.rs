@@ -221,6 +221,145 @@ mod tests {
         .await;
     }
 
+    /// Commits a node named `name`, a file or a directory holding `inner.txt`, as a client
+    /// without the journal rule could: staged as `placeholder` and moved to `name`, which a stage
+    /// of the name itself excludes. The working tree is left without `name`.
+    async fn commit_journal_named(fixture: &TestRepository, name: &str, directory: bool) {
+        let path = |relative: &str| fixture.path.join(relative);
+        if directory {
+            test_directory_create(&path("placeholder"));
+            test_file_write(&path("placeholder/inner.txt"), b"tracked");
+        } else {
+            test_file_write(&path("placeholder"), b"tracked");
+        }
+        test_commit_tree(fixture, "Placeholder").await;
+        std::fs::rename(path("placeholder"), path(name)).expect("Failed to move the placeholder");
+        let forced = Arc::new(ExecutionContext::new_client(
+            LoreGlobalArgs {
+                force: 1,
+                ..Default::default()
+            },
+            EventDispatcher::no_dispatch(),
+        ));
+        LORE_CONTEXT
+            .scope(
+                forced,
+                file::stage::stage_move(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    path("placeholder").to_string_lossy().into_owned(),
+                    path(name).to_string_lossy().into_owned(),
+                    Default::default(),
+                ),
+            )
+            .await
+            .expect("the staged move");
+        let state = test_commit(fixture, "Journal name").await;
+        assert!(
+            state
+                .locate_node(fixture.repository.clone(), name)
+                .await
+                .is_ok_and(|found| found.is_valid()),
+            "the revision must hold {name}"
+        );
+        let entry = path(name);
+        if directory {
+            std::fs::remove_dir_all(&entry).expect("Failed to remove the committed directory");
+        } else {
+            std::fs::remove_file(&entry).expect("Failed to remove the committed file");
+        }
+    }
+
+    /// Resets the whole working tree of `fixture`, forced, so the walk asks no filter.
+    async fn forced_reset_of_the_root(fixture: &TestRepository) {
+        reset_purging_under(
+            fixture,
+            fixture.repository.clone(),
+            &[""],
+            LoreGlobalArgs {
+                force: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    /// A revision holding a file named as the attempt journal: a forced reset does not delete
+    /// the journal directory standing there to write the file.
+    #[tokio::test]
+    async fn a_forced_reset_keeps_the_journal_where_the_revision_holds_a_file() {
+        with_fixture(async |fixture| {
+            let journal = lore_revision::repository_fence::WORKFLOW_DIRECTORY;
+            commit_journal_named(&fixture, journal, false).await;
+            let record = fixture.path.join(journal).join("attempts/record.json");
+            test_directory_create(record.parent().expect("a parent"));
+            test_file_write(&record, b"{}");
+
+            forced_reset_of_the_root(&fixture).await;
+
+            assert_eq!(
+                std::fs::read(&record).ok().as_deref(),
+                Some(&b"{}"[..]),
+                "the forced reset removed the attempt journal"
+            );
+        })
+        .await;
+    }
+
+    /// A revision holding a directory named as the journal's bootstrap lock: a forced reset does
+    /// not delete the lock file standing there to put the directory back.
+    #[tokio::test]
+    async fn a_forced_reset_keeps_the_bootstrap_lock_where_the_revision_holds_a_directory() {
+        with_fixture(async |fixture| {
+            let bootstrap = ".lore-workflow.bootstrap.lock";
+            commit_journal_named(&fixture, bootstrap, true).await;
+            let lock = fixture.path.join(bootstrap);
+            test_file_write(&lock, b"lock");
+
+            forced_reset_of_the_root(&fixture).await;
+
+            assert_eq!(
+                std::fs::read(&lock).ok().as_deref(),
+                Some(&b"lock"[..]),
+                "the forced reset replaced the bootstrap lock"
+            );
+        })
+        .await;
+    }
+
+    /// Obliterating a tracked node by a journal path is refused, and the journal file standing
+    /// there stays.
+    #[tokio::test]
+    async fn obliterate_by_a_journal_path_is_refused_and_keeps_the_file() {
+        with_fixture(async |fixture| {
+            let bootstrap = ".lore-workflow.bootstrap.lock";
+            commit_journal_named(&fixture, bootstrap, false).await;
+            let lock = fixture.path.join(bootstrap);
+            test_file_write(&lock, b"lock");
+
+            let obliterated = file::obliterate::obliterate_file_boxed(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                lock.to_string_lossy().into_owned(),
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    obliterated,
+                    Err(file::obliterate::ObliterateError::NotSupported(_))
+                ),
+                "obliterating a journal path must be refused as not supported: {obliterated:?}"
+            );
+            assert_eq!(
+                std::fs::read(&lock).ok().as_deref(),
+                Some(&b"lock"[..]),
+                "obliterate removed the bootstrap lock"
+            );
+        })
+        .await;
+    }
+
     fn test_directory_create(path: &Path) {
         std::fs::create_dir_all(path)
             .unwrap_or_else(|_| panic!("Failed to create test directory at {}", path.display()));

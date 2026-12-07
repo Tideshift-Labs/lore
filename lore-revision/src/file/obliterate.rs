@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Khurram Virani
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -102,6 +103,17 @@ pub(crate) async fn obliterate_file(
 ) -> Result<(), ObliterateError> {
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
         .forward::<ObliterateError>("resolving user path")?;
+    // FORK-LOCAL (Tideshift): obliterating by path removes the working tree entry, and at an
+    // attempt journal path that is the journal itself (WP-120), even where a revision tracks a
+    // node by that name. Refused before anything changes; obliterate by address instead.
+    if crate::repository_fence::is_workflow_path(relative_path.as_str()) {
+        return Err(NotSupported {
+            operation: format!(
+                "obliterating {relative_path}, an attempt journal path - obliterate it by address"
+            ),
+        }
+        .into());
+    }
 
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
         .await

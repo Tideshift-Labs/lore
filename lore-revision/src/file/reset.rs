@@ -3095,6 +3095,16 @@ fn reset_walk_node(
             }
         }
 
+        // FORK-LOCAL (Tideshift): a revision may hold a node with an attempt journal name (a
+        // client without the journal rule can commit one), and a forced reset walks it. The reset
+        // leaves the working tree there as it is, below it too, and counts nothing: respelling,
+        // clearing the way for a directory, deleting a directory to write a file, or writing over
+        // a file would rename, remove or overwrite the journal (WP-120).
+        if crate::repository_fence::is_workflow_path(relative_path.as_str()) {
+            lore_trace!("Reset leaves {relative_path}, an attempt journal path");
+            return Ok(());
+        }
+
         let mut respelled = false;
         if relative_path.name() != name {
             (relative_path, respelled) = Box::pin(respell(
