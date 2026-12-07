@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Khurram Virani
 // SPDX-License-Identifier: MIT
 use std::future::Future;
 use std::path::Path;
@@ -2747,6 +2748,11 @@ async fn purge_path(
     repository: &RepositoryContext,
     relative_path: &RelativePath,
 ) -> Result<(), ResetError> {
+    // FORK-LOCAL (Tideshift): a reset naming the attempt journal, or a path in it, never removes
+    // it, as [`purge_untracked_children`] leaves it.
+    if crate::repository_fence::is_workflow_path(relative_path.as_str()) {
+        return Ok(());
+    }
     let mount = stats.layer_mounts.iter().find(|mount| {
         relative_path.covers_ignore_case(mount)
             || (!repository.is_layer() && mount.covers_ignore_case(relative_path))
@@ -3653,6 +3659,13 @@ fn purge_untracked_children<'a>(
                 };
             let name = filesystem_child.name.as_str();
             if is_reserved_node_name(name) {
+                continue;
+            }
+            // FORK-LOCAL (Tideshift): the attempt journal (`.lore-workflow`, its bootstrap lock and
+            // its temporary directories) is never user content, as every filter verdict says
+            // (WP-120), so a purge leaves it. It records attempts whose outcome may be unknown;
+            // removing it would drop the record that blocks writes until they settle.
+            if crate::repository_fence::is_workflow_path(name) {
                 continue;
             }
             if let Some(held) = held.as_ref()

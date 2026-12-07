@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Khurram Virani
 // SPDX-License-Identifier: MIT
 #[cfg(test)]
 mod tests {
@@ -152,6 +153,72 @@ mod tests {
             }))
             .await
             .expect("Test task failed");
+    }
+
+    /// FORK-LOCAL (Tideshift): a purging reset of the root, or one naming the journal, leaves the
+    /// attempt journal (`.lore-workflow`, its bootstrap lock and a journal temporary directory)
+    /// in place and counts no delete for it, while it still removes untracked content. The journal
+    /// holds attempts whose outcome may be unknown; a purge used to delete it.
+    #[tokio::test]
+    async fn a_purge_leaves_the_attempt_journal_in_place() {
+        with_fixture(async |fixture| {
+            let path = |relative: &str| fixture.path.join(relative);
+            test_file_write(&path("kept.txt"), b"kept");
+            test_commit_tree(&fixture, "Initial").await;
+
+            let journal = lore_revision::repository_fence::WORKFLOW_DIRECTORY;
+            let record = format!("{journal}/attempts/record.json");
+            let bootstrap = ".lore-workflow.bootstrap.lock";
+            let temporary =
+                ".lore-workflow.directory.01a25176-92de-753d-88a1-6f087a3fae36.~loretemp";
+            assert!(
+                lore_revision::repository_fence::is_workflow_path(temporary),
+                "the fixture's temporary directory name must be one the journal owns"
+            );
+            let part = format!("{temporary}/part");
+            test_directory_create(&path(&format!("{journal}/attempts")));
+            test_directory_create(&path(temporary));
+            test_directory_create(&path("junkdir"));
+            test_file_write(&path(&record), b"{}");
+            test_file_write(&path(bootstrap), b"");
+            test_file_write(&path(&part), b"");
+            test_file_write(&path("junk.txt"), b"junk");
+            test_file_write(&path("junkdir/inner.txt"), b"inner");
+
+            let count = reset_purging_under(
+                &fixture,
+                fixture.repository.clone(),
+                &[""],
+                LoreGlobalArgs::default(),
+            )
+            .await;
+            let journal_files = [record.as_str(), bootstrap, part.as_str(), "kept.txt"];
+            for kept in journal_files {
+                assert!(path(kept).is_file(), "the purge of the root removed {kept}");
+            }
+            for removed in ["junk.txt", "junkdir"] {
+                assert!(
+                    !path(removed).exists(),
+                    "the purge left untracked {removed}"
+                );
+            }
+
+            reset_purging(&fixture, &[journal, bootstrap, temporary, &record])
+                .await
+                .expect("A purging reset naming the journal must succeed");
+            for kept in journal_files {
+                assert!(
+                    path(kept).is_file(),
+                    "the purge naming the journal removed {kept}"
+                );
+            }
+            assert_eq!(
+                (count.directory_delete_count, count.file_delete_count),
+                (1, 1),
+                "only the untracked directory and file are counted"
+            );
+        })
+        .await;
     }
 
     fn test_directory_create(path: &Path) {
