@@ -514,6 +514,60 @@ fn authentication_refresh_due_saturates_near_maximum_time() {
     assert!(authentication_refresh_due(u64::MAX, u64::MAX - 1));
 }
 
+/// The claims and receipt of a token received at `now` that lives `lifetime_ms`.
+fn received(now: u64, lifetime_ms: u64) -> (lore_credential::UserInfo, token_store::TokenReceipt) {
+    let info =
+        lore_credential::user_info_from_token(jwt("alice", now + lifetime_ms, "example.com"))
+            .expect("the test token decodes");
+    let receipt = token_store::TokenReceipt {
+        received_at: Some(now),
+        lifetime_ms: Some(lifetime_ms),
+    };
+    (info, receipt)
+}
+
+/// FORK-LOCAL (Tideshift): a token living less than the refresh lead is not due the moment it
+/// is received, which made every call refresh again; it is due once half its lifetime is gone.
+#[test]
+fn a_token_shorter_than_the_lead_is_due_at_half_its_lifetime() {
+    let now = current_time_ms();
+    let (info, receipt) = received(now, 3_000);
+
+    assert!(!authentication_refresh_due_for(&info, receipt, now));
+    assert!(!authentication_refresh_due_for(&info, receipt, now + 1_499));
+    assert!(authentication_refresh_due_for(&info, receipt, now + 1_500));
+}
+
+/// Without `expires_in`, the lifetime is read from the claims as the expiry check reads it: a
+/// 3-second token whose `iat` is backdated five minutes is not due the moment it is received.
+#[test]
+fn a_short_token_with_a_backdated_iat_is_not_due_on_receipt() {
+    let now_secs = current_time_ms() / 1_000;
+    let now = now_secs * 1_000;
+    let token = jwt_with_iat("alice", "example.com", now_secs - 300, now_secs + 3);
+    let info = lore_credential::user_info_from_token(token).expect("the test token decodes");
+    let receipt = token_store::TokenReceipt {
+        received_at: Some(now),
+        lifetime_ms: None,
+    };
+
+    assert!(!authentication_refresh_due_for(&info, receipt, now));
+    assert!(authentication_refresh_due_for(&info, receipt, now + 1_500));
+}
+
+/// The cap leaves the five-minute lead, with the expiry check's margin, to a token living an
+/// hour.
+#[test]
+fn an_hour_long_token_keeps_the_full_refresh_lead() {
+    let now = current_time_ms();
+    let lifetime = 3_600_000;
+    let due_at = now + lifetime - AUTHENTICATION_REFRESH_LEAD_MS - 10_000;
+    let (info, receipt) = received(now, lifetime);
+
+    assert!(!authentication_refresh_due_for(&info, receipt, due_at - 1));
+    assert!(authentication_refresh_due_for(&info, receipt, due_at));
+}
+
 #[tokio::test]
 async fn refresh_before_lead_window_keeps_token_without_calling_provider() {
     let _guard = refresh_test_guard().await;

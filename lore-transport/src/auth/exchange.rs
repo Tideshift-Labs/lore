@@ -285,11 +285,16 @@ pub fn authentication_refresh_due(expires_ms: u64, now_ms: u64) -> bool {
 }
 
 /// Whether a token whose claims are `info`, received as `receipt` says, is due for refresh at
-/// `now_ms`: it expires within [`AUTHENTICATION_REFRESH_LEAD_MS`].
+/// `now_ms`: it expires within [`AUTHENTICATION_REFRESH_LEAD_MS`], capped by its lifetime.
 ///
 /// Upstream v0.15.0 (`e0a8ad76`) measures expiry from the receipt, so a skewed local clock does
 /// not move it. The fork keeps its lead window on top: the receipt-relative check is asked at
 /// `now_ms` plus the lead. Without a receipt it is exactly [`authentication_refresh_due`].
+///
+/// FORK-LOCAL (Tideshift): the lead is capped by the token's lifetime, where the receipt or the
+/// claims give one ([`authentication_refresh_lead_ms`]), so a token is never due before half of
+/// it has passed. Uncapped, a token living less than the lead would be due the moment it was
+/// received, and every call would present the refresh token again.
 #[lore_macro::test_pub]
 fn authentication_refresh_due_for(
     info: &lore_credential::UserInfo,
@@ -301,8 +306,42 @@ fn authentication_refresh_due_for(
         info.expires,
         receipt.received_at,
         receipt.lifetime_ms,
-        now_ms.saturating_add(AUTHENTICATION_REFRESH_LEAD_MS),
+        now_ms.saturating_add(authentication_refresh_lead_ms(info, receipt)),
     )
+}
+
+/// The lead [`authentication_refresh_due_for`] asks the expiry check at: the fork's
+/// [`AUTHENTICATION_REFRESH_LEAD_MS`], capped so that with the expiry check's own margin
+/// ([`lore_credential::EARLY_REFRESH_MARGIN_MS`], at most half the lifetime) it never exceeds
+/// half the token's lifetime. The lifetime is the one the expiry check measures: the issuer's
+/// `expires_in` from the receipt, else `exp - iat` from the claims, capped by `exp` less the
+/// receipt time where the receipt is within 10 minutes after `iat` (a backdated `iat`); without
+/// either the lead is uncapped.
+fn authentication_refresh_lead_ms(info: &lore_credential::UserInfo, receipt: TokenReceipt) -> u64 {
+    // As `lore_credential::jwt::is_token_expired_at` reads a backdated `iat`.
+    const BACKDATED_IAT_TOLERANCE_MS: u64 = 10 * 60 * 1000;
+    let lifetime = receipt.lifetime_ms.or_else(|| {
+        let iat = info
+            .issued_at
+            .filter(|&iat| iat > 0 && iat < info.expires)?;
+        let claim_lifetime = info.expires - iat;
+        Some(match receipt.received_at {
+            Some(received_at)
+                if received_at >= iat && received_at - iat <= BACKDATED_IAT_TOLERANCE_MS =>
+            {
+                claim_lifetime.min(info.expires.saturating_sub(received_at))
+            }
+            _ => claim_lifetime,
+        })
+    });
+    match lifetime {
+        Some(lifetime) => {
+            let half = lifetime / 2;
+            let margin = lore_credential::EARLY_REFRESH_MARGIN_MS.min(half);
+            AUTHENTICATION_REFRESH_LEAD_MS.min(half - margin)
+        }
+        None => AUTHENTICATION_REFRESH_LEAD_MS,
+    }
 }
 
 /// Whether `stored` may still be sent at `now_ms`. An opaque token is. A JWT is unless it has
@@ -420,9 +459,9 @@ async fn refresh_authentication_if_needed_with_timeouts(
 }
 
 /// `current`, `identity`'s authentication token from the store with its receipt, or the token
-/// that replaces it when its expiry is within [`AUTHENTICATION_REFRESH_LEAD_MS`]
-/// ([`authentication_refresh_due_for`]): one obtained with the stored refresh token, or one
-/// another caller has stored meanwhile.
+/// that replaces it when its expiry is within [`AUTHENTICATION_REFRESH_LEAD_MS`], capped by its
+/// lifetime ([`authentication_refresh_due_for`]): one obtained with the stored refresh token, or
+/// one another caller has stored meanwhile.
 ///
 /// When no usable token remains it fails as upstream's refresh does (v0.14, 822fa4a3): with
 /// `NotAuthenticated` when there is no refresh token or the issuer refused or failed the grant,
