@@ -33,7 +33,9 @@ def test_decisions_stage_commit_and_show_in_another_instance(new_lore_repo):
     """`set` stages each file below a directory with its decision, which commits, pushes and shows
     in another instance as the file's own; `clear` and `auto` change it again, each verb reports the
     state it leaves, and `show` reports the extension list for a file left on auto."""
-    repo: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on setting repository metadata asks
+    # for admin as well as write, so this repository grants admin (upstream: write-only).
+    repo: Lore = new_lore_repo(repository_admin=True)
     repo.write_commit_push(
         "Initial commit",
         {"art/a.psd": "a\n", "docs/b.txt": "b\n", "docs/c.txt": "c\n"},

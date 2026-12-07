@@ -173,7 +173,9 @@ def test_repository_metadata_clear_rejects_builtin(new_lore_repo):
 @pytest.mark.smoke
 def test_repository_metadata_clear_all_keeps_unmergeable(new_lore_repo):
     """Verify that clearing all keys keeps the unmergeable extension list, a built-in key."""
-    repo: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on setting repository metadata asks
+    # for admin as well as write, so this repository grants admin (upstream: write-only).
+    repo: Lore = new_lore_repo(repository_admin=True)
 
     repo.repository_metadata_set(["unmergeable", "psd,umap", "user-key", "value"])
     repo.repository_metadata_clear()
@@ -187,7 +189,9 @@ def test_repository_metadata_clear_all_keeps_unmergeable(new_lore_repo):
 @pytest.mark.smoke
 def test_repository_metadata_clear_rejects_unmergeable(new_lore_repo):
     """Verify that clearing the unmergeable key by name is rejected, and setting it empty empties it."""
-    repo: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on setting repository metadata asks
+    # for admin as well as write, so this repository grants admin (upstream: write-only).
+    repo: Lore = new_lore_repo(repository_admin=True)
 
     repo.repository_metadata_set(["unmergeable", "psd"])
     with pytest.raises(ImproperArgumentsError):
@@ -238,7 +242,9 @@ def test_repository_metadata_set_binary(new_lore_repo):
 def test_repository_metadata_set_binary_empty(new_lore_repo):
     """An empty file is a binary value too: its content is stored under the zero hash, which
     names no blob for the server to hold."""
-    repo: Lore = new_lore_repo()
+    # FORK-LOCAL (Tideshift): under `--use-grpc` the fork's gate on setting repository metadata asks
+    # for admin as well as write, so this repository grants admin (upstream: write-only).
+    repo: Lore = new_lore_repo(repository_admin=True)
 
     with repo.open_file("empty.bin", "wb"):
         pass
