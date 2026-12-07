@@ -8033,6 +8033,87 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// Sets the modified time of the file at `path` to `at`.
+    #[allow(clippy::disallowed_methods)] // A test fixture in its own temporary directory.
+    fn set_modified(path: &std::path::Path, at: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("Open failed")
+            .set_modified(at)
+            .expect("Setting the modified time failed");
+    }
+
+    /// DATA SAFETY: a file below a staged-moved directory edited to the same size, with its
+    /// modified time put back, is still reported as modified and committed with the edit. A file
+    /// that moves with its directory is compared by content: no time recorded at its new path
+    /// speaks for the node the move carries. A status that ran before the edit, and saw the file
+    /// unchanged at an old time, does not hide the edit, whichever status it was.
+    // FORK-LOCAL (Tideshift): pins `moved_with_its_directory_and_changed` (status.rs).
+    #[tokio::test]
+    async fn a_same_size_edit_keeping_its_time_below_a_staged_moved_directory_is_reported() {
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                // Older than the filesystem clock any status reads, so a time could be recorded.
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+                for before in ["scan", "dirty flags"] {
+                    let (repository, tempdir) = staged_moved_with_two_files(false).await;
+                    let root = tempdir.to_path_buf();
+                    let file = root.join("e/k.txt");
+                    set_modified(&file, at);
+                    let options = if before == "scan" {
+                        lore_revision::repository::status::StatusOptions {
+                            staged: true,
+                            ..scan_status_options()
+                        }
+                    } else {
+                        dirty_flags_status_options()
+                    };
+                    assert_eq!(
+                        status_reported_with(&repository, None, options.clone()).await,
+                        [("V d -> e/".to_string(), true)],
+                        "{before}: nothing was edited yet"
+                    );
+
+                    test_file_write(file.as_path(), b"x");
+                    set_modified(&file, at);
+                    if before == "dirty flags" {
+                        // The FS watcher stamps the edited file.
+                        file::dirty::dirty(repository.clone(), path_arguments(&root, &["e/k.txt"]))
+                            .await
+                            .expect("Dirty failed");
+                    }
+                    assert_eq!(
+                        status_reported_with(&repository, None, options).await,
+                        [
+                            ("M e/k.txt".to_string(), true),
+                            ("V d -> e/".to_string(), true)
+                        ],
+                        "{before}: the same-size edit was hidden"
+                    );
+
+                    commit::commit_boxed(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        CommitOptions::new("Moved and edited".to_string()),
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{before}: commit failed: {error}"));
+                    assert_eq!(
+                        committed_at(&repository, "e/k.txt").await,
+                        b"x",
+                        "{before}: the edit was not committed"
+                    );
+                    assert_eq!(committed_at(&repository, "e/m.txt").await, b"m", "{before}");
+                }
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A dirty copy into a directory the ignore file names marks a new node, which the tree does
     /// not track, so an ordinary status leaves it out and an ordinary stage stages nothing of it,
     /// where a copy into a directory no rule names is reported and staged. A dirty move there keeps
