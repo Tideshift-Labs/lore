@@ -29,7 +29,11 @@ from service_util import (
     LORE_SERVICE_SOCKET_VAR,
     SERVICE_UNAVAILABLE,
 )
-from test_utils import shared_stores_listed_outside_the_service, store_listing
+from test_utils import (
+    is_workflow_journal,
+    shared_stores_listed_outside_the_service,
+    store_listing,
+)
 
 from lore import Lore, external_root
 
@@ -849,7 +853,14 @@ def tree(path: str) -> dict[str, tuple[bool, bytes] | None]:
     for root, dirs, files in os.walk(path):
         relative = os.path.relpath(root, path)
         if relative == ".":
-            dirs[:] = [name for name in dirs if name != ".lore"]
+            # FORK-LOCAL (Tideshift): the attempt journal aside too, as other tree listings
+            # leave it out: a clone holds it only once a managed command has run there.
+            dirs[:] = [
+                name
+                for name in dirs
+                if name != ".lore" and not is_workflow_journal(name)
+            ]
+            files = [name for name in files if not is_workflow_journal(name)]
         for name in dirs:
             found[os.path.normpath(os.path.join(relative, name))] = None
         for name in files:

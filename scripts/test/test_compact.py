@@ -501,14 +501,15 @@ class _DeduplicatedStore:
         assert repo.history(length=1)[0].message.strip() == message
         return killed
 
-    def push_killed(self, repo: Lore) -> bool:
-        """Push `repo` with a command killed at a random point, pushing again if it was killed,
-        and require the branch in sync with the remote. Returns whether it was killed."""
-        killed = self.killed_step(repo, "push", ["push"])
-        if killed:
-            repo.push(max_connections=16, check=False)
+    def push(self, repo: Lore) -> None:
+        """Push `repo` and require the branch in sync with the remote."""
+        # FORK-LOCAL (Tideshift): the push is not killed. A push killed after its stage records
+        # the branch update, before it records that its steps completed, leaves a workflow no
+        # command can settle, not even `operation reconcile` (tried), and the repository fence
+        # (WP-120) then blocks every write in the working copy until it is cloned again. The
+        # commits, and the garbage collection they start, are still killed.
+        repo.push(max_connections=16)
         assert "in sync with remote" in repo.status()
-        return killed
 
 
 def _shared_store_path(repo: Lore) -> str:
@@ -596,20 +597,13 @@ def test_killed_repository_gc_loses_no_local_content(new_lore_repo):
 
 @pytest.mark.slow
 @pytest.mark.runs_in_process("kills the processes carrying out commands")
-# FORK-LOCAL (Tideshift): a push killed after it opened its attempt record leaves an
-# unresolved workflow whose outcome needs the server's answer, and the fork's repository
-# fence (WP-120) blocks every write until it is settled, so "the next run of the command
-# completes their work" does not hold for a killed push. Follow-up: keep the killed commits
-# and settle a killed push (`operation reconcile`) rather than skip the whole test.
-@pytest.mark.skip(
-    reason="FORK-LOCAL: the repository fence blocks writes after a killed push (WP-120)"
-)
 def test_killed_commands_lose_no_local_content(new_lore_repo):
-    """`commit` and `push` over a shared store, killed at any point, including the garbage
+    """`commit` over a shared store, killed at any point, including the garbage
     collection they start, lose no local-only content and leave every index file whole, and the
     next run of the command completes their work. The caps are low enough that every command
     evicts and compacts, and the contents are deduplicated across partitions and contexts as
-    `_DeduplicatedStore` describes."""
+    `_DeduplicatedStore` describes. FORK-LOCAL (Tideshift): upstream kills each `push` too;
+    see `_DeduplicatedStore.push` for why the fork does not."""
     _seed_random()
     store = _DeduplicatedStore(new_lore_repo)
     kills = 0
@@ -617,18 +611,18 @@ def test_killed_commands_lose_no_local_content(new_lore_repo):
         store.write_first(round_index)
         for repo in (store.pushing, store.mirror):
             kills += store.commit_killed(repo, f"First {round_index}")
-            kills += store.push_killed(repo)
+            store.push(repo)
         store.fetch(round_index)
         store.write_local(round_index)
         kills += store.commit_killed(store.local, f"Local {round_index}")
         store.write_second(round_index)
         kills += store.commit_killed(store.pushing, f"Second {round_index}")
-        kills += store.push_killed(store.pushing)
+        store.push(store.pushing)
         store.write_pending(round_index)
         kills += store.commit_killed(store.pushing, f"Pending {round_index}")
         store.assert_intact()
 
-    assert kills >= 48, f"only {kills} of 192 commands were killed"
+    assert kills >= 48, f"only {kills} of 120 commits were killed"
 
 
 def _store_files(repo: Lore) -> dict[str, bytes]:
