@@ -3110,6 +3110,7 @@ pub(crate) fn realize_changes<'a>(
     stats: Arc<SyncRealizeStats>,
 ) -> impl Future<Output = Result<(), SyncError>> + 'a {
     async move {
+        let changes = without_workflow_paths(changes);
         if (subtrees.is_none() || state_stage.is_some())
             && changes.iter().any(|change| change.flags.is_subtree())
         {
@@ -3235,6 +3236,32 @@ pub(crate) fn realize_changes<'a>(
 
         Ok(())
     }
+}
+
+/// FORK-LOCAL (Tideshift, WP-120): `changes` without those at an attempt journal path or moving
+/// off one. A revision may hold a node with a journal name (a client without the journal rule can
+/// commit one), and realizing it, forced or resetting above all, would delete, move or write over
+/// the journal. The working tree is left as it is there, as a forced reset leaves it.
+fn without_workflow_paths(changes: Arc<Vec<NodeChange>>) -> Arc<Vec<NodeChange>> {
+    let touches = |change: &NodeChange| {
+        crate::repository_fence::is_workflow_path(change.path().as_str())
+            || change
+                .move_source()
+                .is_some_and(|source| crate::repository_fence::is_workflow_path(source.as_str()))
+    };
+    if !changes.iter().any(touches) {
+        return changes;
+    }
+    lore_warn!(
+        "The revision holds an attempt journal name; the working tree is left as it is there"
+    );
+    Arc::new(
+        changes
+            .iter()
+            .filter(|change| !touches(change))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Removes the directories in `kept`, which their deletes found holding entries, out of which a

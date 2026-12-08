@@ -224,7 +224,7 @@ mod tests {
     /// Commits a node named `name`, a file or a directory holding `inner.txt`, as a client
     /// without the journal rule could: staged as `placeholder` and moved to `name`, which a stage
     /// of the name itself excludes. The working tree is left without `name`.
-    async fn commit_journal_named(fixture: &TestRepository, name: &str, directory: bool) {
+    async fn commit_journal_named(fixture: &TestRepository, name: &str, directory: bool) -> Hash {
         let path = |relative: &str| fixture.path.join(relative);
         if directory {
             test_directory_create(&path("placeholder"));
@@ -241,16 +241,17 @@ mod tests {
             },
             EventDispatcher::no_dispatch(),
         ));
+        // As a client without the journal rule stages it: this one refuses the move.
         LORE_CONTEXT
             .scope(
                 forced,
-                file::stage::stage_move(
+                lore_revision::repository_fence::staging_journal_names(file::stage::stage_move(
                     fixture.repository.clone(),
                     &fixture.write_token,
                     path("placeholder").to_string_lossy().into_owned(),
                     path(name).to_string_lossy().into_owned(),
                     Default::default(),
-                ),
+                )),
             )
             .await
             .expect("the staged move");
@@ -268,6 +269,7 @@ mod tests {
         } else {
             std::fs::remove_file(&entry).expect("Failed to remove the committed file");
         }
+        state.revision()
     }
 
     /// Resets the whole working tree of `fixture`, forced, so the walk asks no filter.
@@ -327,6 +329,138 @@ mod tests {
         .await;
     }
 
+    /// A forced move onto an attempt journal name is refused, as staging the name is, and stages
+    /// nothing.
+    #[tokio::test]
+    async fn a_forced_move_onto_a_journal_name_is_refused() {
+        with_fixture(async |fixture| {
+            let path = |relative: &str| fixture.path.join(relative);
+            test_file_write(&path("placeholder"), b"tracked");
+            test_commit_tree(&fixture, "Placeholder").await;
+            for name in [
+                lore_revision::repository_fence::WORKFLOW_DIRECTORY,
+                ".LORE-WORKFLOW.bootstrap.lock",
+            ] {
+                std::fs::rename(path("placeholder"), path(name)).expect("move the placeholder");
+                let forced = Arc::new(ExecutionContext::new_client(
+                    LoreGlobalArgs {
+                        force: 1,
+                        ..Default::default()
+                    },
+                    EventDispatcher::no_dispatch(),
+                ));
+                let moved = LORE_CONTEXT
+                    .scope(
+                        forced,
+                        file::stage::stage_move(
+                            fixture.repository.clone(),
+                            &fixture.write_token,
+                            path("placeholder").to_string_lossy().into_owned(),
+                            path(name).to_string_lossy().into_owned(),
+                            Default::default(),
+                        ),
+                    )
+                    .await;
+                assert!(
+                    moved
+                        .as_ref()
+                        .is_err_and(|error| error.to_string().contains("attempt journal path")),
+                    "a forced move onto {name} must be refused: {moved:?}"
+                );
+                std::fs::rename(path(name), path("placeholder")).expect("move it back");
+            }
+        })
+        .await;
+    }
+
+    /// A forced move off a journal name a revision holds is refused too: on disk, such a move
+    /// takes the journal away.
+    #[tokio::test]
+    async fn a_forced_move_off_a_journal_name_is_refused() {
+        with_fixture(async |fixture| {
+            let path = |relative: &str| fixture.path.join(relative);
+            let bootstrap = ".lore-workflow.bootstrap.lock";
+            commit_journal_named(&fixture, bootstrap, false).await;
+            test_file_write(&path("elsewhere"), b"tracked");
+            let forced = Arc::new(ExecutionContext::new_client(
+                LoreGlobalArgs {
+                    force: 1,
+                    ..Default::default()
+                },
+                EventDispatcher::no_dispatch(),
+            ));
+            let moved = LORE_CONTEXT
+                .scope(
+                    forced,
+                    file::stage::stage_move(
+                        fixture.repository.clone(),
+                        &fixture.write_token,
+                        path(bootstrap).to_string_lossy().into_owned(),
+                        path("elsewhere").to_string_lossy().into_owned(),
+                        Default::default(),
+                    ),
+                )
+                .await;
+            assert!(
+                moved
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("attempt journal path")),
+                "a forced move off {bootstrap} must be refused: {moved:?}"
+            );
+        })
+        .await;
+    }
+
+    /// A forced sync to a revision holding a file named as the attempt journal does not delete
+    /// the journal directory standing there to write the file.
+    #[tokio::test]
+    async fn a_forced_sync_keeps_the_journal_where_the_revision_holds_a_file() {
+        with_fixture(async |fixture| {
+            test_file_write(&fixture.path.join("base.txt"), b"base");
+            let base = test_commit_tree(&fixture, "Base").await.revision();
+            let journal = lore_revision::repository_fence::WORKFLOW_DIRECTORY;
+            let holding = commit_journal_named(&fixture, journal, false).await;
+            forced_sync_to(&fixture, base).await;
+            let record = fixture.path.join(journal).join("attempts/record.json");
+            test_directory_create(record.parent().expect("a parent"));
+            test_file_write(&record, b"{}");
+
+            forced_sync_to(&fixture, holding).await;
+
+            assert_eq!(
+                std::fs::read(&record).ok().as_deref(),
+                Some(&b"{}"[..]),
+                "the forced sync removed the attempt journal"
+            );
+        })
+        .await;
+    }
+
+    /// Syncs `fixture` to `revision`, forced and resetting the working tree.
+    async fn forced_sync_to(fixture: &TestRepository, revision: Hash) {
+        let forced = Arc::new(ExecutionContext::new_client(
+            LoreGlobalArgs {
+                force: 1,
+                ..Default::default()
+            },
+            EventDispatcher::no_dispatch(),
+        ));
+        LORE_CONTEXT
+            .scope(
+                forced,
+                lore_revision::revision::sync::sync_boxed(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    lore_revision::revision::sync::SyncOptions {
+                        revision: Some(revision.to_string()),
+                        reset: true,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("the forced sync");
+    }
     /// Obliterating a tracked node by a journal path is refused, and the journal file standing
     /// there stays.
     #[tokio::test]

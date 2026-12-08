@@ -2048,6 +2048,21 @@ pub async fn stage_move(
         }
         .into());
     }
+    // FORK-LOCAL (Tideshift, WP-120): the attempt journal is never staged, even under `force`,
+    // which skips the filter below: as staging refuses it, a move onto or off a journal name is
+    // refused. Committed, such a node would have a forced reset or sync write over the journal.
+    if !crate::repository_fence::journal_names_staged()
+        && let Some(journal) = [&from_path, &to_path]
+            .into_iter()
+            .find(|path| crate::repository_fence::is_workflow_path(path.as_str()))
+    {
+        return Err(crate::errors::InvalidArguments {
+            reason: format!(
+                "Cannot move {from_path} to {to_path}: {journal} is an attempt journal path"
+            ),
+        }
+        .into());
+    }
 
     let (state_current, state_staged, _branch) =
         State::deserialize_current_and_staged(repository.clone())

@@ -524,6 +524,11 @@ async fn clear_for_directory(
     stats: &Arc<ResetStats>,
     path: &RelativePath,
 ) -> Result<bool, ResetError> {
+    // FORK-LOCAL (Tideshift, WP-120): never deletes the attempt journal, at a layer's mount too;
+    // answers that the way stays blocked, and the walk below it leaves it alone.
+    if crate::repository_fence::is_workflow_path(path.as_str()) {
+        return Ok(false);
+    }
     match operation.file_info(path).await {
         Ok(info) if info.exists() && !info.is_dir() => {
             Box::pin(reset_delete_path(operation, stats, path, false, false)).await?;

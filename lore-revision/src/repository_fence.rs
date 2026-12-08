@@ -33,6 +33,29 @@ pub fn is_workflow_path(path: &str) -> bool {
     })
 }
 
+#[cfg(feature = "test-util")]
+tokio::task_local! { static JOURNAL_NAMES_STAGED: (); }
+
+/// Runs `future` as a client without the journal rule runs: a move onto or off an attempt journal
+/// name is staged. Tests build the revisions such a client commits with it, which the guards
+/// against writing over the journal are tested on.
+#[cfg(feature = "test-util")]
+pub fn staging_journal_names<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    JOURNAL_NAMES_STAGED.scope((), future)
+}
+
+/// Whether this task runs under [`staging_journal_names`]; never outside `test-util`.
+pub(crate) fn journal_names_staged() -> bool {
+    #[cfg(feature = "test-util")]
+    {
+        JOURNAL_NAMES_STAGED.try_with(|()| ()).is_ok()
+    }
+    #[cfg(not(feature = "test-util"))]
+    {
+        false
+    }
+}
+
 tokio::task_local! { static ACTIVE_WORKTREE: PathBuf; }
 
 /// Whether a store blocks write admission after it settles what needs no server answer.

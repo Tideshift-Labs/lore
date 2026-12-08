@@ -1377,6 +1377,33 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// FORK-LOCAL (Tideshift, WP-120): a reset of the root does not delete the attempt journal's
+    /// bootstrap lock where a layer is mounted at its name, to put the layer's directory back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_keeps_the_bootstrap_lock_where_a_layer_is_mounted_at_its_name() {
+        const JOURNAL_MOUNT: &str = ".lore-workflow.bootstrap.lock";
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let fixture =
+                    Fixture::create_mounted_at(immutable_store, mutable_store, JOURNAL_MOUNT, None)
+                        .await;
+                test_file_write(fixture.working(JOURNAL_MOUNT).as_path(), b"lock");
+
+                fixture.reset_reporting(&[""], None, false).await;
+
+                assert_eq!(
+                    fixture.working_file(JOURNAL_MOUNT).as_deref(),
+                    Some(&b"lock"[..]),
+                    "the reset replaced the bootstrap lock with the layer's directory"
+                );
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A purge of the root walks the layer, which puts its content back where a file stands at the
     /// mount path.
     #[tokio::test(flavor = "multi_thread")]
