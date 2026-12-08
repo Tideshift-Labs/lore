@@ -1645,3 +1645,78 @@ async fn concurrent_non_nested_calls_are_admitted_one_at_a_time() {
         "two calls ran their commands together"
     );
 }
+
+/// FORK-LOCAL (Tideshift, WP-120): a local instance made virtual (FUSE), whose stores the
+/// service would hold while it serves the mount; here the test holds them, as the service does.
+async fn virtual_instance_whose_stores_another_process_holds(
+    root: &std::path::Path,
+) -> lore_base::fs::lock::FSLock {
+    new_local_repository(root).await;
+    let config = root.join(".lore").join("config.toml");
+    let mut text = std::fs::read_to_string(&config).expect("read the config");
+    text.push_str("\n[vfs]\nvfs_type = \"Fuse\"\n");
+    std::fs::write(&config, text).expect("write the config");
+    hold_immutable_store_elsewhere(root).await
+}
+
+/// FORK-LOCAL (Tideshift, WP-120): a write call on a virtual instance, in a process that is not
+/// the service, is refused at once without running its command, rather than waiting without end
+/// for the stores the service holds. The Rust-only calls that cannot relay to the service (an
+/// attempt-store push or lock, an exact-selection commit) come through here.
+#[tokio::test]
+async fn a_write_on_a_virtual_instance_outside_the_service_is_refused_at_once() {
+    let root = lore_base::test_util::TempDir::new("lore-call-virtual-write-");
+    let other = virtual_instance_whose_stores_another_process_holds(&root).await;
+    let ran = Arc::new(Mutex::new(false));
+    let command_ran = ran.clone();
+
+    let (sink, callback) = recording_callback();
+    let write = repository_call_write(
+        globals_at(&root),
+        callback,
+        (),
+        "virtual_write",
+        move |_repository, _token, ()| async move {
+            *command_ran.lock().unwrap() = true;
+            Ok::<(), SampleError>(())
+        },
+    );
+
+    let (status, events) = completes_promptly(&sink, write).await;
+    assert_ne!(status, 0, "the write is refused: {events:?}");
+    assert!(
+        format!("{events:?}").contains("without using the service"),
+        "the refusal says why: {events:?}"
+    );
+    assert!(!*ran.lock().unwrap(), "the command doesn't run");
+    drop(other);
+}
+
+/// FORK-LOCAL (Tideshift, WP-120): as above, for a lock acquire journalled in the caller's own
+/// attempt store, which never relays to the service.
+#[tokio::test]
+async fn an_attempt_store_lock_on_a_virtual_instance_outside_the_service_is_refused_at_once() {
+    let root = lore_base::test_util::TempDir::new("lore-call-virtual-lock-");
+    let other = virtual_instance_whose_stores_another_process_holds(&root).await;
+
+    let (sink, callback) = recording_callback();
+    let acquire = lore::lock::file_acquire_with_attempt_store(
+        globals_at(&root),
+        lore::lock::LoreLockFileAcquireArgs {
+            paths: lore_revision::interface::LoreArray::from_vec(vec![
+                lore_revision::interface::LoreString::from(root.join("a.txt").as_path()),
+            ]),
+            branch: "main".into(),
+        },
+        callback,
+        Arc::new(lore_transport::VolatileAttemptStore::new()),
+    );
+
+    let (status, events) = completes_promptly(&sink, acquire).await;
+    assert_ne!(status, 0, "the acquire is refused: {events:?}");
+    assert!(
+        format!("{events:?}").contains("without using the service"),
+        "the refusal says why: {events:?}"
+    );
+    drop(other);
+}

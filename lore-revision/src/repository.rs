@@ -3715,6 +3715,15 @@ impl<'a> PreparedOpen<'a> {
     }
 }
 
+/// The refusal of an open of the virtual instance `config` describes in a process that runs no
+/// mount manager, which only the service does.
+fn virtual_instance_outside_the_service(config: &RepositoryConfig) -> RepositoryError {
+    RepositoryError::internal(format!(
+        "Loading a {} repository without using the service; run `lore service start`",
+        config.vfs_type()
+    ))
+}
+
 /// Opens the repository at `path` as [`load_and_connect_with_token`] describes, holding its
 /// repository lock as `sharing` says: [`prepare_open_holding`], then [`finish_open`].
 fn open_repository(
@@ -3787,6 +3796,15 @@ async fn prepare_open_holding(
     let context = execution_context();
     let global = context.globals();
     let mut config = load_config(config_path.as_path())?;
+    // FORK-LOCAL (Tideshift, WP-120): refused here, before any store or lock is taken, as the
+    // open refuses it once its stores are open (below): the service holds a virtual instance's
+    // stores while it serves the mount, so an open outside it would wait for them without end.
+    // Every repository open comes through here, the Rust-only calls that cannot relay to the
+    // service (an attempt-store push or lock, an exact-selection commit) among them. A storage
+    // handle (`lore_storage_open`) opens the stores without it.
+    if config.vfs_type().is_virtual() && MountManagerState::mount_manager().is_none() {
+        return Err(virtual_instance_outside_the_service(&config));
+    }
 
     #[cfg(feature = "test-util")]
     crate::test_util::looking_up_identity().await;
@@ -4143,12 +4161,8 @@ fn finish_open(
         // Load the mounted filesystem if this is a virtually-backed instance (SWFS or FUSE)
         let filesystem: Option<Arc<dyn FilesystemProvider + 'static>> =
             if config.vfs_type().is_virtual() {
-                let mount_manager = MountManagerState::mount_manager().ok_or_else(|| {
-                RepositoryError::internal(format!(
-                    "Loading a {} repository without using the service; run `lore service start`",
-                    config.vfs_type()
-                ))
-            })?;
+                let mount_manager = MountManagerState::mount_manager()
+                    .ok_or_else(|| virtual_instance_outside_the_service(&config))?;
                 Some(
                     mount_manager
                         .filesystem_provider(path)
