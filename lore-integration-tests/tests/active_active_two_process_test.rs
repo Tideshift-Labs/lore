@@ -2631,8 +2631,16 @@ mod active_active_two_process_tests {
             .await
             .unwrap_or_else(|status| panic!("the post-replacement push must succeed: {status:?}"));
 
-        let accepted = fixture.backend.max_broker_sequence().await.expect(
-            "the post-replacement push must have been accepted by the broker to have a sequence",
+        // The push answers before the relay publishes its outbox row, so the
+        // broker sequence is set later, asynchronously. Read it only after the
+        // relay has accepted the row. Read at once, it was None in c57, or an
+        // older row's sequence, which made the drain wait below vacuous.
+        // Count 1: this case makes no other governed push before this one.
+        let accepted = wait_for_accepted_pushes(&fixture, 1, "case K post-replacement push").await;
+        assert!(
+            accepted > second_frontier,
+            "the push's sequence {accepted} must lie past the replacement's baseline \
+             {second_frontier}, or the drain wait below proves nothing"
         );
         wait_until!(
             format!(

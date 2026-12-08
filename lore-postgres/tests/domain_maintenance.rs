@@ -2795,7 +2795,19 @@ async fn retire_is_atomic_replays_absence_and_rejects_expired_permit() {
 
     let mut expired = retire.clone();
     expired.key = namespace_key();
-    expired.expires_at = SystemTime::now();
+    // Expiry is judged against the database clock (`admission_clock`), so the
+    // permit must expire on that clock too. The host clock can run ahead of it:
+    // the Docker Desktop VM ran ~0.5 s behind the host in c57c, and a host
+    // `now()` was then still in the future for the server (RetiredOrAbsent).
+    let database_now: SystemTime = direct
+        .query_one("SELECT pg_catalog.clock_timestamp()", &[])
+        .await
+        .expect("read the database clock")
+        .get(0);
+    // issued_at on the same clock, so `issued_at >= expires_at` cannot fire
+    // first and the assertion keeps proving the clock check.
+    expired.issued_at = database_now - Duration::from_secs(1);
+    expired.expires_at = database_now;
     let rejected = store
         .domain_operation_proof_namespace_retire(&expired)
         .await
