@@ -2073,6 +2073,9 @@ mod refused {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_clock_ahead_succeeds_after_one_refresh_on_quic_session_start() {
+        // FORK-LOCAL (Tideshift): the fork's refresh tests repoint LORE_AUTH_PATH and reset the
+        // token store; hold their guard, or they swap the store under this test.
+        let _guard = super::refresh_test_guard().await;
         const AUTH_URL: &str = "oidc+https://quic-clock-ahead.test.invalid";
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3046,6 +3049,9 @@ async fn an_exchange_whose_refresh_is_unsent_is_disconnected() {
 
 #[tokio::test]
 async fn exchange_succeeds_after_one_refresh_when_client_clock_is_ahead() {
+    // FORK-LOCAL (Tideshift): the fork's refresh tests repoint LORE_AUTH_PATH and reset the
+    // token store; hold their guard, or they swap the store under this test.
+    let _guard = refresh_test_guard().await;
     const AUTH_URL: &str = "oidc+https://exchange-clock-ahead.test.invalid";
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3103,6 +3109,9 @@ async fn exchange_succeeds_after_one_refresh_when_client_clock_is_ahead() {
 
 #[tokio::test]
 async fn exchange_refreshes_when_client_clock_is_behind_and_lifetime_elapsed() {
+    // FORK-LOCAL (Tideshift): the fork's refresh tests repoint LORE_AUTH_PATH and reset the
+    // token store; hold their guard, or they swap the store under this test.
+    let _guard = refresh_test_guard().await;
     const AUTH_URL: &str = "oidc+https://exchange-clock-behind-elapsed.test.invalid";
     let now_ms = lore_credential::now_ms();
     let now_secs = now_ms / 1000;
@@ -3157,6 +3166,9 @@ async fn exchange_refreshes_when_client_clock_is_behind_and_lifetime_elapsed() {
 
 #[tokio::test]
 async fn tier1_unexchanged_authz_inherits_login_receipt_for_repo_and_custom_resource() {
+    // FORK-LOCAL (Tideshift): the fork's refresh tests repoint LORE_AUTH_PATH and reset the
+    // token store; hold their guard, or they swap the store under this test.
+    let _guard = refresh_test_guard().await;
     const AUTH_URL: &str = "oidc+https://tier1-receipt.test.invalid";
     let now_ms = lore_credential::now_ms();
     let now_secs = now_ms / 1000;
